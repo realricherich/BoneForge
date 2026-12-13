@@ -1,11 +1,43 @@
-<div align="center">
+# BoneForge — Dalamud Model Viewer, Body Mod & Glamourer NPC Injector
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+BoneForge is a C# Dalamud ImGui plugin (targeting **Dalamud API Level 15 / .NET 10**) for **Final Fantasy XIV** with a companion Web Studio. It combines a 3D Model Viewer, an expansion-filtered directory of bosses, Demi-Humans, and normal story NPCs, live Body Mod smallclothes & skin texture injection, and auto-populated per-NPC **Glamourer** profile overrides bridged to **Penumbra**, **Glamourer**, and **CustomizePlus** via IPC.
 
-  <h1>Built with AI Studio</h2>
+## Direct Drop-In Installation (Prebuilt DevPlugin)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+A compiled drop-in plugin folder is available in `BoneForge/devPlugin/BoneForge/` (and `public/devPlugin/BoneForge/`):
+- `BoneForge.dll`
+- `BoneForge.deps.json`
+- `BoneForge.json`
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+1. Copy the **`BoneForge/`** folder into your XIVLauncher dev plugins directory:
+   ```
+   %appdata%\XIVLauncher\devPlugins\BoneForge\
+   ```
+   *(On Linux / XIVLauncher.Core: `~/.xlcore/devPlugins/BoneForge/`)*
+2. In-game, open `/xlsettings` → **Experimental** → ensure **Enable Dev Plugins** is enabled, or open `/xldev` → **Dev Plugins** and enable **BoneForge**.
+3. Run `/boneforge` in chat to open the plugin window.
 
-</div>
+## Current Features
+
+- **Model Viewer & Unified NPC Directory (Main Tab)**:
+  - Opens directly on the **Model Viewer** tab with an embedded searchable NPC browser alongside the 3D viewport.
+  - Filters by **FFXIV Expansion** (`All Expansions`, `A Realm Reborn 2.x`, `Heavensward 3.x`, `Stormblood 4.x`, `Shadowbringers 5.x`, `Endwalker 6.x`, `Dawntrail 7.x`) and category (`Live Scene`, `Bosses`, `Demi-Humans`, `Normal NPCs`).
+  - Populates normal human NPCs, story characters, Demi-Humans (e.g., Meteion, Gaia, Pixies, Feo Ul, Ananta, Loporrit), and bosses, merging duplicate entries that share the same name.
+  - Per-part visibility toggles (`Body`, `Face`, `Hair`, `Head`, `Top`, `Gloves`, `Bottoms`, `Shoes`, `Accessories`) and click-to-select 3D inspection.
+- **Body Mods, Smallclothes Gear & Human Skeleton Conversion**:
+  - One-click Body Mod kits (**Bibo+**, **YAS**, **IVCS2**, **TBSE**, **Gen3**) plus archive/file import for `.pmp`, `.ttmp2`, `.mdl`, `.tex`, `.sklb`, and CustomizePlus `.json`.
+  - Automatically injects **body textures and smallclothes gear** (`b0001` body anatomy sections + `e0000` smallclothes gear) onto NPC and Demi-Human models whenever Body Mods or Human bones are applied, fitted cohesively onto all 26 playable adult and child race bases (`c0101`–`c1801`, including `c0104`, `c0204`, `c0504`, `c0604`, `c0704`, `c0804`, `c1304`, `c1404`).
+  - Optional live Penumbra skeleton/file swap and Glamourer `ModelId = 0` conversion via IPC.
+- **Auto-Populated Glamourer NPC Profiles**:
+  - Automatically scans your saved Glamourer designs folder (`pluginConfigs/Glamourer/designs/`) so you can pick and choose saved designs directly without manual copy/pasting.
+  - Supports savable overwriting per-NPC profiles that target any NPC or Demi-Human (including characters omitted from Glamourer's native NPC list) in Bone-Safe and Cutscene-Safe modes without disrupting animations or cutscenes.
+  - Reflects active Glamourer design gear slots, stains, customization, and attached Penumbra/Body Mods live inside the **Model Viewer**.
+- **CustomizePlus IPC Bridge**:
+  - Syncs bone compatibility profiles directly to CustomizePlus (`CustomizePlus.Profile.SetTemporaryProfileOnCharacter`) without generating clutter JSON files.
+
+## Building from Source (Optional)
+
+```bash
+dotnet build BoneForge/BoneForge.csproj -c Release
+```
+The compiled output is placed in `BoneForge/bin/Release/`.

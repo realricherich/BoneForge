@@ -1,0 +1,36 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows7.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+
+    <!-- Dalamud Plugin Manifest Metadata -->
+    <Author>BoneForge Contributors</Author>
+    <Name>BoneForge</Name>
+    <InternalName>BoneForge</InternalName>
+    <Version>1.0.0.0</Version>
+    <Punchline>Model Viewer, Body Mod Smallclothes Injection &amp; Glamourer NPC Overrides for Dalamud.</Punchline>
+    <Description>Interactive FFXIV Model Viewer and runtime Body Mod / Human skeleton injector for bosses, Demi-Humans, and story NPCs across all expansions, with auto-populated Glamourer NPC profiles, smallclothes gear/skin previews, and Penumbra/CustomizePlus IPC.</Description>
+    <DalamudApiLevel>15</DalamudApiLevel>
+    <Tags>pose;skeleton;bones;customizeplus;glamourer;penumbra;gpose;npc;boss;bibo;yas;ivcs</Tags>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(DALAMUD_HOME)' != ''">
+    <DalamudLibPath>$(DALAMUD_HOME)</DalamudLibPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="BCnEncoder">
+      <HintPath>$(DalamudLibPath)BCnEncoder.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <None Update="BoneForge.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>

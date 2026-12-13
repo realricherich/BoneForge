@@ -1,0 +1,26 @@
+{
+  "Author": "BoneForge Contributors",
+  "Name": "BoneForge",
+  "InternalName": "BoneForge",
+  "AssemblyVersion": "1.0.0.0",
+  "Description": "Interactive FFXIV Model Viewer with expansion-filtered NPC & Demi-Human browsing, live Body Mod smallclothes/skin injection, auto-populated Glamourer NPC profiles, and CustomizePlus/Penumbra/Glamourer IPC.",
+  "Punchline": "Model Viewer, Body Mod smallclothes injection & Glamourer NPC profiles.",
+  "ApplicableVersion": "any",
+  "Tags": [
+    "bones",
+    "skeleton",
+    "customizeplus",
+    "gpose",
+    "boss",
+    "npc",
+    "bibo",
+    "yas",
+    "ivcs"
+  ],
+  "DalamudApiLevel": 15,
+  "LoadRequiredState": 0,
+  "LoadSync": false,
+  "CanUnloadAsync": false,
+  "SupportsProfiles": true,
+  "IconUrl": ""
+}

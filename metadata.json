@@ -1,0 +1,6 @@
+{
+  "name": "BoneForge — Dalamud Skeleton Injector",
+  "description": "ImGui Dalamud plugin and companion workbench for injecting missing standard, Bibo+, YAS, and IVCS bones into FFXIV boss and NPC models for CustomizePlus.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
