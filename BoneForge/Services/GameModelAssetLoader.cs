@@ -3528,7 +3528,7 @@ public sealed unsafe partial class GameModelAssetLoader(
                 raceCode = ResolveHumanRaceCode(raceVal, genderVal, clanVal, bodyTypeVal);
 
             var faceId = (byte)ReadCustUint(cust, "Face");
-            var hairId = (byte)ReadCustUint(cust, "HairStyle");
+            var hairId = (byte)Math.Max(ReadCustUint(cust, "Hairstyle"), ReadCustUint(cust, "HairStyle"));
             var raceChain = GetRaceFallbackChain(raceCode, IsMaleHumanCode(raceCode) ? (byte)0 : (byte)1);
 
             if (faceId > 0)

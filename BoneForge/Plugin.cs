@@ -49,7 +49,7 @@ public sealed class Plugin : IDalamudPlugin
         _config = _pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
 
         _skeletonService = new SkeletonService(pluginLog);
-        _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, pluginLog);
+        _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, _config, dataManager, objectTable, pluginLog);
         _assetLoader = new GameModelAssetLoader(dataManager, _penumbraGlamourerIpc, pluginLog);
         _modBoneImporter = new ModBoneImporter();
         _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, pluginLog);

@@ -1411,7 +1411,6 @@ public sealed class MainWindow : Window, IDisposable
                 if (ImGui.Button("Revert Target##glam_rev"))
                 {
                     var (_, msg) = _penumbraGlamourerIpc.RevertNpcGlamourerDesign(liveObj.ObjectIndex, _glamourCutsceneSafe);
-                    _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
                     _statusMessage = msg;
                 }
             }

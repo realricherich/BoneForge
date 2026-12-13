@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using BoneForge.Models;
 using BoneForge.Services;
@@ -7,6 +8,8 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using Lumina.Excel.Sheets;
 using Newtonsoft.Json.Linq;
 
 namespace BoneForge.Ipc;
@@ -39,12 +42,60 @@ public sealed record SavedGlamourerDesign(
     string[] ModNames);
 
 /// <summary>
-/// Live IPC integration with Penumbra (v5/v6) and Glamourer (v2) so Demi-Human -> Human swaps
-/// (e.g. Meteion, Gaia, Ryne, Feo Ul, Ananta, Namazu) make Penumbra recognize and mod the target
-/// as a normal playable Human rather than a monster/demi-human, keeping all active human body mods.
+/// Live IPC integration with Penumbra (v5/v6) and Glamourer (v2).
+/// Supports human Glamourer State IPC AND Penumbra CreatingCharacterBase/CreatedCharacterBase hooks
+/// so Glamourer designs inject cleanly onto non-human / Demi-Human NPCs (e.g. Meteion, Gaia, Feo Ul)
+/// both in live zones and when loading cutscenes without breaking bones or animations.
 /// </summary>
 public sealed class PenumbraGlamourerIpc : IDisposable
 {
+    private const int BoneForgeTempModSettingKey = 0x4246474D; // 'BFGM'
+
+    private sealed class DecodedModEntry
+    {
+        public string Name = string.Empty;
+        public string Directory = string.Empty;
+        public bool ForceInherit;
+        public bool Enabled = true;
+        public int Priority;
+        public IReadOnlyDictionary<string, IReadOnlyList<string>> Settings =
+            new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class CompiledGlamourerOverride
+    {
+        public required string Signature { get; init; }
+        public required bool ApplyEquipment { get; init; }
+        public required bool ApplyCustomization { get; init; }
+        public required bool CutsceneSafeMode { get; init; }
+        public required bool ForceHuman { get; init; }
+        public uint TargetModelId { get; init; }
+
+        // 26-byte CustomizeData layout + per-byte mask indicating which fields the design explicitly sets
+        public byte[] CustomizeBytes { get; init; } = new byte[26];
+        public byte[] CustomizeApplyMasks { get; init; } = new byte[26];
+
+        // 10 EquipmentModelId slots: Head(0)..LFinger(9)
+        public EquipmentModelId[] Equipment { get; init; } = new EquipmentModelId[10];
+        public bool[] EquipmentApply { get; init; } = new bool[10];
+        public bool[] StainApply { get; init; } = new bool[10];
+
+        public bool ApplyHat { get; init; }
+        public bool ShowHat { get; init; } = true;
+        public bool ApplyWeapon { get; init; }
+        public bool ShowWeapon { get; init; } = true;
+        public bool ApplyVisor { get; init; }
+        public bool VisorToggled { get; init; }
+        public bool ApplyVieraEars { get; init; }
+        public bool ShowVieraEars { get; init; } = true;
+
+        public List<DecodedModEntry> Mods { get; init; } = [];
+        public string ModsSignature { get; init; } = string.Empty;
+    }
+
+    private readonly Configuration _config;
+    private readonly IDataManager _dataManager;
+    private readonly IObjectTable _objectTable;
     private readonly IPluginLog _log;
     private readonly string _pluginConfigsDir;
 
@@ -58,6 +109,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly ICallGateSubscriber<string, int, int> _penumbraRemoveTempModAll;
     private readonly ICallGateSubscriber<string, string> _penumbraResolvePlayerPath;
     private readonly ICallGateSubscriber<string, int, string> _penumbraResolveGameObjectPath;
+    private readonly ICallGateSubscriber<nint, Guid, nint, nint, nint, object> _penumbraCreatingCharacterBase;
+    private readonly ICallGateSubscriber<nint, Guid, nint, object> _penumbraCreatedCharacterBase;
+    private readonly ICallGateSubscriber<int, int> _penumbraGetCutsceneParentIndex;
+    private readonly ICallGateSubscriber<Guid, string, string, (bool, bool, int, IReadOnlyDictionary<string, IReadOnlyList<string>>), string, int, int> _penumbraSetTempModSettings;
+    private readonly ICallGateSubscriber<Guid, int, int> _penumbraRemoveAllTempModSettings;
 
     // Glamourer IPC v2 subscribers
     private readonly ICallGateSubscriber<(int, int)> _glamourerApiVersion;
@@ -67,9 +123,18 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly ICallGateSubscriber<int, uint, ulong, int> _glamourerRevertState;
 
     private readonly Dictionary<string, (string Tag, Guid CollectionId, int Priority)> _appliedTempMods = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<uint, (nint DrawObjPtr, string Signature)> _appliedGlamourerByEntity = [];
+    private readonly Dictionary<nint, (nint DrawObjPtr, string Signature)> _appliedGlamourerByAddress = [];
+    private readonly Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled)> _manualOverridesByAddress = [];
+    private readonly Dictionary<nint, (nint ActorAddress, CompiledGlamourerOverride Compiled)> _pendingCreatedActors = [];
+    private readonly Dictionary<string, CompiledGlamourerOverride> _compiledDesignCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, string> _appliedTempModSettingsSigByCollection = [];
+    private readonly Dictionary<nint, long> _lastRedrawTickByAddress = [];
+    private readonly HashSet<nint> _suppressedActorAddresses = [];
+
     private long _lastGlamourerScanTick;
     private bool _forceGlamourerScan;
+    private bool _boneInjectorDirtyRequested;
+    private bool _hooksSubscribed;
 
     public bool IsPenumbraAvailable { get; private set; }
     public string PenumbraVersionText { get; private set; } = "Unavailable";
@@ -77,8 +142,16 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     public bool IsGlamourerAvailable { get; private set; }
     public string GlamourerVersionText { get; private set; } = "Unavailable";
 
-    public PenumbraGlamourerIpc(IDalamudPluginInterface pluginInterface, IPluginLog log)
+    public PenumbraGlamourerIpc(
+        IDalamudPluginInterface pluginInterface,
+        Configuration config,
+        IDataManager dataManager,
+        IObjectTable objectTable,
+        IPluginLog log)
     {
+        _config = config;
+        _dataManager = dataManager;
+        _objectTable = objectTable;
         _log = log;
         _pluginConfigsDir = pluginInterface.ConfigDirectory.Parent?.FullName ?? string.Empty;
 
@@ -91,6 +164,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         _penumbraRemoveTempModAll = pluginInterface.GetIpcSubscriber<string, int, int>("Penumbra.RemoveTemporaryModAll.V5");
         _penumbraResolvePlayerPath = pluginInterface.GetIpcSubscriber<string, string>("Penumbra.ResolvePlayerPath");
         _penumbraResolveGameObjectPath = pluginInterface.GetIpcSubscriber<string, int, string>("Penumbra.ResolveGameObjectPath");
+        _penumbraCreatingCharacterBase = pluginInterface.GetIpcSubscriber<nint, Guid, nint, nint, nint, object>("Penumbra.CreatingCharacterBase.V5");
+        _penumbraCreatedCharacterBase = pluginInterface.GetIpcSubscriber<nint, Guid, nint, object>("Penumbra.CreatedCharacterBase.V5");
+        _penumbraGetCutsceneParentIndex = pluginInterface.GetIpcSubscriber<int, int>("Penumbra.GetCutsceneParentIndex");
+        _penumbraSetTempModSettings = pluginInterface.GetIpcSubscriber<Guid, string, string, (bool, bool, int, IReadOnlyDictionary<string, IReadOnlyList<string>>), string, int, int>("Penumbra.SetTemporaryModSettings.V5");
+        _penumbraRemoveAllTempModSettings = pluginInterface.GetIpcSubscriber<Guid, int, int>("Penumbra.RemoveAllTemporaryModSettings.V5");
 
         _glamourerApiVersion = pluginInterface.GetIpcSubscriber<(int, int)>("Glamourer.ApiVersion.V2");
         _glamourerGetState = pluginInterface.GetIpcSubscriber<int, uint, (int, JObject?)>("Glamourer.GetState");
@@ -98,7 +176,25 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         _glamourerApplyState = pluginInterface.GetIpcSubscriber<object, int, uint, ulong, int>("Glamourer.ApplyState");
         _glamourerRevertState = pluginInterface.GetIpcSubscriber<int, uint, ulong, int>("Glamourer.RevertState");
 
+        TrySubscribePenumbraHooks();
         RefreshAvailability();
+    }
+
+    private void TrySubscribePenumbraHooks()
+    {
+        if (_hooksSubscribed)
+            return;
+
+        try
+        {
+            _penumbraCreatingCharacterBase.Subscribe(OnCreatingCharacterBase);
+            _penumbraCreatedCharacterBase.Subscribe(OnCreatedCharacterBase);
+            _hooksSubscribed = true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Penumbra CharacterBase IPC subscription deferred: {ex.Message}");
+        }
     }
 
     public string ResolvePenumbraPath(string gamePath, int objectIndex = -1)
@@ -128,6 +224,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public void RefreshAvailability()
     {
+        TrySubscribePenumbraHooks();
+
         try
         {
             var (maj, min) = _penumbraApiVersion.InvokeFunc();
@@ -170,7 +268,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             var targetHumanSklb = $"chara/human/{skelCode}/skeleton/base/b0001/skl_{skelCode}b0001.sklb";
             var targetHumanSkp = $"chara/human/{skelCode}/skeleton/base/b0001/skp_{skelCode}b0001.skp";
 
-            // Resolve through Penumbra first so if Bibo+/YAS/IVCS2 already overrides human sklb, we map onto it!
             var resolvedHumanSklb = ResolvePenumbraPath(targetHumanSklb, objectIndex);
             var resolvedHumanSkp = ResolvePenumbraPath(targetHumanSkp, objectIndex);
             var swaps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -183,7 +280,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 swaps[skpPath] = !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
             }
 
-            // Also redirect human smallclothes/base lookups & demi-human base skeleton cleanly inside the actor's active collection
             var dMatch = System.Text.RegularExpressions.Regex.Match(demiCodeOrAsset ?? string.Empty, @"d\d{4}", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (dMatch.Success)
             {
@@ -203,7 +299,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 }
             }
 
-            // Ensure human body skin (b0001) & smallclothes (e0000) resolve cleanly through Penumbra mods for the target
             foreach (var suffix in new[] { "top", "glv", "dwn", "sho" })
             {
                 var bodyGamePath = $"chara/human/{skelCode}/obj/body/b0001/model/{skelCode}b0001_{suffix}.mdl";
@@ -223,7 +318,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 }
             }
 
-            // Inspect the actor's ACTUAL effective Penumbra collection so all user body mods stay active!
             var collInfo = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
             var collId = collInfo.ObjectValid ? collInfo.EffectiveCollection.Id : Guid.Empty;
             var collName = collInfo.ObjectValid && !string.IsNullOrWhiteSpace(collInfo.EffectiveCollection.Name)
@@ -273,56 +367,47 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         string gender = "Female",
         string humanBaseCode = "c0201")
     {
-        if (!IsGlamourerAvailable)
-            return (false, "Glamourer IPC unavailable.");
-
         try
         {
             var (raceByte, clanByte) = ResolveRaceClanBytes(humanRace);
             byte genderByte = string.Equals(gender, "Male", StringComparison.OrdinalIgnoreCase) ? (byte)0 : (byte)1;
             byte bodyTypeByte = humanBaseCode.EndsWith("04", StringComparison.OrdinalIgnoreCase) ? (byte)4 : (byte)1;
 
-            JObject? stateObj = null;
-            try
-            {
-                var (getRc, liveState) = _glamourerGetState.InvokeFunc(objectIndex, 0u);
-                if (getRc == 0 && liveState is not null)
-                    stateObj = (JObject)liveState.DeepClone();
-            }
-            catch
-            {
-                // Build a clean human customization state if GetState was unavailable
-            }
-
-            stateObj ??= new JObject
+            var stateObj = new JObject
             {
                 ["FileVersion"] = 1,
                 ["Name"] = $"BoneForge::{subjectName}",
+                ["Customize"] = new JObject
+                {
+                    ["ModelId"] = 0u,
+                    ["Race"] = new JObject { ["Value"] = raceByte, ["Apply"] = true },
+                    ["Clan"] = new JObject { ["Value"] = clanByte, ["Apply"] = true },
+                    ["Gender"] = new JObject { ["Value"] = genderByte, ["Apply"] = true },
+                    ["BodyType"] = new JObject { ["Value"] = bodyTypeByte, ["Apply"] = true },
+                },
             };
 
-            if (stateObj["Customize"] is not JObject customize)
+            var profile = new GlamourerNpcProfile
             {
-                customize = new JObject();
-                stateObj["Customize"] = customize;
-            }
+                Id = $"race_{subjectName}",
+                ProfileName = $"HumanBase::{subjectName}",
+                ActorNamePattern = subjectName,
+                DesignData = stateObj.ToString(Newtonsoft.Json.Formatting.None),
+                AutoApply = false,
+                ApplyEquipment = false,
+                ApplyCustomization = true,
+                PreserveBonesAndAnimations = true,
+                CutsceneSafeMode = false,
+                ForceHumanModelIdForDemiHuman = true,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
 
-            // ModelId = 0 tells both FFXIV and Penumbra this actor is a normal playable Human (not a Monster/Demi-Human!)
-            customize["ModelId"] = 0u;
-            customize["Race"] = new JObject { ["Value"] = raceByte, ["Apply"] = true };
-            customize["Clan"] = new JObject { ["Value"] = clanByte, ["Apply"] = true };
-            customize["Gender"] = new JObject { ["Value"] = genderByte, ["Apply"] = true };
-            customize["BodyType"] = new JObject { ["Value"] = bodyTypeByte, ["Apply"] = true };
-
-            // ApplyFlag.Once (1) | ApplyFlag.Customization (4) = 5ul
-            var ec = _glamourerApplyState.InvokeFunc(stateObj, objectIndex, 0u, 5ul);
-            return ec == 0
-                ? (true, $"Applied Human form ({humanBaseCode} {humanRace} {gender}, ModelId = 0) via Glamourer IPC.")
-                : (false, $"Glamourer IPC returned error code {ec}.");
+            return ApplyGlamourerDesignToNpc(objectIndex, subjectName, profile);
         }
         catch (Exception ex)
         {
-            _log.Warning($"Glamourer IPC apply failed: {ex.Message}");
-            return (false, $"Glamourer IPC call failed: {ex.Message}");
+            _log.Warning($"Glamourer Human race swap failed: {ex.Message}");
+            return (false, $"Glamourer Human race swap failed: {ex.Message}");
         }
     }
 
@@ -333,10 +418,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         string gender = "Female")
         => ApplyGlamourerHumanRaceSwap(objectIndex, entry.Name, humanRace, gender);
 
-    /// <summary>
-    /// Ensures both Penumbra (skeleton/base/body-mod paths in actor's effective collection) and Glamourer (ModelId=0 human race)
-    /// recognize the target demi-human as a normal playable Human so human Body Mods &amp; skin textures apply cleanly in-game.
-    /// </summary>
     public (bool PenumbraOk, bool GlamourerOk, string CollectionName, string Summary) ApplyFullDemiHumanAsHuman(
         int objectIndex,
         string characterName,
@@ -384,27 +465,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             }
         }
 
-        if (IsGlamourerAvailable)
+        var (revOk, revMsg) = RevertNpcGlamourerDesign(objectIndex, cutsceneSafeMode: false);
+        if (revOk)
         {
-            try
-            {
-                // ApplyFlag.Equipment (2) | ApplyFlag.Customization (4) = 6ul
-                var ec = _glamourerRevertState.InvokeFunc(objectIndex, 0u, 6ul);
-                if (ec == 0)
-                {
-                    anyOk = true;
-                    messages.Add("Reverted Glamourer state");
-                }
-            }
-            catch (Exception ex)
-            {
-                messages.Add($"Glamourer revert error: {ex.Message}");
-            }
-        }
-
-        if (IsPenumbraAvailable)
-        {
-            try { _penumbraRedrawObject.InvokeAction(objectIndex, 0); } catch { /* ignore */ }
+            anyOk = true;
+            messages.Add(revMsg);
         }
 
         return (anyOk, messages.Count > 0 ? string.Join("; ", messages) + "." : "Nothing to revert.");
@@ -412,8 +477,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     private static string ResolveSkeletonBaseCode(string humanBaseCode)
     {
-        // Only c0104/c0204 have dedicated child skeletons on disk; other child bases (e.g. Elezen/Miqo'te/Au Ra Child)
-        // pair Glamourer BodyType = 4 with c0204/c0104 child skeleton parity or adult race skeleton cleanly.
         return humanBaseCode.ToLowerInvariant() switch
         {
             "c0604" or "c0804" or "c1404" => "c0204",
@@ -433,7 +496,7 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         if (lower.Contains("au ra") || lower.Contains("aura")) return (6, 11);
         if (lower.Contains("hrothgar")) return (7, 13);
         if (lower.Contains("viera")) return (8, 15);
-        return (1, 1); // Hyur Midlander
+        return (1, 1);
     }
 
     public string? CaptureCurrentGlamourerBase64(int objectIndex)
@@ -545,7 +608,10 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public void InvalidateGlamourerProfileCache()
     {
-        _appliedGlamourerByEntity.Clear();
+        _appliedGlamourerByAddress.Clear();
+        _compiledDesignCache.Clear();
+        _suppressedActorAddresses.Clear();
+        _lastRedrawTickByAddress.Clear();
         _forceGlamourerScan = true;
     }
 
@@ -633,23 +699,720 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         return $"Valid Glamourer design: {label} — {detail}";
     }
 
+    private static string BuildProfileSignature(GlamourerNpcProfile profile) =>
+        $"{profile.Id}:{profile.UpdatedAt.UtcTicks}:{profile.ApplyEquipment}:{profile.ApplyCustomization}:" +
+        $"{profile.PreserveBonesAndAnimations}:{profile.CutsceneSafeMode}:{profile.ForceHumanModelIdForDemiHuman}:" +
+        $"{profile.DesignData.GetHashCode(StringComparison.Ordinal)}";
+
     private static JObject BuildSafeDesignPayload(JObject source, GlamourerNpcProfile profile)
     {
         var clone = (JObject)source.DeepClone();
 
         if (profile.PreserveBonesAndAnimations)
-        {
-            // Keep skeletal/Customize+ bones, animations, and cutscene lip-sync/emotes intact
             clone.Remove("Parameters");
-        }
 
         if (profile.ForceHumanModelIdForDemiHuman && clone["Customize"] is JObject cust)
-        {
-            // ModelId = 0 lets Glamourer apply equipment & customization onto Demi-Humans omitted from Glamourer's NPC UI
             cust["ModelId"] = 0u;
-        }
 
         return clone;
+    }
+
+    private CompiledGlamourerOverride? GetOrCompileProfile(GlamourerNpcProfile profile)
+    {
+        var sig = BuildProfileSignature(profile);
+        if (_compiledDesignCache.TryGetValue(sig, out var cached))
+            return cached;
+
+        if (!TryDecodeGlamourerDesign(profile.DesignData, out var designObj, out _) || designObj is null)
+            return null;
+
+        var compiled = CompileDesignOverride(designObj, profile, sig);
+        if (_compiledDesignCache.Count > 128)
+            _compiledDesignCache.Clear();
+        _compiledDesignCache[sig] = compiled;
+        return compiled;
+    }
+
+    private CompiledGlamourerOverride CompileDesignOverride(JObject designObj, GlamourerNpcProfile profile, string signature)
+    {
+        var custBytes = new byte[26];
+        var custMasks = new byte[26];
+
+        // Seed sane human defaults (Midlander Adult Female) so any omitted fields still render validly on non-humans
+        custBytes[0] = 1;   // Race: Hyur
+        custBytes[1] = 1;   // Gender: Female
+        custBytes[2] = 1;   // BodyType: Adult
+        custBytes[3] = 50;  // Height
+        custBytes[4] = 1;   // Clan: Midlander
+        custBytes[5] = 1;   // Face
+        custBytes[6] = 1;   // Hairstyle
+        custBytes[8] = 1;   // SkinColor
+        custBytes[9] = 1;   // EyeColorRight
+        custBytes[10] = 1;  // HairColor
+        custBytes[14] = 1;  // Eyebrows
+        custBytes[15] = 1;  // EyeColorLeft
+        custBytes[17] = 1;  // Nose
+        custBytes[18] = 1;  // Jaw
+        custBytes[23] = 50; // BustSize
+
+        uint targetModelId = 0;
+
+        if (designObj["Customize"] is JObject cust)
+        {
+            targetModelId = profile.ForceHumanModelIdForDemiHuman
+                ? 0u
+                : (cust["ModelId"]?.Value<uint>() ?? 0u);
+
+            if (targetModelId == 0)
+            {
+                if (cust["Race"] is not null || cust["Gender"] is not null || cust["BodyType"] is not null)
+                {
+                    custMasks[0] = 0xFF;
+                    custMasks[1] = 0xFF;
+                    custMasks[2] = 0xFF;
+                    custMasks[4] = 0xFF;
+                }
+
+                foreach (var prop in cust.Properties())
+                {
+                    if (string.Equals(prop.Name, "ModelId", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(prop.Name, "Wetness", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(prop.Name, "Array", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!TryMapCustomizeKey(prop.Name, out var byteIdx, out var mask))
+                        continue;
+
+                    byte rawVal = 0;
+                    var apply = false;
+                    if (prop.Value is JObject subObj)
+                    {
+                        rawVal = (byte)Math.Clamp(subObj["Value"]?.Value<int>() ?? 0, 0, 255);
+                        apply = subObj["Apply"]?.Value<bool>() ?? false;
+                    }
+                    else if (prop.Value is JValue jv && int.TryParse(jv.ToString(), out var parsed))
+                    {
+                        rawVal = (byte)Math.Clamp(parsed, 0, 255);
+                        apply = true;
+                    }
+
+                    var effectiveBits = mask is 0x80 or 0x40 or 0x20 or 0x10 or 0x08 or 0x04 or 0x02 or 0x01
+                        ? (rawVal != 0 ? mask : (byte)0)
+                        : (byte)(rawVal & mask);
+
+                    custBytes[byteIdx] = (byte)((custBytes[byteIdx] & ~mask) | effectiveBits);
+                    if (apply)
+                        custMasks[byteIdx] |= mask;
+                }
+
+                if (custBytes[0] == 0) custBytes[0] = 1;
+                if (custBytes[2] == 0) custBytes[2] = 1;
+                if (custBytes[4] == 0) custBytes[4] = 1;
+                if (custBytes[5] == 0) custBytes[5] = 1;
+                if (custBytes[6] == 0) custBytes[6] = 1;
+            }
+            else if (cust["Array"] is JValue arrTok && !string.IsNullOrWhiteSpace(arrTok.ToString()))
+            {
+                try
+                {
+                    var decoded = Convert.FromBase64String(arrTok.ToString());
+                    Array.Copy(decoded, custBytes, Math.Min(decoded.Length, 26));
+                    Array.Fill(custMasks, (byte)0xFF);
+                }
+                catch
+                {
+                    // Ignore malformed base64 array
+                }
+            }
+        }
+
+        var equipSlots = new EquipmentModelId[10];
+        var equipApply = new bool[10];
+        var stainApply = new bool[10];
+        var applyHat = false;
+        var showHat = true;
+        var applyWeapon = false;
+        var showWeapon = true;
+        var applyVisor = false;
+        var visorToggled = false;
+        var applyVieraEars = false;
+        var showVieraEars = true;
+
+        if (designObj["Equipment"] is JObject equip)
+        {
+            var slotMap = new (string JsonKey, int SlotIdx, uint EquipSlotEnumVal, bool IsAcc)[]
+            {
+                ("Head", 0, 3u, false),
+                ("Body", 1, 4u, false),
+                ("Hands", 2, 5u, false),
+                ("Legs", 3, 7u, false),
+                ("Feet", 4, 8u, false),
+                ("Ears", 5, 9u, true),
+                ("Neck", 6, 10u, true),
+                ("Wrists", 7, 11u, true),
+                ("RFinger", 8, 12u, true),
+                ("LFinger", 9, 14u, true),
+            };
+
+            var itemSheet = _dataManager.GetExcelSheet<Item>();
+
+            foreach (var (jsonKey, slotIdx, enumVal, isAcc) in slotMap)
+            {
+                if (equip[jsonKey] is not JObject slotObj)
+                    continue;
+
+                equipApply[slotIdx] = slotObj["Apply"]?.Value<bool>() ?? false;
+                stainApply[slotIdx] = slotObj["ApplyStain"]?.Value<bool>() ?? false;
+
+                var itemId = slotObj["ItemId"]?.Value<ulong>() ?? 0ul;
+                var (stain0, stain1) = ReadGlamourerStains(slotObj);
+
+                var modelId = ResolveEquipmentModelFromGlamourerItemId(itemId, enumVal, isAcc, itemSheet);
+                modelId.Stain0 = stain0;
+                modelId.Stain1 = stain1;
+
+                equipSlots[slotIdx] = modelId;
+            }
+
+            if (equip["Hat"] is JObject hatObj)
+            {
+                applyHat = hatObj["Apply"]?.Value<bool>() ?? false;
+                showHat = hatObj["Show"]?.Value<bool>() ?? true;
+            }
+
+            if (equip["Weapon"] is JObject wpnObj)
+            {
+                applyWeapon = wpnObj["Apply"]?.Value<bool>() ?? false;
+                showWeapon = wpnObj["Show"]?.Value<bool>() ?? true;
+            }
+
+            if (equip["Visor"] is JObject visorObj)
+            {
+                applyVisor = visorObj["Apply"]?.Value<bool>() ?? false;
+                visorToggled = visorObj["IsToggled"]?.Value<bool>() ?? false;
+            }
+
+            if (equip["VieraEars"] is JObject earsObj)
+            {
+                applyVieraEars = earsObj["Apply"]?.Value<bool>() ?? false;
+                showVieraEars = earsObj["Show"]?.Value<bool>() ?? true;
+            }
+        }
+
+        var mods = new List<DecodedModEntry>();
+        var modSigBuilder = new StringBuilder();
+        if (designObj["Mods"] is JArray modsArr)
+        {
+            foreach (var mToken in modsArr)
+            {
+                if (mToken is not JObject mObj)
+                    continue;
+
+                var dir = mObj["Directory"]?.ToString()?.Trim() ?? string.Empty;
+                var name = mObj["Name"]?.ToString()?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(dir) && string.IsNullOrWhiteSpace(name))
+                    continue;
+
+                if (mObj["Remove"]?.Value<bool>() == true)
+                    continue;
+
+                var stateStr = mObj["State"]?.ToString();
+                var inherit = mObj["Inherit"]?.Value<bool>() ??
+                              mObj["ForceInherit"]?.Value<bool>() ??
+                              string.Equals(stateStr, "Inherited", StringComparison.OrdinalIgnoreCase);
+
+                bool? enabledNullable = mObj["Enabled"]?.Type == JTokenType.Boolean
+                    ? mObj["Enabled"]!.Value<bool>()
+                    : stateStr switch
+                    {
+                        "Enabled" => true,
+                        "Disabled" => false,
+                        _ => null,
+                    };
+
+                if (!inherit && !enabledNullable.HasValue)
+                    continue;
+
+                var priority = mObj["Priority"]?.Value<int>() ?? 0;
+                var settings = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                if (mObj["Settings"] is JObject settingsObj)
+                {
+                    foreach (var sProp in settingsObj.Properties())
+                    {
+                        if (sProp.Value is JArray arr)
+                            settings[sProp.Name] = arr.Select(x => x.ToString()).ToList();
+                        else if (sProp.Value is JValue sv)
+                            settings[sProp.Name] = [sv.ToString()];
+                    }
+                }
+
+                var entry = new DecodedModEntry
+                {
+                    Directory = dir,
+                    Name = name,
+                    ForceInherit = inherit,
+                    Enabled = enabledNullable ?? true,
+                    Priority = priority,
+                    Settings = settings,
+                };
+                mods.Add(entry);
+                modSigBuilder.Append(dir).Append('|').Append(entry.Enabled).Append('|').Append(priority).Append(';');
+            }
+        }
+
+        return new CompiledGlamourerOverride
+        {
+            Signature = signature,
+            ApplyEquipment = profile.ApplyEquipment,
+            ApplyCustomization = profile.ApplyCustomization,
+            CutsceneSafeMode = profile.CutsceneSafeMode,
+            ForceHuman = profile.ForceHumanModelIdForDemiHuman,
+            TargetModelId = targetModelId,
+            CustomizeBytes = custBytes,
+            CustomizeApplyMasks = custMasks,
+            Equipment = equipSlots,
+            EquipmentApply = equipApply,
+            StainApply = stainApply,
+            ApplyHat = applyHat,
+            ShowHat = showHat,
+            ApplyWeapon = applyWeapon,
+            ShowWeapon = showWeapon,
+            ApplyVisor = applyVisor,
+            VisorToggled = visorToggled,
+            ApplyVieraEars = applyVieraEars,
+            ShowVieraEars = showVieraEars,
+            Mods = mods,
+            ModsSignature = modSigBuilder.ToString(),
+        };
+    }
+
+    private static (byte Stain0, byte Stain1) ReadGlamourerStains(JObject slotObj)
+    {
+        byte s0 = 0;
+        byte s1 = 0;
+
+        if (slotObj["Stains"] is JArray stainArr)
+        {
+            if (stainArr.Count > 0) s0 = (byte)Math.Clamp(stainArr[0].Value<int>(), 0, 255);
+            if (stainArr.Count > 1) s1 = (byte)Math.Clamp(stainArr[1].Value<int>(), 0, 255);
+        }
+        else
+        {
+            s0 = (byte)Math.Clamp(slotObj["Stain"]?.Value<int>() ?? slotObj["Stain1"]?.Value<int>() ?? 0, 0, 255);
+            s1 = (byte)Math.Clamp(slotObj["Stain2"]?.Value<int>() ?? 0, 0, 255);
+        }
+
+        return (s0, s1);
+    }
+
+    private static EquipmentModelId ResolveEquipmentModelFromGlamourerItemId(
+        ulong itemId,
+        uint equipSlotEnumVal,
+        bool isAcc,
+        Lumina.Excel.ExcelSheet<Item>? itemSheet)
+    {
+        if (itemId == 0 || (itemId >= uint.MaxValue - 512 && itemId <= uint.MaxValue))
+        {
+            var isSmallclothesNpc = itemId >= uint.MaxValue - 300 && itemId < uint.MaxValue - 180;
+            return isSmallclothesNpc && !isAcc && equipSlotEnumVal != 3u
+                ? new EquipmentModelId { Id = 9903, Variant = 1 }
+                : new EquipmentModelId { Id = 0, Variant = 0 };
+        }
+
+        if ((itemId & (1ul << 48)) != 0)
+        {
+            return new EquipmentModelId
+            {
+                Id = (ushort)(itemId & 0xFFFF),
+                Variant = (byte)((itemId >> 32) & 0xFF),
+            };
+        }
+
+        if (itemId <= uint.MaxValue && itemSheet is not null && itemSheet.TryGetRow((uint)itemId, out var row))
+        {
+            var packed = row.ModelMain;
+            return new EquipmentModelId
+            {
+                Id = (ushort)(packed & 0xFFFF),
+                Variant = (byte)((packed >> 16) & 0xFF),
+            };
+        }
+
+        return new EquipmentModelId { Id = 0, Variant = 0 };
+    }
+
+    private static bool TryMapCustomizeKey(string key, out int byteIdx, out byte mask)
+    {
+        switch (key.ToLowerInvariant())
+        {
+            case "race": byteIdx = 0; mask = 0xFF; return true;
+            case "gender": byteIdx = 1; mask = 0xFF; return true;
+            case "bodytype": byteIdx = 2; mask = 0xFF; return true;
+            case "height": byteIdx = 3; mask = 0xFF; return true;
+            case "clan": byteIdx = 4; mask = 0xFF; return true;
+            case "face": case "headstyle": byteIdx = 5; mask = 0xFF; return true;
+            case "hairstyle": case "hair style": byteIdx = 6; mask = 0xFF; return true;
+            case "highlights": case "enablehighlights": byteIdx = 7; mask = 0x80; return true;
+            case "skincolor": byteIdx = 8; mask = 0xFF; return true;
+            case "eyecolorright": case "righteye": byteIdx = 9; mask = 0xFF; return true;
+            case "haircolor": byteIdx = 10; mask = 0xFF; return true;
+            case "highlightscolor": byteIdx = 11; mask = 0xFF; return true;
+            case "facialfeature1": byteIdx = 12; mask = 0x01; return true;
+            case "facialfeature2": byteIdx = 12; mask = 0x02; return true;
+            case "facialfeature3": byteIdx = 12; mask = 0x04; return true;
+            case "facialfeature4": byteIdx = 12; mask = 0x08; return true;
+            case "facialfeature5": byteIdx = 12; mask = 0x10; return true;
+            case "facialfeature6": byteIdx = 12; mask = 0x20; return true;
+            case "facialfeature7": byteIdx = 12; mask = 0x40; return true;
+            case "legacytattoo": byteIdx = 12; mask = 0x80; return true;
+            case "tattoocolor": case "featurecolor": byteIdx = 13; mask = 0xFF; return true;
+            case "eyebrows": case "eyebrowstyle": byteIdx = 14; mask = 0xFF; return true;
+            case "eyecolorleft": case "lefteye": byteIdx = 15; mask = 0xFF; return true;
+            case "eyeshape": case "smallpupils": byteIdx = 16; mask = 0x7F; return true;
+            case "smalliris": byteIdx = 16; mask = 0x80; return true;
+            case "nose": case "nosestyle": byteIdx = 17; mask = 0xFF; return true;
+            case "jaw": case "jawstyle": byteIdx = 18; mask = 0xFF; return true;
+            case "mouth": case "mouthstyle": byteIdx = 19; mask = 0x7F; return true;
+            case "lipstick": case "enablelipstick": byteIdx = 19; mask = 0x80; return true;
+            case "lipcolor": byteIdx = 20; mask = 0xFF; return true;
+            case "musclemass": case "muscletone": byteIdx = 21; mask = 0xFF; return true;
+            case "tailshape": byteIdx = 22; mask = 0xFF; return true;
+            case "bustsize": byteIdx = 23; mask = 0xFF; return true;
+            case "facepaint": byteIdx = 24; mask = 0x7F; return true;
+            case "facepaintreversed": case "reversefacepaint": byteIdx = 24; mask = 0x80; return true;
+            case "facepaintcolor": byteIdx = 25; mask = 0xFF; return true;
+            default: byteIdx = 0; mask = 0; return false;
+        }
+    }
+
+    private unsafe (string Name, uint ModelChara1, uint ModelChara2) ExtractActorIdentity(Character* chara)
+    {
+        var mc1 = chara->ModelContainer.ModelCharaId > 0 ? (uint)chara->ModelContainer.ModelCharaId : 0u;
+        var mc2 = chara->ModelContainer.ModelCharaId_2 >= 0 ? (uint)chara->ModelContainer.ModelCharaId_2 : 0u;
+
+        var actorName = string.Empty;
+        try
+        {
+            var objRef = _objectTable.CreateObjectReference((nint)chara);
+            actorName = objRef?.Name.TextValue ?? string.Empty;
+        }
+        catch
+        {
+            // Fallback to reading raw null-terminated name buffer below
+        }
+
+        if (string.IsNullOrWhiteSpace(actorName))
+        {
+            var rawSpan = chara->GameObject.Name;
+            var nullIdx = rawSpan.IndexOf((byte)0);
+            var slice = nullIdx >= 0 ? rawSpan[..nullIdx] : rawSpan;
+            if (slice.Length > 0)
+                actorName = Encoding.UTF8.GetString(slice);
+        }
+
+        var objIdx = chara->GameObject.ObjectIndex;
+        if (string.IsNullOrWhiteSpace(actorName) && objIdx >= 200 && IsPenumbraAvailable)
+        {
+            try
+            {
+                var parentIdx = _penumbraGetCutsceneParentIndex.InvokeFunc(objIdx);
+                if (parentIdx >= 0 && parentIdx < _objectTable.Length)
+                {
+                    var parentObj = _objectTable[parentIdx];
+                    if (parentObj is not null)
+                    {
+                        if (string.IsNullOrWhiteSpace(actorName))
+                            actorName = parentObj.Name.TextValue;
+                        if (parentObj.Address != nint.Zero)
+                        {
+                            var parentChara = (Character*)parentObj.Address;
+                            if (mc1 == 0 && parentChara->ModelContainer.ModelCharaId > 0)
+                                mc1 = (uint)parentChara->ModelContainer.ModelCharaId;
+                            if (mc2 == 0 && parentChara->ModelContainer.ModelCharaId_2 >= 0)
+                                mc2 = (uint)parentChara->ModelContainer.ModelCharaId_2;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore cutscene parent query failures
+            }
+        }
+
+        return (actorName.Trim(), mc1, mc2);
+    }
+
+    private bool DoesModelIdMatch(uint profileModelId, uint mc1, uint mc2, uint incomingModelId)
+    {
+        if (profileModelId == 0)
+            return false;
+
+        if (profileModelId == incomingModelId || profileModelId == mc1 || profileModelId == mc2)
+            return true;
+
+        var mcSheet = _dataManager.GetExcelSheet<ModelChara>();
+        if (mcSheet is null)
+            return false;
+
+        foreach (var candidateId in new[] { incomingModelId, mc2, mc1 })
+        {
+            if (candidateId == 0)
+                continue;
+            if (mcSheet.TryGetRow(candidateId, out var row) && row.Model == profileModelId)
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool MatchesGlamourerProfile(
+        GlamourerNpcProfile profile,
+        string actorName,
+        uint mc1,
+        uint mc2,
+        uint incomingModelId)
+    {
+        if (DoesModelIdMatch(profile.ModelId, mc1, mc2, incomingModelId))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(profile.ActorNamePattern) &&
+            !string.IsNullOrWhiteSpace(actorName) &&
+            actorName.Contains(profile.ActorNamePattern, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private unsafe CompiledGlamourerOverride? FindActiveOverrideForCharacter(
+        Character* chara,
+        uint incomingModelId,
+        out string actorName)
+    {
+        var actorAddr = (nint)chara;
+        var (resolvedName, mc1, mc2) = ExtractActorIdentity(chara);
+        actorName = resolvedName;
+
+        if (_suppressedActorAddresses.Contains(actorAddr))
+            return null;
+
+        if (_manualOverridesByAddress.TryGetValue(actorAddr, out var manual))
+            return manual.Compiled;
+
+        for (var i = 0; i < _config.GlamourerProfiles.Count; i++)
+        {
+            var p = _config.GlamourerProfiles[i];
+            if (!p.AutoApply || string.IsNullOrWhiteSpace(p.DesignData))
+                continue;
+
+            if (MatchesGlamourerProfile(p, resolvedName, mc1, mc2, incomingModelId))
+                return GetOrCompileProfile(p);
+        }
+
+        return null;
+    }
+
+    private void ApplyDesignModsToCollection(Guid collectionId, CompiledGlamourerOverride compiled)
+    {
+        if (!IsPenumbraAvailable || collectionId == Guid.Empty || compiled.Mods.Count == 0)
+            return;
+
+        if (_appliedTempModSettingsSigByCollection.TryGetValue(collectionId, out var prevSig) &&
+            string.Equals(prevSig, compiled.ModsSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        try
+        {
+            _penumbraRemoveAllTempModSettings.InvokeFunc(collectionId, BoneForgeTempModSettingKey);
+            foreach (var mod in compiled.Mods)
+            {
+                _penumbraSetTempModSettings.InvokeFunc(
+                    collectionId,
+                    mod.Directory,
+                    mod.Name,
+                    (mod.ForceInherit, mod.Enabled, mod.Priority, mod.Settings),
+                    "BoneForge",
+                    BoneForgeTempModSettingKey);
+            }
+            _appliedTempModSettingsSigByCollection[collectionId] = compiled.ModsSignature;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Penumbra temporary mod settings skipped: {ex.Message}");
+        }
+    }
+
+    private unsafe void OnCreatingCharacterBase(
+        nint gameObjectPtr,
+        Guid collectionId,
+        nint modelIdPtr,
+        nint customizePtr,
+        nint equipDataPtr)
+    {
+        if (gameObjectPtr == nint.Zero || modelIdPtr == nint.Zero)
+            return;
+
+        try
+        {
+            var chara = (Character*)gameObjectPtr;
+            var incomingModelId = *(uint*)modelIdPtr;
+            var mc1 = chara->ModelContainer.ModelCharaId > 0 ? (uint)chara->ModelContainer.ModelCharaId : 0u;
+            var mc2 = chara->ModelContainer.ModelCharaId_2 >= 0 ? (uint)chara->ModelContainer.ModelCharaId_2 : 0u;
+            var isNativeNonHuman = incomingModelId != 0 || mc1 != 0 || mc2 != 0;
+
+            var compiled = FindActiveOverrideForCharacter(chara, incomingModelId, out var actorName);
+            if (compiled is null)
+                return;
+
+            if (!isNativeNonHuman && !compiled.ForceHuman)
+                return;
+
+            ApplyDesignModsToCollection(collectionId, compiled);
+
+            if (compiled.ApplyCustomization)
+            {
+                *(uint*)modelIdPtr = compiled.TargetModelId;
+
+                if (customizePtr != nint.Zero && compiled.TargetModelId == 0)
+                {
+                    var dst = (byte*)customizePtr;
+                    for (var i = 0; i < 26; i++)
+                    {
+                        var mask = compiled.CustomizeApplyMasks[i];
+                        if (isNativeNonHuman)
+                            dst[i] = compiled.CustomizeBytes[i];
+                        else if (mask != 0)
+                            dst[i] = (byte)((dst[i] & ~mask) | (compiled.CustomizeBytes[i] & mask));
+                    }
+                }
+            }
+
+            if (equipDataPtr != nint.Zero)
+            {
+                var equipArr = (EquipmentModelId*)equipDataPtr;
+                if (compiled.ApplyEquipment)
+                {
+                    for (var s = 0; s < 10; s++)
+                    {
+                        if (isNativeNonHuman)
+                        {
+                            equipArr[s] = compiled.EquipmentApply[s]
+                                ? new EquipmentModelId
+                                {
+                                    Id = compiled.Equipment[s].Id,
+                                    Variant = compiled.Equipment[s].Variant,
+                                    Stain0 = compiled.StainApply[s] ? compiled.Equipment[s].Stain0 : (byte)0,
+                                    Stain1 = compiled.StainApply[s] ? compiled.Equipment[s].Stain1 : (byte)0,
+                                }
+                                : new EquipmentModelId { Id = 0, Variant = 0, Stain0 = 0, Stain1 = 0 };
+                        }
+                        else
+                        {
+                            if (compiled.EquipmentApply[s])
+                            {
+                                equipArr[s].Id = compiled.Equipment[s].Id;
+                                equipArr[s].Variant = compiled.Equipment[s].Variant;
+                            }
+                            if (compiled.StainApply[s])
+                            {
+                                equipArr[s].Stain0 = compiled.Equipment[s].Stain0;
+                                equipArr[s].Stain1 = compiled.Equipment[s].Stain1;
+                            }
+                        }
+                    }
+                }
+                else if (isNativeNonHuman && compiled.TargetModelId == 0)
+                {
+                    for (var s = 0; s < 10; s++)
+                        equipArr[s] = new EquipmentModelId { Id = 0, Variant = 0, Stain0 = 0, Stain1 = 0 };
+                }
+            }
+
+            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled);
+            _log.Debug($"BoneForge transformed CreatingCharacterBase for '{actorName}' (Model {incomingModelId} -> {compiled.TargetModelId}).");
+        }
+        catch (Exception ex)
+        {
+            _log.Warning($"OnCreatingCharacterBase error: {ex.Message}");
+        }
+    }
+
+    private unsafe void OnCreatedCharacterBase(nint gameObjectPtr, Guid collectionId, nint drawObjectPtr)
+    {
+        if (gameObjectPtr == nint.Zero)
+            return;
+
+        if (!_pendingCreatedActors.Remove(gameObjectPtr, out var pending))
+            return;
+
+        try
+        {
+            if (drawObjectPtr != nint.Zero)
+            {
+                var chara = (Character*)gameObjectPtr;
+                var cb = (CharacterBase*)drawObjectPtr;
+                var c = pending.Compiled;
+
+                if (cb->GetModelType() == CharacterBase.ModelType.Human)
+                {
+                    if (c.ApplyVisor)
+                    {
+                        cb->VisorToggled = c.VisorToggled;
+                        cb->IsChangingVisor = true;
+                    }
+
+                    if (c.ApplyVieraEars)
+                    {
+                        cb->HideVieraEars = !c.ShowVieraEars;
+                        cb->VieraEarsChanging = true;
+                    }
+
+                    if (c.ApplyHat)
+                        chara->DrawData.HideHeadgear(0, !c.ShowHat);
+
+                    if (c.ApplyWeapon)
+                        chara->DrawData.HideWeapons(!c.ShowWeapon);
+                }
+
+                _appliedGlamourerByAddress[pending.ActorAddress] = (drawObjectPtr, c.Signature);
+            }
+
+            _boneInjectorDirtyRequested = true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"OnCreatedCharacterBase post-apply warning: {ex.Message}");
+        }
+    }
+
+    private unsafe (bool IsNonHuman, CharacterBase.ModelType CurrentModelType, uint EffectiveModelCharaId, nint DrawObjPtr, nint ActorAddress) InspectLiveActorState(int objectIndex)
+    {
+        if (objectIndex < 0 || objectIndex >= _objectTable.Length)
+            return (false, 0, 0, nint.Zero, nint.Zero);
+
+        var obj = _objectTable[objectIndex];
+        if (obj is null || obj.Address == nint.Zero)
+            return (false, 0, 0, nint.Zero, nint.Zero);
+
+        var chara = (Character*)obj.Address;
+        var mc1 = chara->ModelContainer.ModelCharaId > 0 ? (uint)chara->ModelContainer.ModelCharaId : 0u;
+        var mc2 = chara->ModelContainer.ModelCharaId_2 >= 0 ? (uint)chara->ModelContainer.ModelCharaId_2 : 0u;
+        var effMc = mc2 > 0 ? mc2 : mc1;
+
+        var drawObj = chara->GameObject.DrawObject;
+        var drawPtr = (nint)drawObj;
+        CharacterBase.ModelType modelType = 0;
+        if (drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase)
+            modelType = ((CharacterBase*)drawObj)->GetModelType();
+
+        var isNonHuman = effMc != 0 || (drawObj != null && modelType != CharacterBase.ModelType.Human);
+        return (isNonHuman, modelType, effMc, drawPtr, obj.Address);
     }
 
     public (bool Success, string Message) ApplyGlamourerDesignToNpc(
@@ -657,19 +1420,55 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         string actorName,
         GlamourerNpcProfile profile)
     {
-        if (!IsGlamourerAvailable)
-            return (false, "Glamourer IPC unavailable.");
-
         if (!profile.ApplyEquipment && !profile.ApplyCustomization)
             return (false, "Enable Apply Equipment or Apply Customization on the profile.");
 
         if (!TryDecodeGlamourerDesign(profile.DesignData, out var designObj, out var parseStatus) || designObj is null)
             return (false, parseStatus);
 
+        var compiled = GetOrCompileProfile(profile);
+        if (compiled is null)
+            return (false, "Failed to compile Glamourer design override.");
+
+        var state = InspectLiveActorState(objectIndex);
+        if (state.ActorAddress != nint.Zero)
+            _suppressedActorAddresses.Remove(state.ActorAddress);
+
+        if (state.IsNonHuman)
+        {
+            if (!IsPenumbraAvailable)
+                return (false, "Penumbra IPC unavailable (required to transform non-human NPCs).");
+
+            try
+            {
+                if (state.ActorAddress != nint.Zero)
+                {
+                    _manualOverridesByAddress[state.ActorAddress] = (profile.Clone(), compiled);
+                    _appliedGlamourerByAddress.Remove(state.ActorAddress);
+                    _lastRedrawTickByAddress[state.ActorAddress] = Environment.TickCount64;
+                }
+
+                var collInfo = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
+                if (collInfo.ObjectValid && collInfo.EffectiveCollection.Id != Guid.Empty)
+                    ApplyDesignModsToCollection(collInfo.EffectiveCollection.Id, compiled);
+
+                _penumbraRedrawObject.InvokeAction(objectIndex, 0);
+                _boneInjectorDirtyRequested = true;
+                return (true, $"Injected Glamourer design '{profile.ProfileName}' onto non-human '{actorName}' (ModelChara #{state.EffectiveModelCharaId} -> Human).");
+            }
+            catch (Exception ex)
+            {
+                _log.Warning($"Non-human Glamourer injection failed for '{actorName}': {ex.Message}");
+                return (false, $"Non-human Penumbra injection failed: {ex.Message}");
+            }
+        }
+
+        if (!IsGlamourerAvailable)
+            return (false, "Glamourer IPC unavailable.");
+
         try
         {
             var payload = BuildSafeDesignPayload(designObj, profile);
-            // ApplyFlag.Once (1) | Optional Equipment (2) | Optional Customization (4)
             ulong flags = 1ul;
             if (profile.ApplyEquipment) flags |= 2ul;
             if (profile.ApplyCustomization) flags |= 4ul;
@@ -678,11 +1477,13 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             if (ec != 0)
                 return (false, $"Glamourer ApplyState returned code {ec} for '{actorName}'.");
 
-            // In CutsceneSafeMode, do NOT invoke Penumbra redraw so running animations, emotes, and cutscenes never reset
             if (!profile.CutsceneSafeMode && IsPenumbraAvailable)
             {
                 try { _penumbraRedrawObject.InvokeAction(objectIndex, 0); } catch { /* ignore */ }
             }
+
+            if (state.ActorAddress != nint.Zero && state.DrawObjPtr != nint.Zero)
+                _appliedGlamourerByAddress[state.ActorAddress] = (state.DrawObjPtr, compiled.Signature);
 
             return (true, $"Injected Glamourer profile '{profile.ProfileName}' onto '{actorName}' (bones & animations preserved).");
         }
@@ -695,100 +1496,166 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public (bool Success, string Message) RevertNpcGlamourerDesign(int objectIndex, bool cutsceneSafeMode = true)
     {
-        if (!IsGlamourerAvailable)
-            return (false, "Glamourer IPC unavailable.");
+        var state = InspectLiveActorState(objectIndex);
+        if (state.ActorAddress != nint.Zero)
+        {
+            _suppressedActorAddresses.Add(state.ActorAddress);
+            _manualOverridesByAddress.Remove(state.ActorAddress);
+            _appliedGlamourerByAddress.Remove(state.ActorAddress);
+        }
 
-        try
+        var anyOk = false;
+        var messages = new List<string>();
+
+        if (IsPenumbraAvailable)
         {
-            var ec = _glamourerRevertState.InvokeFunc(objectIndex, 0u, 6ul);
-            if (!cutsceneSafeMode && IsPenumbraAvailable)
+            try
             {
-                try { _penumbraRedrawObject.InvokeAction(objectIndex, 0); } catch { /* ignore */ }
+                var collInfo = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
+                if (collInfo.ObjectValid && collInfo.EffectiveCollection.Id != Guid.Empty)
+                {
+                    _penumbraRemoveAllTempModSettings.InvokeFunc(collInfo.EffectiveCollection.Id, BoneForgeTempModSettingKey);
+                    _appliedTempModSettingsSigByCollection.Remove(collInfo.EffectiveCollection.Id);
+                }
             }
-            return ec == 0
-                ? (true, "Reverted target NPC's Glamourer design cleanly.")
-                : (false, $"Glamourer RevertState returned code {ec}.");
+            catch
+            {
+                // Ignore temp mod cleanup warnings
+            }
         }
-        catch (Exception ex)
+
+        if (IsGlamourerAvailable)
         {
-            return (false, $"Glamourer revert failed: {ex.Message}");
+            try
+            {
+                var ec = _glamourerRevertState.InvokeFunc(objectIndex, 0u, 6ul);
+                if (ec == 0)
+                {
+                    anyOk = true;
+                    messages.Add("Reverted Glamourer state");
+                }
+            }
+            catch (Exception ex)
+            {
+                messages.Add($"Glamourer revert warning: {ex.Message}");
+            }
         }
+
+        if ((state.IsNonHuman || !cutsceneSafeMode) && IsPenumbraAvailable)
+        {
+            try
+            {
+                _penumbraRedrawObject.InvokeAction(objectIndex, 0);
+                anyOk = true;
+                messages.Add("Redrew target back to native model");
+            }
+            catch { /* ignore */ }
+        }
+
+        return (anyOk, messages.Count > 0 ? string.Join("; ", messages) + "." : "Reverted target.");
     }
 
     public unsafe bool ProcessAutoGlamourerProfiles(IObjectTable objectTable, Configuration config)
     {
-        if (!IsGlamourerAvailable || config.GlamourerProfiles.Count == 0)
-            return false;
+        var injectedAny = _boneInjectorDirtyRequested;
+        _boneInjectorDirtyRequested = false;
+
+        if (!IsGlamourerAvailable && !IsPenumbraAvailable)
+            return injectedAny;
 
         var now = Environment.TickCount64;
         if (!_forceGlamourerScan && now - _lastGlamourerScanTick < 350)
-            return false;
+            return injectedAny;
 
         _lastGlamourerScanTick = now;
         _forceGlamourerScan = false;
 
+        if (config.GlamourerProfiles.Count == 0 && _manualOverridesByAddress.Count == 0)
+            return injectedAny;
+
         var activeProfiles = config.GlamourerProfiles
             .Where(p => p.AutoApply && !string.IsNullOrWhiteSpace(p.DesignData))
             .ToList();
-        if (activeProfiles.Count == 0)
-            return false;
+        if (activeProfiles.Count == 0 && _manualOverridesByAddress.Count == 0)
+            return injectedAny;
 
-        var injectedAny = false;
-
-        if (_appliedGlamourerByEntity.Count > 512)
-            _appliedGlamourerByEntity.Clear();
+        if (_appliedGlamourerByAddress.Count > 512)
+            _appliedGlamourerByAddress.Clear();
+        if (_lastRedrawTickByAddress.Count > 512)
+            _lastRedrawTickByAddress.Clear();
 
         foreach (var obj in objectTable)
         {
             if (obj is null || obj.Address == nint.Zero)
                 continue;
 
-            var actorName = obj.Name.TextValue;
-            if (string.IsNullOrWhiteSpace(actorName))
+            var actorAddr = obj.Address;
+            if (_suppressedActorAddresses.Contains(actorAddr))
                 continue;
 
-            var chara = (Character*)obj.Address;
-            var drawPtr = (nint)chara->GameObject.DrawObject;
+            var chara = (Character*)actorAddr;
+            var drawObj = chara->GameObject.DrawObject;
+            var drawPtr = (nint)drawObj;
             if (drawPtr == nint.Zero)
                 continue;
 
-            var modelId = chara->ModelContainer.ModelCharaId > 0
-                ? (uint)chara->ModelContainer.ModelCharaId
-                : 0u;
+            var (actorName, mc1, mc2) = ExtractActorIdentity(chara);
+            var effMc = mc2 > 0 ? mc2 : mc1;
 
             GlamourerNpcProfile? matched = null;
-            for (var i = 0; i < activeProfiles.Count; i++)
+            if (_manualOverridesByAddress.TryGetValue(actorAddr, out var manual))
             {
-                var p = activeProfiles[i];
-                var idMatch = p.ModelId > 0 && p.ModelId == modelId;
-                var nameMatch = !string.IsNullOrWhiteSpace(p.ActorNamePattern) &&
-                                actorName.Contains(p.ActorNamePattern, StringComparison.OrdinalIgnoreCase);
-                if (idMatch || nameMatch)
+                matched = manual.Profile;
+            }
+            else
+            {
+                for (var i = 0; i < activeProfiles.Count; i++)
                 {
-                    matched = p;
-                    break;
+                    if (MatchesGlamourerProfile(activeProfiles[i], actorName, mc1, mc2, 0))
+                    {
+                        matched = activeProfiles[i];
+                        break;
+                    }
                 }
             }
 
             if (matched is null)
                 continue;
 
-            var signature =
-                $"{matched.Id}:{matched.UpdatedAt.UtcTicks}:{matched.ApplyEquipment}:{matched.ApplyCustomization}:" +
-                $"{matched.PreserveBonesAndAnimations}:{matched.CutsceneSafeMode}:{matched.ForceHumanModelIdForDemiHuman}";
+            var signature = BuildProfileSignature(matched);
+            var currentModelType = drawObj->GetObjectType() == ObjectType.CharacterBase
+                ? ((CharacterBase*)drawObj)->GetModelType()
+                : 0;
+            var isNativeNonHuman = effMc != 0 || (currentModelType != 0 && currentModelType != CharacterBase.ModelType.Human);
 
-            if (_appliedGlamourerByEntity.TryGetValue(obj.EntityId, out var prev) &&
+            if (_appliedGlamourerByAddress.TryGetValue(actorAddr, out var prev) &&
                 prev.DrawObjPtr == drawPtr &&
                 prev.Signature == signature)
             {
-                continue;
+                if (!isNativeNonHuman || !matched.ForceHumanModelIdForDemiHuman || currentModelType == CharacterBase.ModelType.Human)
+                    continue;
             }
 
-            var (ok, _) = ApplyGlamourerDesignToNpc(obj.ObjectIndex, actorName, matched);
-            if (ok)
+            if (isNativeNonHuman)
             {
-                _appliedGlamourerByEntity[obj.EntityId] = (drawPtr, signature);
-                injectedAny = true;
+                if (_lastRedrawTickByAddress.TryGetValue(actorAddr, out var lastRedraw) && now - lastRedraw < 1500)
+                    continue;
+
+                var (ok, _) = ApplyGlamourerDesignToNpc(obj.ObjectIndex, string.IsNullOrWhiteSpace(actorName) ? $"Model#{effMc}" : actorName, matched);
+                if (ok)
+                {
+                    _lastRedrawTickByAddress[actorAddr] = now;
+                    injectedAny = true;
+                }
+            }
+            else if (IsGlamourerAvailable)
+            {
+                var (ok, _) = ApplyGlamourerDesignToNpc(obj.ObjectIndex, actorName, matched);
+                if (ok)
+                {
+                    _appliedGlamourerByAddress[actorAddr] = (drawPtr, signature);
+                    injectedAny = true;
+                }
             }
         }
 
@@ -797,6 +1664,34 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public void Dispose()
     {
-        _appliedGlamourerByEntity.Clear();
+        if (_hooksSubscribed)
+        {
+            try
+            {
+                _penumbraCreatingCharacterBase.Unsubscribe(OnCreatingCharacterBase);
+                _penumbraCreatedCharacterBase.Unsubscribe(OnCreatedCharacterBase);
+            }
+            catch
+            {
+                // Ignore IPC teardown errors
+            }
+            _hooksSubscribed = false;
+        }
+
+        if (IsPenumbraAvailable)
+        {
+            foreach (var collId in _appliedTempModSettingsSigByCollection.Keys.ToList())
+            {
+                try { _penumbraRemoveAllTempModSettings.InvokeFunc(collId, BoneForgeTempModSettingKey); } catch { /* ignore */ }
+            }
+        }
+
+        _appliedTempModSettingsSigByCollection.Clear();
+        _appliedGlamourerByAddress.Clear();
+        _manualOverridesByAddress.Clear();
+        _pendingCreatedActors.Clear();
+        _compiledDesignCache.Clear();
+        _lastRedrawTickByAddress.Clear();
+        _suppressedActorAddresses.Clear();
     }
 }
