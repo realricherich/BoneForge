@@ -881,7 +881,14 @@ export async function downloadDevPluginZip(
       if (!res.ok) {
         throw new Error(`Failed to load prebuilt ${fileName} (${res.status})`);
       }
+      const contentType = res.headers.get('content-type') ?? '';
+      if (contentType.includes('text/html')) {
+        throw new Error(`Unexpected HTML response when fetching ${fileName}`);
+      }
       const bytes = await res.arrayBuffer();
+      if (bytes.byteLength === 0) {
+        throw new Error(`Empty response when fetching ${fileName}`);
+      }
       zip.file(`BoneForge/${fileName}`, bytes);
     }),
   );
@@ -926,7 +933,12 @@ export async function downloadDevPluginZip(
     zip.file(`Source/${file.path}`, file.content);
   }
 
-  const blob = await zip.generateAsync({type: 'blob'});
+  const zipBytes = await zip.generateAsync({
+    type: 'uint8array',
+    compression: 'DEFLATE',
+    compressionOptions: {level: 6},
+  });
+  const blob = new Blob([zipBytes.buffer as ArrayBuffer], {type: 'application/zip'});
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -934,5 +946,5 @@ export async function downloadDevPluginZip(
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

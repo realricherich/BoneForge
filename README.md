@@ -16,7 +16,7 @@ A Dalamud ImGui plugin (**API 15 / .NET 10**) for **Final Fantasy XIV** with a c
 4. Type `/boneforge` in chat to open the window.
 
 ### Drop-In Update (Manual Zip)
-If you prefer a manual install or drop-in update, download [`BoneForge/devPlugin/BoneForge.zip`](BoneForge/devPlugin/BoneForge.zip) and extract it directly into `%appdata%\XIVLauncher\devPlugins\` (or `~/.xlcore/devPlugins/` on Linux), overwriting any existing files, then enable **Dev Plugins** in `/xlsettings` (or `/xldev`).
+If you prefer a manual install or drop-in update, download [`BoneForge.zip`](https://raw.githubusercontent.com/realricherich/BoneForge/main/BoneForge/devPlugin/BoneForge.zip) (or use **Download Drop-In Plugin (.zip)** in the Web Studio) and extract the `BoneForge/` folder into `%appdata%\XIVLauncher\devPlugins\` (or `~/.xlcore/devPlugins/` on Linux), overwriting any existing files, then enable **Dev Plugins** in `/xlsettings` (or `/xldev`).
 
 ---
 
