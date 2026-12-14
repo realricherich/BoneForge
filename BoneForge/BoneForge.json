@@ -1,9 +1,9 @@
 {
-  "Author": "BoneForge Contributors",
+  "Author": "richerich",
   "Name": "BoneForge",
   "InternalName": "BoneForge",
   "AssemblyVersion": "1.0.0.0",
-  "Description": "Interactive FFXIV Model Viewer with expansion-filtered NPC & Demi-Human browsing, live Body Mod smallclothes/skin injection, auto-populated Glamourer NPC profiles with native/human animation support, and Penumbra/Glamourer IPC.",
+  "Description": "Interactive FFXIV Model Viewer with expansion-filtered NPC & Demi-Human browsing, live Body Mod smallclothes/skin injection, auto-populated Glamourer NPC profiles with native/human animation support, and Penumbra/Glamourer IPC. Author: richerich.",
   "Punchline": "Model Viewer, Body Mod smallclothes injection & Glamourer NPC profiles.",
   "ApplicableVersion": "any",
   "Tags": [
@@ -23,5 +23,5 @@
   "LoadSync": false,
   "CanUnloadAsync": false,
   "SupportsProfiles": true,
-  "IconUrl": ""
+  "IconUrl": "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/devPlugin/BoneForge/images/icon.png"
 }

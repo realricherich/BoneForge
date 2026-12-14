@@ -874,7 +874,7 @@ export async function downloadDevPluginZip(
   const zip = new JSZip();
 
   // 1. Prebuilt direct drop-in devPlugin folder (copy straight to %appdata%\XIVLauncher\devPlugins\BoneForge\)
-  const prebuiltFiles = ['BoneForge.dll', 'BoneForge.deps.json', 'BoneForge.json'];
+  const prebuiltFiles = ['BoneForge.dll', 'BoneForge.deps.json', 'BoneForge.json', 'images/icon.png'];
   await Promise.all(
     prebuiltFiles.map(async (fileName) => {
       const res = await fetch(`/devPlugin/BoneForge/${fileName}`);

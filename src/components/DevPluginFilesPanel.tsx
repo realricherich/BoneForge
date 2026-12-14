@@ -22,22 +22,30 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
   return (
     <div className="space-y-6">
       <div className="bg-[#111827] border border-slate-800 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-1.5">
-            <h2 className="text-base font-semibold text-slate-100">
-              Dalamud Dev Plugin (API 15 · Author: richerich)
-            </h2>
-            <InfoTooltip
-              align="left"
-              title="Drop-In Installation"
-              text="The zip includes the compiled BoneForge folder (DLL, deps, and JSON manifest) ready to drop into XIVLauncher devPlugins, plus full C# source files."
-            />
+        <div className="flex items-start sm:items-center gap-3.5">
+          <img
+            src="/devPlugin/BoneForge/images/icon.png"
+            alt="BoneForge plugin icon"
+            referrerPolicy="no-referrer"
+            className="w-11 h-11 rounded-lg border border-slate-700/80 object-cover shrink-0 bg-slate-900"
+          />
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-base font-semibold text-slate-100">
+                Dalamud Dev Plugin (API 15 · Author: richerich)
+              </h2>
+              <InfoTooltip
+                align="left"
+                title="Drop-In Installation"
+                text="The zip includes the compiled BoneForge folder (DLL, deps, icon, and JSON manifest) ready to drop into XIVLauncher devPlugins, plus full C# source files."
+              />
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Extract the <code className="text-slate-200">BoneForge/</code> folder into{' '}
+              <code className="text-blue-300">%appdata%\XIVLauncher\devPlugins\BoneForge\</code>, enable Dev Plugins in{' '}
+              <code className="text-slate-200">/xlsettings</code>, and type <code className="text-slate-200">/boneforge</code> in-game.
+            </p>
           </div>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Extract the <code className="text-slate-200">BoneForge/</code> folder into{' '}
-            <code className="text-blue-300">%appdata%\XIVLauncher\devPlugins\BoneForge\</code>, enable Dev Plugins in{' '}
-            <code className="text-slate-200">/xlsettings</code>, and type <code className="text-slate-200">/boneforge</code> in-game.
-          </p>
         </div>
 
         <button
