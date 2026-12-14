@@ -12,6 +12,16 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const activeFile = PLUGIN_SOURCE_FILES.find((f) => f.path === selectedPath) ?? PLUGIN_SOURCE_FILES[0];
+  const pluginVersion = (() => {
+    try {
+      const manifest = PLUGIN_SOURCE_FILES.find((f) => f.path === 'BoneForge/BoneForge.json');
+      if (!manifest) return '1.1.1.9';
+      const parsed = JSON.parse(manifest.content) as {AssemblyVersion?: string};
+      return parsed.AssemblyVersion ?? '1.1.1.9';
+    } catch {
+      return '1.1.1.9';
+    }
+  })();
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(activeFile.content);
@@ -32,7 +42,7 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
           <div className="space-y-1">
             <div className="flex items-center gap-1.5">
               <h2 className="text-base font-semibold text-slate-100">
-                Dalamud Dev Plugin (API 15 · Author: richerich)
+                Dalamud Dev Plugin (v{pluginVersion} · API 15 · Author: richerich)
               </h2>
               <InfoTooltip
                 align="left"
