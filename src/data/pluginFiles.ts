@@ -24,7 +24,7 @@ export const PLUGIN_SOURCE_FILES: PluginSourceFile[] = [
     path: 'README.md',
     name: 'README.md',
     language: 'markdown',
-    description: 'Third-party plugin repository URL, devPlugin setup & current feature guide.',
+    description: 'Third-party plugin repository URL, drop-in zip update, and feature overview.',
     content: readmeRaw,
   },
   {
