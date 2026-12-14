@@ -24,7 +24,7 @@ export const PLUGIN_SOURCE_FILES: PluginSourceFile[] = [
     path: 'README.md',
     name: 'README.md',
     language: 'markdown',
-    description: 'Build & %appdata%\\XIVLauncher\\devPlugins\\ installation guide.',
+    description: 'Third-party plugin repository URL, devPlugin setup & current feature guide.',
     content: readmeRaw,
   },
   {
@@ -115,21 +115,21 @@ export const PLUGIN_SOURCE_FILES: PluginSourceFile[] = [
     path: 'BoneForge/Services/BoneInjector.cs',
     name: 'BoneInjector.cs',
     language: 'csharp',
-    description: 'Coordinates per-frame injection across actors and selected catalog models, syncing CustomizePlus IPC.',
+    description: 'Coordinates per-frame bone injection across live actors and selected catalog models.',
     content: injectorRaw,
   },
   {
     path: 'BoneForge/Ipc/CustomizePlusIpc.cs',
     name: 'CustomizePlusIpc.cs',
     language: 'csharp',
-    description: 'Dalamud IPC wrapper for CustomizePlus temporary profiles.',
+    description: 'Read-only Dalamud IPC observer that displays what CustomizePlus reports for the target.',
     content: ipcRaw,
   },
   {
     path: 'BoneForge/Ipc/PenumbraGlamourerIpc.cs',
     name: 'PenumbraGlamourerIpc.cs',
     language: 'csharp',
-    description: 'Penumbra file-swap IPC, saved Glamourer design scanner, and bone-safe NPC Glamourer injector.',
+    description: 'Penumbra/Glamourer NPC injector with native animation datapath preservation and Havok bone-name remapping.',
     content: penumbraGlamourerRaw,
   },
   {

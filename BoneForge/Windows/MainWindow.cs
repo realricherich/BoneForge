@@ -604,36 +604,22 @@ public sealed class MainWindow : Window, IDisposable
         ImGui.Checkbox("Follow Game Target", ref _autoFollowGameTarget);
         DrawHelpTooltip("Follow Game Target", "Automatically switches the viewer to whichever character or NPC you target in-game or in GPose.");
 
-        // Line 2: CustomizePlus live controls moved directly into the Main Window (no JSON list)
+        // Line 2: Read-only CustomizePlus observer (BoneForge relies strictly on what CustomizePlus reports)
+        var reportedCplus = liveObj is not null
+            ? _cplusIpc.GetReportedProfileSummary((ushort)liveObj.ObjectIndex)
+            : null;
+        var cplusText = !_cplusIpc.IsAvailable
+            ? $"CustomizePlus: {_cplusIpc.ApiVersionText}"
+            : reportedCplus is { HasActiveProfile: true }
+                ? $"CustomizePlus Reported: {reportedCplus.ProfileName} ({reportedCplus.BoneCount} bones)"
+                : "CustomizePlus Reported: None";
         ImGui.TextColored(
-            _cplusIpc.IsAvailable ? new Vector4(0.42f, 0.90f, 0.55f, 1f) : new Vector4(0.95f, 0.72f, 0.35f, 1f),
-            $"CustomizePlus IPC: {(_cplusIpc.IsAvailable ? $"Connected ({_cplusIpc.ApiVersionText})" : _cplusIpc.ApiVersionText)}");
+            _cplusIpc.IsAvailable ? new Vector4(0.42f, 0.90f, 0.55f, 1f) : new Vector4(0.75f, 0.78f, 0.82f, 1f),
+            cplusText);
         ImGui.SameLine();
-        if (ImGui.SmallButton("Reconnect C+"))
+        if (ImGui.SmallButton("Refresh C+"))
             _cplusIpc.RefreshAvailability();
-
-        ImGui.SameLine();
-        var autoPush = _config.AutoPushCustomizePlusIpc;
-        if (ImGui.Checkbox("Auto-sync CustomizePlus", ref autoPush))
-        {
-            _config.AutoPushCustomizePlusIpc = autoPush;
-            _pluginInterface.SavePluginConfig(_config);
-        }
-        DrawHelpTooltip("Auto-sync CustomizePlus", "Pushes bone sliders and Body Mod edits live to CustomizePlus via IPC without generating profile JSON files.");
-
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Apply to CustomizePlus Now"))
-        {
-            if (liveObj is null)
-            {
-                _statusMessage = "No live target selected in-game to receive CustomizePlus IPC updates.";
-            }
-            else
-            {
-                var (_, msg, _) = _boneInjector.PushCatalogRulesToCustomizePlus(liveObj, ctx.Rules);
-                _statusMessage = msg;
-            }
-        }
+        DrawHelpTooltip("CustomizePlus Status", "Read-only observer displaying whichever active profile CustomizePlus currently reports for the live target.");
     }
 
     private static readonly string[] NpcExpansionLabels =
@@ -1383,7 +1369,6 @@ public sealed class MainWindow : Window, IDisposable
                     MatchesActorForProfile(liveObj.Name.TextValue, ctx.IsCatalogModel ? 0u : ctx.ModelId, saved))
                 {
                     var (_, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(liveObj.ObjectIndex, liveObj.Name.TextValue, saved);
-                    _boneInjector.MarkDirty();
                     _statusMessage = $"Saved/overwrote profile '{saved.ProfileName}' — {msg}";
                 }
             }
@@ -1398,9 +1383,7 @@ public sealed class MainWindow : Window, IDisposable
                 else
                 {
                     var previewProfile = BuildGlamourerProfileFromEditor();
-                    var (ok, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(liveObj.ObjectIndex, liveObj.Name.TextValue, previewProfile);
-                    if (ok)
-                        _boneInjector.MarkDirty();
+                    var (_, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(liveObj.ObjectIndex, liveObj.Name.TextValue, previewProfile);
                     _statusMessage = msg;
                 }
             }
@@ -1479,7 +1462,6 @@ public sealed class MainWindow : Window, IDisposable
                         if (ImGui.SmallButton("Inject##inj"))
                         {
                             var (_, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(liveObj.ObjectIndex, liveObj.Name.TextValue, profile);
-                            _boneInjector.MarkDirty();
                             _statusMessage = msg;
                         }
                     }
@@ -1706,9 +1688,6 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         _assetLoader.InvalidateCache();
-
-        if (_config.AutoPushCustomizePlusIpc && liveObj is not null)
-            _boneInjector.PushCatalogRulesToCustomizePlus(liveObj, ctx.Rules);
 
         _activeBodyModStatuses[ctx.ContextKey] = new ActiveBodyModStatus(
             ctx.ContextKey,

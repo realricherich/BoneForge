@@ -1,22 +1,29 @@
-using BoneForge.Models;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
-using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace BoneForge.Ipc;
 
+public sealed record CustomizePlusReportedProfile(
+    bool HasActiveProfile,
+    Guid? ProfileId,
+    string ProfileName,
+    int BoneCount);
+
 /// <summary>
-/// Wraps CustomizePlus IPC endpoints so bones injected onto boss/NPC models by BoneForge
-/// can be pushed to and adjusted via CustomizePlus temporary profiles.
+/// Read-only CustomizePlus IPC observer.
+/// BoneForge never pushes, creates, or overwrites CustomizePlus profiles; it only reads what CustomizePlus reports.
 /// </summary>
 public sealed class CustomizePlusIpc : IDisposable
 {
     private readonly IPluginLog _log;
     private readonly ICallGateSubscriber<(int, int)> _getApiVersion;
     private readonly ICallGateSubscriber<ushort, (int, Guid?)> _getActiveProfileId;
-    private readonly ICallGateSubscriber<ushort, string, (int, Guid?)> _setTemporaryProfile;
-    private readonly ICallGateSubscriber<ushort, int> _deleteTemporaryProfile;
+    private readonly ICallGateSubscriber<Guid, (int, string?)> _getProfileByUniqueId;
+
+    private readonly Dictionary<ushort, (long Tick, CustomizePlusReportedProfile Summary)> _reportedCache = [];
+    private readonly Dictionary<Guid, (string Name, int BoneCount)> _profileMetaCache = [];
 
     public bool IsAvailable { get; private set; }
     public string ApiVersionText { get; private set; } = "Unavailable";
@@ -27,14 +34,16 @@ public sealed class CustomizePlusIpc : IDisposable
         _log = log;
         _getApiVersion = pluginInterface.GetIpcSubscriber<(int, int)>("CustomizePlus.General.GetApiVersion");
         _getActiveProfileId = pluginInterface.GetIpcSubscriber<ushort, (int, Guid?)>("CustomizePlus.Profile.GetActiveProfileIdOnCharacter");
-        _setTemporaryProfile = pluginInterface.GetIpcSubscriber<ushort, string, (int, Guid?)>("CustomizePlus.Profile.SetTemporaryProfileOnCharacter");
-        _deleteTemporaryProfile = pluginInterface.GetIpcSubscriber<ushort, int>("CustomizePlus.Profile.DeleteTemporaryProfileOnCharacter");
+        _getProfileByUniqueId = pluginInterface.GetIpcSubscriber<Guid, (int, string?)>("CustomizePlus.Profile.GetByUniqueId");
 
         RefreshAvailability();
     }
 
     public void RefreshAvailability()
     {
+        _reportedCache.Clear();
+        _profileMetaCache.Clear();
+
         try
         {
             var (major, minor) = _getApiVersion.InvokeFunc();
@@ -65,68 +74,69 @@ public sealed class CustomizePlusIpc : IDisposable
         }
     }
 
-    public (bool Success, Guid? ProfileId, string PayloadJson) PushTemporaryProfile(
-        ushort objectIndex,
-        string characterName,
-        IEnumerable<BoneInjectionRule> rules)
+    public CustomizePlusReportedProfile GetReportedProfileSummary(ushort objectIndex)
     {
-        var payloadJson = BuildCustomizePlusProfileJson(characterName, rules);
         if (!IsAvailable)
-            return (false, null, payloadJson);
+            return new CustomizePlusReportedProfile(false, null, "Not Active", 0);
+
+        var now = Environment.TickCount64;
+        if (_reportedCache.TryGetValue(objectIndex, out var cached) && now - cached.Tick < 350)
+            return cached.Summary;
+
+        var id = GetActiveProfileId(objectIndex);
+        CustomizePlusReportedProfile summary;
+        if (id is null || id.Value == Guid.Empty)
+        {
+            summary = new CustomizePlusReportedProfile(false, null, "None", 0);
+        }
+        else
+        {
+            var (name, boneCount) = ResolveProfileMetadata(id.Value);
+            summary = new CustomizePlusReportedProfile(true, id, name, boneCount);
+        }
+
+        if (_reportedCache.Count > 128)
+            _reportedCache.Clear();
+        _reportedCache[objectIndex] = (now, summary);
+        return summary;
+    }
+
+    private (string Name, int BoneCount) ResolveProfileMetadata(Guid uniqueId)
+    {
+        if (_profileMetaCache.TryGetValue(uniqueId, out var cached))
+            return cached;
+
+        var name = uniqueId.ToString("N")[..8];
+        var boneCount = 0;
 
         try
         {
-            var (code, guid) = _setTemporaryProfile.InvokeFunc(objectIndex, payloadJson);
-            if (code == 0)
-                return (true, guid, payloadJson);
-
-            LastError = $"CustomizePlus IPC returned status code {code}.";
-            return (false, null, payloadJson);
-        }
-        catch (Exception ex)
-        {
-            LastError = ex.Message;
-            _log.Warning($"Failed pushing CustomizePlus temporary profile: {ex.Message}");
-            return (false, null, payloadJson);
-        }
-    }
-
-    public void ClearTemporaryProfile(ushort objectIndex)
-    {
-        if (!IsAvailable) return;
-        try
-        {
-            _deleteTemporaryProfile.InvokeFunc(objectIndex);
-        }
-        catch (Exception ex)
-        {
-            _log.Debug($"ClearTemporaryProfile failed: {ex.Message}");
-        }
-    }
-
-    public static string BuildCustomizePlusProfileJson(string characterName, IEnumerable<BoneInjectionRule> rules)
-    {
-        var boneDict = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (var rule in rules.Where(r => r.Enabled && r.SyncWithCustomizePlus))
-        {
-            boneDict[rule.BoneName] = new
+            var (code, json) = _getProfileByUniqueId.InvokeFunc(uniqueId);
+            if (code == 0 && !string.IsNullOrWhiteSpace(json))
             {
-                Translation = new { X = rule.LiveTranslation.X, Y = rule.LiveTranslation.Y, Z = rule.LiveTranslation.Z },
-                Rotation = new { X = rule.LiveRotationDeg.X, Y = rule.LiveRotationDeg.Y, Z = rule.LiveRotationDeg.Z },
-                Scaling = new { X = rule.LiveScale.X, Y = rule.LiveScale.Y, Z = rule.LiveScale.Z },
-            };
+                var obj = JObject.Parse(json);
+                var parsedName = obj["Name"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(parsedName))
+                    name = parsedName.Trim();
+                if (obj["Bones"] is JObject bonesObj)
+                    boneCount = bonesObj.Count;
+            }
+        }
+        catch
+        {
+            // Fall back to short GUID if CustomizePlus profile details aren't exposed
         }
 
-        var profile = new
-        {
-            Version = 4,
-            Name = $"BoneForge::{characterName}",
-            IsEnabled = true,
-            Bones = boneDict,
-        };
-
-        return JsonConvert.SerializeObject(profile, Formatting.Indented);
+        if (_profileMetaCache.Count > 256)
+            _profileMetaCache.Clear();
+        var meta = (name, boneCount);
+        _profileMetaCache[uniqueId] = meta;
+        return meta;
     }
 
-    public void Dispose() { }
+    public void Dispose()
+    {
+        _reportedCache.Clear();
+        _profileMetaCache.Clear();
+    }
 }

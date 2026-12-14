@@ -1,4 +1,3 @@
-using BoneForge.Ipc;
 using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
@@ -6,19 +5,17 @@ using Dalamud.Plugin.Services;
 namespace BoneForge.Services;
 
 /// <summary>
-/// Coordinates per-frame skeleton augmentation across active actors and selected catalog models,
-/// and pushes CustomizePlus-compatible temporary profiles via IPC whenever rules change.
+/// Coordinates skeleton bone rule storage across active actors and catalog models.
 /// </summary>
 public sealed class BoneInjector(
     Configuration config,
     SkeletonService skeletonService,
-    CustomizePlusIpc cplusIpc,
     IObjectTable objectTable,
     IPluginLog log) : IDisposable
 {
     private readonly Dictionary<uint, List<BoneInjectionRule>> _sessionRulesByObjectId = [];
     private readonly Dictionary<string, List<BoneInjectionRule>> _catalogRulesByModelId = new(StringComparer.OrdinalIgnoreCase);
-    private bool _cplusSyncDirty;
+    private readonly HashSet<uint> _checkedNoMatchEntityIds = [];
 
     public IReadOnlyList<BoneInjectionRule> GetRulesForObject(IGameObject? obj)
     {
@@ -53,11 +50,9 @@ public sealed class BoneInjector(
         {
             var cloned = matchedProfile.Rules.Select(r => r.Clone()).ToList();
             _sessionRulesByObjectId[obj.EntityId] = cloned;
-            _cplusSyncDirty = true;
             return cloned;
         }
 
-        // Automatic bone injection for Demi-Humans, Bosses, and Human/NPC actors (strictly bone-only, never triggers Body Mod swap)
         snap ??= skeletonService.InspectActor(obj);
         var modelId = snap?.ModelId ?? 0;
 
@@ -69,7 +64,6 @@ public sealed class BoneInjector(
         {
             var autoBoss = bossMatch.RecommendedRules.Select(r => r.Clone()).ToList();
             _sessionRulesByObjectId[obj.EntityId] = autoBoss;
-            _cplusSyncDirty = true;
             return autoBoss;
         }
 
@@ -81,7 +75,6 @@ public sealed class BoneInjector(
         {
             var autoDemi = demiMatch.HumanConversionRules.Select(r => r.Clone()).ToList();
             _sessionRulesByObjectId[obj.EntityId] = autoDemi;
-            _cplusSyncDirty = true;
             return autoDemi;
         }
 
@@ -96,7 +89,6 @@ public sealed class BoneInjector(
             if (autoMissing.Count > 0)
             {
                 _sessionRulesByObjectId[obj.EntityId] = autoMissing;
-                _cplusSyncDirty = true;
                 return autoMissing;
             }
         }
@@ -169,7 +161,6 @@ public sealed class BoneInjector(
             .Select(g => g.First().Clone())
             .ToList();
         _sessionRulesByObjectId[obj.EntityId] = list;
-        _cplusSyncDirty = true;
     }
 
     public void AddOrMergeRules(IGameObject obj, IEnumerable<BoneInjectionRule> incomingRules, bool overwriteExisting)
@@ -181,7 +172,6 @@ public sealed class BoneInjector(
         }
 
         MergeRulesIntoList(list, incomingRules, overwriteExisting);
-        _cplusSyncDirty = true;
     }
 
     private static void MergeRulesIntoList(
@@ -209,10 +199,7 @@ public sealed class BoneInjector(
     public void RemoveRule(IGameObject obj, Guid ruleId)
     {
         if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var list))
-        {
             list.RemoveAll(r => r.Id == ruleId);
-            _cplusSyncDirty = true;
-        }
     }
 
     public void SaveProfileForActor(IGameObject obj, uint modelId)
@@ -248,10 +235,6 @@ public sealed class BoneInjector(
         _checkedNoMatchEntityIds.Clear();
     }
 
-    public void MarkDirty() => _cplusSyncDirty = true;
-
-    private readonly HashSet<uint> _checkedNoMatchEntityIds = [];
-
     public void OnFrameworkUpdate()
     {
         if (!config.AutoApplyEnabled)
@@ -262,38 +245,9 @@ public sealed class BoneInjector(
             if (obj is null) continue;
 
             var rules = EnsureAutoRulesForActor(obj);
-
             if (rules is { Count: > 0 })
-            {
                 skeletonService.ApplyRulesToActor(obj, rules);
-
-                if (_cplusSyncDirty && config.AutoPushCustomizePlusIpc && cplusIpc.IsAvailable)
-                {
-                    cplusIpc.PushTemporaryProfile((ushort)obj.ObjectIndex, obj.Name.TextValue, rules);
-                }
-            }
         }
-
-        _cplusSyncDirty = false;
-    }
-
-    public (bool Success, string Message, string Json) PushToCustomizePlusNow(IGameObject obj)
-    {
-        var rules = GetRulesForObject(obj);
-        var (ok, guid, json) = cplusIpc.PushTemporaryProfile((ushort)obj.ObjectIndex, obj.Name.TextValue, rules);
-        return ok
-            ? (true, $"Pushed temporary profile {guid} to CustomizePlus for {obj.Name.TextValue}.", json)
-            : (false, $"CustomizePlus IPC unavailable ({cplusIpc.LastError}). Profile JSON generated for manual import.", json);
-    }
-
-    public (bool Success, string Message, string Json) PushCatalogRulesToCustomizePlus(
-        IGameObject obj,
-        IReadOnlyList<BoneInjectionRule> rules)
-    {
-        var (ok, guid, json) = cplusIpc.PushTemporaryProfile((ushort)obj.ObjectIndex, obj.Name.TextValue, rules);
-        return ok
-            ? (true, $"Pushed temporary profile {guid} to CustomizePlus for {obj.Name.TextValue}.", json)
-            : (false, $"CustomizePlus IPC unavailable ({cplusIpc.LastError}). Profile JSON generated for manual import.", json);
     }
 
     private ActorBoneProfile? FindMatchingProfile(string actorName, uint modelId)
@@ -309,11 +263,7 @@ public sealed class BoneInjector(
         foreach (var obj in objectTable)
         {
             if (obj is not null)
-            {
                 skeletonService.ClearActorState(obj.Address);
-                if (cplusIpc.IsAvailable)
-                    cplusIpc.ClearTemporaryProfile((ushort)obj.ObjectIndex);
-            }
         }
 
         _sessionRulesByObjectId.Clear();

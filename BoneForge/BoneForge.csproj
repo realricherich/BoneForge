@@ -15,9 +15,9 @@
     <InternalName>BoneForge</InternalName>
     <Version>1.0.0.0</Version>
     <Punchline>Model Viewer, Body Mod Smallclothes Injection &amp; Glamourer NPC Overrides for Dalamud.</Punchline>
-    <Description>Interactive FFXIV Model Viewer and runtime Body Mod / Human skeleton injector for bosses, Demi-Humans, and story NPCs across all expansions, with auto-populated Glamourer NPC profiles, smallclothes gear/skin previews, and Penumbra/CustomizePlus IPC.</Description>
+    <Description>Interactive FFXIV Model Viewer and runtime Body Mod / Human skeleton injector for bosses, Demi-Humans, and story NPCs across all expansions, with auto-populated Glamourer NPC profiles, native/human animation datapath preservation, smallclothes gear/skin previews, and Penumbra/Glamourer IPC.</Description>
     <DalamudApiLevel>15</DalamudApiLevel>
-    <Tags>pose;skeleton;bones;customizeplus;glamourer;penumbra;gpose;npc;boss;bibo;yas;ivcs</Tags>
+    <Tags>pose;skeleton;bones;glamourer;penumbra;gpose;npc;boss;bibo;yas;ivcs</Tags>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(DALAMUD_HOME)' != ''">

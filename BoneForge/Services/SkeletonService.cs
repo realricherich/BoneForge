@@ -277,6 +277,24 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         if (gameObject.Address == nint.Zero)
             return;
 
+        var hasAnyLiveDelta = false;
+        for (var i = 0; i < rules.Count; i++)
+        {
+            var r = rules[i];
+            if (!r.Enabled)
+                continue;
+            if (r.LiveTranslation != Vector3.Zero ||
+                r.LiveRotationDeg != Vector3.Zero ||
+                Vector3.DistanceSquared(r.LiveScale, Vector3.One) >= 0.00001f)
+            {
+                hasAnyLiveDelta = true;
+                break;
+            }
+        }
+
+        if (!hasAnyLiveDelta)
+            return;
+
         var chara = (Character*)gameObject.Address;
         var drawObj = chara->GameObject.DrawObject;
         if (drawObj is null || drawObj->GetObjectType() != ObjectType.CharacterBase)

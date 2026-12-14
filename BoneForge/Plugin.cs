@@ -39,6 +39,7 @@ public sealed class Plugin : IDalamudPlugin
         ITargetManager targetManager,
         IDataManager dataManager,
         ITextureProvider textureProvider,
+        IGameInteropProvider gameInterop,
         IPluginLog pluginLog)
     {
         _pluginInterface = pluginInterface;
@@ -49,11 +50,11 @@ public sealed class Plugin : IDalamudPlugin
         _config = _pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
 
         _skeletonService = new SkeletonService(pluginLog);
-        _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, _config, dataManager, objectTable, pluginLog);
+        _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, _config, dataManager, objectTable, gameInterop, pluginLog);
         _assetLoader = new GameModelAssetLoader(dataManager, _penumbraGlamourerIpc, pluginLog);
         _modBoneImporter = new ModBoneImporter();
         _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, pluginLog);
-        _boneInjector = new BoneInjector(_config, _skeletonService, _customizePlusIpc, objectTable, pluginLog);
+        _boneInjector = new BoneInjector(_config, _skeletonService, objectTable, pluginLog);
 
         _mainWindow = new MainWindow(
             _config,
@@ -87,9 +88,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        if (_penumbraGlamourerIpc.ProcessAutoGlamourerProfiles(_objectTable, _config))
-            _boneInjector.MarkDirty();
-
+        _penumbraGlamourerIpc.ProcessAutoGlamourerProfiles(_objectTable, _config);
         _boneInjector.OnFrameworkUpdate();
     }
 

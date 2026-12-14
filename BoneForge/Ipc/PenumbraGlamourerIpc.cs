@@ -1,14 +1,22 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using BoneForge.Models;
 using BoneForge.Services;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Hooking;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Animation;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using FFXIVClientStructs.Havok.Animation.Animation;
+using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
+using FFXIVClientStructs.Havok.Animation.Rig;
 using Lumina.Excel.Sheets;
 using Newtonsoft.Json.Linq;
 
@@ -93,9 +101,49 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         public string ModsSignature { get; init; } = string.Empty;
     }
 
+    private sealed record ConvertedActorMeta(
+        nint ActorAddress,
+        int ObjectIndex,
+        uint NativeModelCharaId,
+        uint NativeModelId,
+        string NativeFolder,
+        string NativeCode);
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private unsafe delegate byte* ResolvePapPathDelegate(
+        CharacterBase* charaBase,
+        byte* pathBuffer,
+        nuint pathBufferSize,
+        uint unkAnimationIndex,
+        byte* animationName);
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private unsafe delegate byte* ResolveTmbPathDelegate(
+        CharacterBase* charaBase,
+        byte* pathBuffer,
+        nuint pathBufferSize,
+        byte* timelineName);
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private unsafe delegate void CreateAnimationControlDelegate(
+        AnimationController* controller,
+        hkaAnimationBinding* animationBinding,
+        byte startEasedIn,
+        short maxCycles);
+
+    private static readonly Regex HumanPrefixRegex =
+        new(@"chara/human/c\d{4}/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AnimSlotRegex =
+        new(@"/animation/a\d{4}/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SklbCodeRegex =
+        new(@"([cdm]\d{4})([bf]\d{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly Configuration _config;
     private readonly IDataManager _dataManager;
     private readonly IObjectTable _objectTable;
+    private readonly IGameInteropProvider _gameInterop;
     private readonly IPluginLog _log;
     private readonly string _pluginConfigsDir;
 
@@ -125,15 +173,25 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly Dictionary<string, (string Tag, Guid CollectionId, int Priority)> _appliedTempMods = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<nint, (nint DrawObjPtr, string Signature)> _appliedGlamourerByAddress = [];
     private readonly Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled)> _manualOverridesByAddress = [];
-    private readonly Dictionary<nint, (nint ActorAddress, CompiledGlamourerOverride Compiled)> _pendingCreatedActors = [];
+    private readonly Dictionary<nint, (nint ActorAddress, CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta)> _pendingCreatedActors = [];
+    private readonly Dictionary<nint, ConvertedActorMeta> _convertedActorsByDrawObj = [];
     private readonly Dictionary<string, CompiledGlamourerOverride> _compiledDesignCache = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, string> _appliedTempModSettingsSigByCollection = [];
     private readonly Dictionary<nint, long> _lastRedrawTickByAddress = [];
     private readonly HashSet<nint> _suppressedActorAddresses = [];
 
+    // Animation datapath routing & Havok track-to-bone remapping caches
+    private Hook<ResolvePapPathDelegate>? _resolvePapHook;
+    private Hook<ResolveTmbPathDelegate>? _resolveTmbHook;
+    private Hook<CreateAnimationControlDelegate>? _createAnimControlHook;
+    private readonly Dictionary<string, string?> _papRouteCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> _tmbRouteCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string[]?> _sklbBoneCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<nint, nint> _papByBindingPtr = [];
+    private readonly Dictionary<nint, (short[] OriginalIndices, nint AppliedSkeletonPtr)> _remappedBindings = [];
+
     private long _lastGlamourerScanTick;
     private bool _forceGlamourerScan;
-    private bool _boneInjectorDirtyRequested;
     private bool _hooksSubscribed;
 
     public bool IsPenumbraAvailable { get; private set; }
@@ -147,11 +205,13 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         Configuration config,
         IDataManager dataManager,
         IObjectTable objectTable,
+        IGameInteropProvider gameInterop,
         IPluginLog log)
     {
         _config = config;
         _dataManager = dataManager;
         _objectTable = objectTable;
+        _gameInterop = gameInterop;
         _log = log;
         _pluginConfigsDir = pluginInterface.ConfigDirectory.Parent?.FullName ?? string.Empty;
 
@@ -177,6 +237,7 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         _glamourerRevertState = pluginInterface.GetIpcSubscriber<int, uint, ulong, int>("Glamourer.RevertState");
 
         TrySubscribePenumbraHooks();
+        TryEnsureCreateAnimControlHook();
         RefreshAvailability();
     }
 
@@ -1273,6 +1334,10 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             if (!isNativeNonHuman && !compiled.ForceHuman)
                 return;
 
+            var nativeMeta = isNativeNonHuman
+                ? ResolveNativeActorMeta(chara, incomingModelId, mc1, mc2)
+                : null;
+
             ApplyDesignModsToCollection(collectionId, compiled);
 
             if (compiled.ApplyCustomization)
@@ -1334,8 +1399,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 }
             }
 
-            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled);
-            _log.Debug($"BoneForge transformed CreatingCharacterBase for '{actorName}' (Model {incomingModelId} -> {compiled.TargetModelId}).");
+            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled, nativeMeta);
+            _log.Debug($"BoneForge transformed CreatingCharacterBase for '{actorName}' (Model {incomingModelId} -> {compiled.TargetModelId}, Native={nativeMeta?.NativeCode ?? "Human"}).");
         }
         catch (Exception ex)
         {
@@ -1361,6 +1426,9 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
                 if (cb->GetModelType() == CharacterBase.ModelType.Human)
                 {
+                    TryEnsureHumanPathHooks((Human*)cb);
+                    TryEnsureCreateAnimControlHook();
+
                     if (c.ApplyVisor)
                     {
                         cb->VisorToggled = c.VisorToggled;
@@ -1378,12 +1446,18 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
                     if (c.ApplyWeapon)
                         chara->DrawData.HideWeapons(!c.ShowWeapon);
+
+                    if (pending.NativeMeta is not null)
+                    {
+                        _convertedActorsByDrawObj[drawObjectPtr] = pending.NativeMeta;
+                        _papRouteCache.Clear();
+                        _tmbRouteCache.Clear();
+                        SyncConvertedActorAnimationBindings(cb, pending.NativeMeta.NativeModelCharaId);
+                    }
                 }
 
                 _appliedGlamourerByAddress[pending.ActorAddress] = (drawObjectPtr, c.Signature);
             }
-
-            _boneInjectorDirtyRequested = true;
         }
         catch (Exception ex)
         {
@@ -1453,7 +1527,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     ApplyDesignModsToCollection(collInfo.EffectiveCollection.Id, compiled);
 
                 _penumbraRedrawObject.InvokeAction(objectIndex, 0);
-                _boneInjectorDirtyRequested = true;
                 return (true, $"Injected Glamourer design '{profile.ProfileName}' onto non-human '{actorName}' (ModelChara #{state.EffectiveModelCharaId} -> Human).");
             }
             catch (Exception ex)
@@ -1497,12 +1570,18 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     public (bool Success, string Message) RevertNpcGlamourerDesign(int objectIndex, bool cutsceneSafeMode = true)
     {
         var state = InspectLiveActorState(objectIndex);
+        if (state.DrawObjPtr != nint.Zero)
+            _convertedActorsByDrawObj.Remove(state.DrawObjPtr);
+
         if (state.ActorAddress != nint.Zero)
         {
             _suppressedActorAddresses.Add(state.ActorAddress);
             _manualOverridesByAddress.Remove(state.ActorAddress);
             _appliedGlamourerByAddress.Remove(state.ActorAddress);
         }
+
+        if (_convertedActorsByDrawObj.Count == 0)
+            RestoreAllRemappedBindings();
 
         var anyOk = false;
         var messages = new List<string>();
@@ -1555,29 +1634,28 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         return (anyOk, messages.Count > 0 ? string.Join("; ", messages) + "." : "Reverted target.");
     }
 
-    public unsafe bool ProcessAutoGlamourerProfiles(IObjectTable objectTable, Configuration config)
+    public unsafe void ProcessAutoGlamourerProfiles(IObjectTable objectTable, Configuration config)
     {
-        var injectedAny = _boneInjectorDirtyRequested;
-        _boneInjectorDirtyRequested = false;
+        ProcessConvertedActorAnimations();
 
         if (!IsGlamourerAvailable && !IsPenumbraAvailable)
-            return injectedAny;
+            return;
 
         var now = Environment.TickCount64;
         if (!_forceGlamourerScan && now - _lastGlamourerScanTick < 350)
-            return injectedAny;
+            return;
 
         _lastGlamourerScanTick = now;
         _forceGlamourerScan = false;
 
         if (config.GlamourerProfiles.Count == 0 && _manualOverridesByAddress.Count == 0)
-            return injectedAny;
+            return;
 
         var activeProfiles = config.GlamourerProfiles
             .Where(p => p.AutoApply && !string.IsNullOrWhiteSpace(p.DesignData))
             .ToList();
         if (activeProfiles.Count == 0 && _manualOverridesByAddress.Count == 0)
-            return injectedAny;
+            return;
 
         if (_appliedGlamourerByAddress.Count > 512)
             _appliedGlamourerByAddress.Clear();
@@ -1643,27 +1721,744 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
                 var (ok, _) = ApplyGlamourerDesignToNpc(obj.ObjectIndex, string.IsNullOrWhiteSpace(actorName) ? $"Model#{effMc}" : actorName, matched);
                 if (ok)
-                {
                     _lastRedrawTickByAddress[actorAddr] = now;
-                    injectedAny = true;
-                }
             }
             else if (IsGlamourerAvailable)
             {
                 var (ok, _) = ApplyGlamourerDesignToNpc(obj.ObjectIndex, actorName, matched);
                 if (ok)
-                {
                     _appliedGlamourerByAddress[actorAddr] = (drawPtr, signature);
-                    injectedAny = true;
+            }
+        }
+    }
+
+    private unsafe ConvertedActorMeta? ResolveNativeActorMeta(Character* chara, uint incomingModelId, uint mc1, uint mc2)
+    {
+        var mcSheet = _dataManager.GetExcelSheet<ModelChara>();
+        if (mcSheet is null)
+            return null;
+
+        foreach (var candidateId in new[] { incomingModelId, mc2, mc1 })
+        {
+            if (candidateId == 0)
+                continue;
+            if (!mcSheet.TryGetRow(candidateId, out var row))
+                continue;
+
+            string? folder = row.Type switch
+            {
+                2 => "demihuman",
+                3 => "monster",
+                _ => null,
+            };
+            if (folder is null || row.Model == 0)
+                continue;
+
+            var codePrefix = folder[0];
+            return new ConvertedActorMeta(
+                (nint)chara,
+                chara->GameObject.ObjectIndex,
+                candidateId,
+                row.Model,
+                folder,
+                $"{codePrefix}{row.Model:D4}");
+        }
+
+        return null;
+    }
+
+    private unsafe void TryEnsureHumanPathHooks(Human* human)
+    {
+        if (human == null || human->VirtualTable == null)
+            return;
+
+        if (_resolvePapHook is null)
+        {
+            try
+            {
+                var papAddr = (nint)human->VirtualTable->ResolvePapPath;
+                if (papAddr != nint.Zero)
+                {
+                    _resolvePapHook = _gameInterop.HookFromAddress<ResolvePapPathDelegate>(papAddr, ResolvePapPathDetour);
+                    _resolvePapHook.Enable();
                 }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"ResolvePapPath hook setup deferred: {ex.Message}");
             }
         }
 
-        return injectedAny;
+        if (_resolveTmbHook is null)
+        {
+            try
+            {
+                var tmbAddr = (nint)human->VirtualTable->ResolveTmbPath;
+                if (tmbAddr != nint.Zero)
+                {
+                    _resolveTmbHook = _gameInterop.HookFromAddress<ResolveTmbPathDelegate>(tmbAddr, ResolveTmbPathDetour);
+                    _resolveTmbHook.Enable();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"ResolveTmbPath hook setup deferred: {ex.Message}");
+            }
+        }
+    }
+
+    private unsafe void TryEnsureCreateAnimControlHook()
+    {
+        if (_createAnimControlHook is not null)
+            return;
+
+        try
+        {
+            var addr = AnimationController.Addresses.CreateAnimationControl.Value;
+            if (addr != nint.Zero)
+            {
+                _createAnimControlHook = _gameInterop.HookFromAddress<CreateAnimationControlDelegate>(addr, CreateAnimationControlDetour);
+                _createAnimControlHook.Enable();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"CreateAnimationControl hook setup skipped: {ex.Message}");
+        }
+    }
+
+    private unsafe byte* ResolvePapPathDetour(
+        CharacterBase* charaBase,
+        byte* pathBuffer,
+        nuint pathBufferSize,
+        uint unkAnimationIndex,
+        byte* animationName)
+    {
+        var ret = _resolvePapHook!.Original(charaBase, pathBuffer, pathBufferSize, unkAnimationIndex, animationName);
+        if (charaBase == null || ret == null || pathBuffer == null || pathBufferSize <= 1)
+            return ret;
+
+        if (!_convertedActorsByDrawObj.TryGetValue((nint)charaBase, out var meta))
+            return ret;
+
+        try
+        {
+            var humanPath = Marshal.PtrToStringUTF8((nint)ret);
+            if (string.IsNullOrWhiteSpace(humanPath))
+                return ret;
+
+            var animName = animationName != null ? (Marshal.PtrToStringUTF8((nint)animationName) ?? string.Empty) : string.Empty;
+            var rewritten = ResolveBestAnimationPath(meta, humanPath, animName, isTmb: false);
+            if (!string.IsNullOrEmpty(rewritten))
+                WritePathBuffer(pathBuffer, pathBufferSize, rewritten);
+        }
+        catch
+        {
+            // Fall back safely to humanPath on malformed string
+        }
+
+        return ret;
+    }
+
+    private unsafe byte* ResolveTmbPathDetour(
+        CharacterBase* charaBase,
+        byte* pathBuffer,
+        nuint pathBufferSize,
+        byte* timelineName)
+    {
+        var ret = _resolveTmbHook!.Original(charaBase, pathBuffer, pathBufferSize, timelineName);
+        if (charaBase == null || ret == null || pathBuffer == null || pathBufferSize <= 1)
+            return ret;
+
+        if (!_convertedActorsByDrawObj.TryGetValue((nint)charaBase, out var meta))
+            return ret;
+
+        try
+        {
+            var humanPath = Marshal.PtrToStringUTF8((nint)ret);
+            if (string.IsNullOrWhiteSpace(humanPath))
+                return ret;
+
+            var tlName = timelineName != null ? (Marshal.PtrToStringUTF8((nint)timelineName) ?? string.Empty) : string.Empty;
+            var rewritten = ResolveBestAnimationPath(meta, humanPath, tlName, isTmb: true);
+            if (!string.IsNullOrEmpty(rewritten))
+                WritePathBuffer(pathBuffer, pathBufferSize, rewritten);
+        }
+        catch
+        {
+            // Fall back safely to humanPath
+        }
+
+        return ret;
+    }
+
+    private string? ResolveBestAnimationPath(ConvertedActorMeta meta, string humanPath, string animName, bool isTmb)
+    {
+        if (!humanPath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        // Keep facial animations on Human face skeleton so blinking/lip-sync stay aligned
+        if (humanPath.Contains("/animation/f", StringComparison.OrdinalIgnoreCase) ||
+            humanPath.EndsWith("/face.pap", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var cache = isTmb ? _tmbRouteCache : _papRouteCache;
+        var cacheKey = $"{meta.ObjectIndex}|{meta.NativeCode}|{humanPath}";
+        if (cache.TryGetValue(cacheKey, out var cached))
+            return cached;
+
+        var nativePrimary = HumanPrefixRegex.Replace(humanPath, $"chara/{meta.NativeFolder}/{meta.NativeCode}/");
+        string? nativeFallback = null;
+        if (!isTmb)
+        {
+            var slotReplaced = AnimSlotRegex.Replace(nativePrimary, "/animation/a0001/");
+            if (!string.Equals(slotReplaced, nativePrimary, StringComparison.OrdinalIgnoreCase))
+                nativeFallback = slotReplaced;
+        }
+
+        var isHumanSocial = IsHumanSocialAnimation(humanPath, animName);
+        string? chosen = null;
+
+        if (isHumanSocial)
+        {
+            if (IsPathModdedInPenumbra(nativePrimary, meta.ObjectIndex) &&
+                !IsPathModdedInPenumbra(humanPath, meta.ObjectIndex))
+            {
+                chosen = nativePrimary;
+            }
+            // Otherwise keep humanPath so all human emotes, poses, dances, and modded custom animations work
+        }
+        else
+        {
+            if (IsPathModdedInPenumbra(nativePrimary, meta.ObjectIndex))
+                chosen = nativePrimary;
+            else if (nativeFallback is not null && IsPathModdedInPenumbra(nativeFallback, meta.ObjectIndex))
+                chosen = nativeFallback;
+            else if (_dataManager.FileExists(nativePrimary))
+                chosen = nativePrimary;
+            else if (nativeFallback is not null && _dataManager.FileExists(nativeFallback))
+                chosen = nativeFallback;
+            // Otherwise keep humanPath so human-only animations/emotes/mods play seamlessly
+        }
+
+        if (cache.Count > 1024)
+            cache.Clear();
+        cache[cacheKey] = chosen;
+        return chosen;
+    }
+
+    private bool IsPathModdedInPenumbra(string gamePath, int objectIndex)
+    {
+        var resolved = ResolvePenumbraPath(gamePath, objectIndex);
+        return !string.IsNullOrWhiteSpace(resolved) &&
+               !string.Equals(resolved, gamePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsHumanSocialAnimation(string humanPath, string animName)
+    {
+        return ContainsSocialKeyword(humanPath) || ContainsSocialKeyword(animName);
+
+        static bool ContainsSocialKeyword(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            return text.Contains("/emote", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("emote/", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/dance", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/pose", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/sit", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/sleep", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/doze", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/fashion", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/umbrella", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/eat", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/drink", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/hug", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/dote", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/clap", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/wave", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/pray", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/toast", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/cheer", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/playdead", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("cbnm", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("cbbm", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static unsafe void WritePathBuffer(byte* pathBuffer, nuint pathBufferSize, string value)
+    {
+        if (pathBuffer == null || pathBufferSize <= 1)
+            return;
+
+        var byteCount = Encoding.UTF8.GetByteCount(value);
+        if (byteCount >= (int)pathBufferSize)
+            return;
+
+        var span = new Span<byte>(pathBuffer, (int)pathBufferSize);
+        var written = Encoding.UTF8.GetBytes(value, span);
+        span[written] = 0;
+    }
+
+    private unsafe void CreateAnimationControlDetour(
+        AnimationController* controller,
+        hkaAnimationBinding* animationBinding,
+        byte startEasedIn,
+        short maxCycles)
+    {
+        try
+        {
+            if (_convertedActorsByDrawObj.Count > 0 && controller != null && animationBinding != null)
+            {
+                var pap = controller->PapResourceHandle;
+                if (pap != null)
+                {
+                    if (_papByBindingPtr.Count > 2048)
+                        _papByBindingPtr.Clear();
+                    _papByBindingPtr[(nint)animationBinding] = (nint)pap;
+
+                    var matchedMeta = FindConvertedActorForBinding(pap, animationBinding);
+                    if (matchedMeta is { TargetCbPtr: not 0 } match)
+                    {
+                        var targetCb = (CharacterBase*)match.TargetCbPtr;
+                        if (targetCb->Skeleton != null && targetCb->Skeleton->PartialSkeletonCount > 0)
+                        {
+                            var partial = &targetCb->Skeleton->PartialSkeletons[0];
+                            var pose = partial->GetHavokPose(0);
+                            if (pose != null && pose->Skeleton != null)
+                                TryRemapBindingForActor(animationBinding, pap, pose->Skeleton, match.Meta.NativeModelCharaId);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Never interrupt native Havok animation control construction
+        }
+
+        _createAnimControlHook!.Original(controller, animationBinding, startEasedIn, maxCycles);
+    }
+
+    private unsafe (nint TargetCbPtr, ConvertedActorMeta Meta)? FindConvertedActorForBinding(
+        PartialAnimationPackResourceHandle* pap,
+        hkaAnimationBinding* binding)
+    {
+        var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
+        var origSkelName = binding->OriginalSkeletonName.String ?? string.Empty;
+
+        foreach (var obj in _objectTable)
+        {
+            if (obj is null || obj.Address == nint.Zero)
+                continue;
+
+            var chara = (Character*)obj.Address;
+            var drawObj = chara->GameObject.DrawObject;
+            if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+                continue;
+
+            if (!_convertedActorsByDrawObj.TryGetValue((nint)drawObj, out var meta))
+                continue;
+
+            var cb = (CharacterBase*)drawObj;
+            if (pap != null && CharacterBaseReferencesPap(cb, pap))
+                return ((nint)cb, meta);
+
+            if (!string.IsNullOrEmpty(papPath) &&
+                papPath.Contains($"/{meta.NativeCode}/", StringComparison.OrdinalIgnoreCase))
+            {
+                return ((nint)cb, meta);
+            }
+
+            if (!string.IsNullOrEmpty(origSkelName) &&
+                origSkelName.StartsWith(meta.NativeCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return ((nint)cb, meta);
+            }
+        }
+
+        return null;
+    }
+
+    private static unsafe bool CharacterBaseReferencesPap(CharacterBase* cb, PartialAnimationPackResourceHandle* pap)
+    {
+        if (cb == null || pap == null)
+            return false;
+
+        var containers = cb->SkeletonAnimationContainers;
+        for (var i = 0; i < containers.Length; i++)
+        {
+            ref var c = ref containers[i];
+            foreach (var p in c.PapVector1)
+            {
+                if ((nint)p.Value == (nint)pap) return true;
+            }
+            foreach (var p in c.PapVector2)
+            {
+                if ((nint)p.Value == (nint)pap) return true;
+            }
+            foreach (var p in c.PapVector3)
+            {
+                if ((nint)p.Value == (nint)pap) return true;
+            }
+        }
+
+        return false;
+    }
+
+    private unsafe void ProcessConvertedActorAnimations()
+    {
+        if (_convertedActorsByDrawObj.Count == 0)
+            return;
+
+        var liveDrawObjs = new HashSet<nint>();
+        foreach (var obj in _objectTable)
+        {
+            if (obj is null || obj.Address == nint.Zero)
+                continue;
+
+            var chara = (Character*)obj.Address;
+            var drawObj = chara->GameObject.DrawObject;
+            var drawPtr = (nint)drawObj;
+            if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+                continue;
+
+            if (_convertedActorsByDrawObj.TryGetValue(drawPtr, out var meta))
+            {
+                liveDrawObjs.Add(drawPtr);
+                SyncConvertedActorAnimationBindings((CharacterBase*)drawObj, meta.NativeModelCharaId);
+            }
+        }
+
+        if (liveDrawObjs.Count != _convertedActorsByDrawObj.Count)
+        {
+            foreach (var key in _convertedActorsByDrawObj.Keys.ToList())
+            {
+                if (!liveDrawObjs.Contains(key))
+                    _convertedActorsByDrawObj.Remove(key);
+            }
+        }
+
+        if (_convertedActorsByDrawObj.Count == 0 && _remappedBindings.Count > 0)
+            RestoreAllRemappedBindings();
+    }
+
+    private unsafe void SyncConvertedActorAnimationBindings(CharacterBase* cb, uint nativeModelCharaId)
+    {
+        if (cb == null || cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null)
+            return;
+
+        var partialCount = cb->Skeleton->PartialSkeletonCount;
+        for (var p = 0; p < partialCount; p++)
+        {
+            var partial = &cb->Skeleton->PartialSkeletons[p];
+            var pose = partial->GetHavokPose(0);
+            if (pose == null || pose->Skeleton == null)
+                continue;
+
+            var targetSkel = pose->Skeleton;
+            var animSkelCount = partial->HavokAnimatedSkeletons.Length;
+            for (var a = 0; a < animSkelCount; a++)
+            {
+                var animSkel = partial->GetHavokAnimatedSkeleton(a);
+                if (animSkel == null)
+                    continue;
+
+                for (var c = 0; c < animSkel->AnimationControls.Length; c++)
+                {
+                    var ctrl = animSkel->AnimationControls[c].Value;
+                    if (ctrl == null)
+                        continue;
+
+                    var binding = ctrl->Binding.ptr;
+                    if (binding == null || binding->TransformTrackToBoneIndices.Length == 0)
+                        continue;
+
+                    PartialAnimationPackResourceHandle* pap = null;
+                    if (_papByBindingPtr.TryGetValue((nint)binding, out var papPtr))
+                        pap = (PartialAnimationPackResourceHandle*)papPtr;
+
+                    TryRemapBindingForActor(binding, pap, targetSkel, nativeModelCharaId);
+
+                    var tracks = binding->TransformTrackToBoneIndices;
+                    var weights = ctrl->TransformTrackWeights;
+                    var weightCount = weights.Length;
+                    for (var t = 0; t < tracks.Length && t < weightCount; t++)
+                    {
+                        if (tracks[t] < 0)
+                            weights[t] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    private unsafe bool HasConflictingUnconvertedActorUsingPap(
+        nint papPtr,
+        uint nativeModelCharaId,
+        nint targetSkeletonPtr)
+    {
+        if (papPtr == nint.Zero)
+            return false;
+
+        foreach (var obj in _objectTable)
+        {
+            if (obj is null || obj.Address == nint.Zero)
+                continue;
+
+            var chara = (Character*)obj.Address;
+            var drawObj = chara->GameObject.DrawObject;
+            var drawPtr = (nint)drawObj;
+            if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+                continue;
+
+            if (_convertedActorsByDrawObj.ContainsKey(drawPtr))
+                continue;
+
+            var cb = (CharacterBase*)drawObj;
+            if (cb->Skeleton == null || cb->Skeleton->PartialSkeletonCount <= 0)
+                continue;
+
+            var pose = cb->Skeleton->PartialSkeletons[0].GetHavokPose(0);
+            if (pose == null || (nint)pose->Skeleton == targetSkeletonPtr)
+                continue;
+
+            if (CharacterBaseReferencesPap(cb, (PartialAnimationPackResourceHandle*)papPtr))
+                return true;
+
+            var mc1 = chara->ModelContainer.ModelCharaId > 0 ? (uint)chara->ModelContainer.ModelCharaId : 0u;
+            var mc2 = chara->ModelContainer.ModelCharaId_2 >= 0 ? (uint)chara->ModelContainer.ModelCharaId_2 : 0u;
+            if (nativeModelCharaId > 0 && (mc1 == nativeModelCharaId || mc2 == nativeModelCharaId))
+                return true;
+        }
+
+        return false;
+    }
+
+    private unsafe void TryRemapBindingForActor(
+        hkaAnimationBinding* binding,
+        PartialAnimationPackResourceHandle* pap,
+        hkaSkeleton* targetSkeleton,
+        uint nativeModelCharaId)
+    {
+        if (binding == null || targetSkeleton == null || targetSkeleton->Bones.Length == 0)
+            return;
+
+        var bindingPtr = (nint)binding;
+        var targetSkelPtr = (nint)targetSkeleton;
+
+        if (_remappedBindings.TryGetValue(bindingPtr, out var existing))
+        {
+            if (existing.AppliedSkeletonPtr == targetSkelPtr)
+                return;
+
+            var restoreCount = Math.Min(existing.OriginalIndices.Length, binding->TransformTrackToBoneIndices.Length);
+            for (var i = 0; i < restoreCount; i++)
+                binding->TransformTrackToBoneIndices[i] = existing.OriginalIndices[i];
+            _remappedBindings.Remove(bindingPtr);
+        }
+
+        if (pap != null && HasConflictingUnconvertedActorUsingPap((nint)pap, nativeModelCharaId, targetSkelPtr))
+            return;
+
+        var sourceBoneNames = ResolveSourceBoneNames(pap, binding);
+        if (sourceBoneNames is null || sourceBoneNames.Length == 0)
+            return;
+
+        var targetBones = targetSkeleton->Bones;
+        var targetIndexByName = new Dictionary<string, short>(targetBones.Length, StringComparer.OrdinalIgnoreCase);
+        for (short i = 0; i < targetBones.Length; i++)
+        {
+            var bName = targetBones[i].Name.String;
+            if (!string.IsNullOrWhiteSpace(bName))
+                targetIndexByName.TryAdd(bName, i);
+        }
+
+        var tracks = binding->TransformTrackToBoneIndices;
+        var trackCount = tracks.Length;
+        var origCopy = new short[trackCount];
+        var mappedIndices = new short[trackCount];
+        var anyDiff = false;
+
+        for (var t = 0; t < trackCount; t++)
+        {
+            var origIdx = tracks[t];
+            origCopy[t] = origIdx;
+
+            short mapped = -1;
+            if (origIdx >= 0 && origIdx < sourceBoneNames.Length)
+            {
+                var srcName = sourceBoneNames[origIdx];
+                if (!string.IsNullOrEmpty(srcName) && targetIndexByName.TryGetValue(srcName, out var targetIdx))
+                    mapped = targetIdx;
+            }
+
+            mappedIndices[t] = mapped;
+            if (mapped != origIdx)
+                anyDiff = true;
+        }
+
+        if (!anyDiff)
+            return;
+
+        if (_remappedBindings.Count > 2048)
+            _remappedBindings.Clear();
+
+        _remappedBindings[bindingPtr] = (origCopy, targetSkelPtr);
+        for (var t = 0; t < trackCount; t++)
+            tracks[t] = mappedIndices[t];
+    }
+
+    private unsafe string[]? ResolveSourceBoneNames(
+        PartialAnimationPackResourceHandle* pap,
+        hkaAnimationBinding* binding)
+    {
+        if (pap != null && pap->HavokAnimationContainer != null)
+        {
+            var skeletons = pap->HavokAnimationContainer->Skeletons;
+            if (skeletons.Length > 0 && skeletons[0].ptr != null && skeletons[0].ptr->Bones.Length > 0)
+            {
+                var srcSkel = skeletons[0].ptr;
+                var names = new string[srcSkel->Bones.Length];
+                for (var i = 0; i < names.Length; i++)
+                    names[i] = srcSkel->Bones[i].Name.String ?? string.Empty;
+                return names;
+            }
+        }
+
+        var sklbPath = pap != null
+            ? InferSklbPathFromPapPath(pap->FileName.ToString())
+            : null;
+        sklbPath ??= InferSklbPathFromOriginalSkeletonName(binding->OriginalSkeletonName.String);
+
+        return string.IsNullOrEmpty(sklbPath) ? null : GetSklbBoneNames(sklbPath);
+    }
+
+    private static string? InferSklbPathFromPapPath(string? papPath)
+    {
+        if (string.IsNullOrWhiteSpace(papPath))
+            return null;
+
+        var norm = papPath.Replace('\\', '/');
+        var parts = norm.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        // chara/<folder>/<code>/animation/<slot>/...
+        if (parts.Length < 5 || !string.Equals(parts[0], "chara", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var folder = parts[1].ToLowerInvariant();
+        var code = parts[2].ToLowerInvariant();
+        var slot = parts[4].ToLowerInvariant();
+
+        if (folder == "human" && slot.StartsWith("f", StringComparison.Ordinal))
+            return $"chara/human/{code}/skeleton/face/{slot}/skl_{code}{slot}.sklb";
+
+        return folder switch
+        {
+            "human" => $"chara/human/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            "demihuman" => $"chara/demihuman/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            "monster" => $"chara/monster/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            _ => null,
+        };
+    }
+
+    private static string? InferSklbPathFromOriginalSkeletonName(string? skelName)
+    {
+        if (string.IsNullOrWhiteSpace(skelName))
+            return null;
+
+        var m = SklbCodeRegex.Match(skelName);
+        if (!m.Success)
+            return null;
+
+        var rootCode = m.Groups[1].Value.ToLowerInvariant();
+        var subCode = m.Groups[2].Value.ToLowerInvariant();
+        var folder = rootCode[0] switch
+        {
+            'c' => "human",
+            'd' => "demihuman",
+            'm' => "monster",
+            _ => null,
+        };
+        if (folder is null)
+            return null;
+
+        var category = subCode[0] == 'f' ? "face" : "base";
+        return $"chara/{folder}/{rootCode}/skeleton/{category}/{subCode}/skl_{rootCode}{subCode}.sklb";
+    }
+
+    private unsafe string[]? GetSklbBoneNames(string sklbPath)
+    {
+        if (_sklbBoneCache.TryGetValue(sklbPath, out var cached))
+            return cached;
+
+        string[]? result = null;
+        try
+        {
+            if (_dataManager.FileExists(sklbPath))
+            {
+                var handle = SkeletonResourceHandle.GetSync(sklbPath, nint.Zero, nint.Zero, 0);
+                if (handle != null)
+                {
+                    var skelHandle = (SkeletonResourceHandle*)handle;
+                    var havokSkel = skelHandle->HavokSkeleton;
+                    if (havokSkel != null && havokSkel->Bones.Length > 0)
+                    {
+                        result = new string[havokSkel->Bones.Length];
+                        for (var i = 0; i < result.Length; i++)
+                            result[i] = havokSkel->Bones[i].Name.String ?? string.Empty;
+                    }
+                    handle->DecRef();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"GetSklbBoneNames skipped for '{sklbPath}': {ex.Message}");
+        }
+
+        if (_sklbBoneCache.Count > 256)
+            _sklbBoneCache.Clear();
+        _sklbBoneCache[sklbPath] = result;
+        return result;
+    }
+
+    private unsafe void RestoreAllRemappedBindings()
+    {
+        foreach (var (bindingPtr, entry) in _remappedBindings)
+        {
+            try
+            {
+                var binding = (hkaAnimationBinding*)bindingPtr;
+                if (binding == null)
+                    continue;
+
+                var count = Math.Min(entry.OriginalIndices.Length, binding->TransformTrackToBoneIndices.Length);
+                for (var i = 0; i < count; i++)
+                    binding->TransformTrackToBoneIndices[i] = entry.OriginalIndices[i];
+            }
+            catch
+            {
+                // Ignore freed animation resources during shutdown/zone transition
+            }
+        }
+
+        _remappedBindings.Clear();
     }
 
     public void Dispose()
     {
+        _resolvePapHook?.Dispose();
+        _resolvePapHook = null;
+        _resolveTmbHook?.Dispose();
+        _resolveTmbHook = null;
+        _createAnimControlHook?.Dispose();
+        _createAnimControlHook = null;
+
+        RestoreAllRemappedBindings();
+
         if (_hooksSubscribed)
         {
             try
@@ -1690,8 +2485,13 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         _appliedGlamourerByAddress.Clear();
         _manualOverridesByAddress.Clear();
         _pendingCreatedActors.Clear();
+        _convertedActorsByDrawObj.Clear();
         _compiledDesignCache.Clear();
         _lastRedrawTickByAddress.Clear();
         _suppressedActorAddresses.Clear();
+        _papRouteCache.Clear();
+        _tmbRouteCache.Clear();
+        _sklbBoneCache.Clear();
+        _papByBindingPtr.Clear();
     }
 }
