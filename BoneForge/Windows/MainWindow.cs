@@ -1667,7 +1667,27 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         ImGui.SameLine();
-        ImGui.TextDisabled($"Scanned {rep.ScannedAt.LocalDateTime:HH:mm:ss}  |  Enabled Mods: {rep.TotalEnabledMods}  |  Anim-Affecting Mods: {rep.AnimAffectingModCount}");
+        ImGui.TextDisabled($"Scanned {rep.ScannedAt.LocalDateTime:HH:mm:ss}  |  Penumbra: {(rep.IsPenumbraRunning ? rep.PenumbraVersionText : "Offline")}  |  Enabled Mods: {rep.TotalEnabledMods}  |  Anim-Affecting Mods: {rep.AnimAffectingModCount}");
+
+        if (!string.IsNullOrWhiteSpace(rep.PenumbraModRoot))
+            ImGui.TextDisabled($"Mod Root: {rep.PenumbraModRoot}");
+
+        if (!string.IsNullOrWhiteSpace(rep.PluginIssueTitle))
+        {
+            ImGui.Spacing();
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.32f, 0.14f, 0.10f, 0.72f));
+            if (ImGui.BeginChild("##diag_plugin_issue", new Vector2(-1, 86f), true))
+            {
+                ImGui.TextColored(new Vector4(0.98f, 0.76f, 0.25f, 1f), $"Penumbra Plugin Notice: {rep.PluginIssueTitle}");
+                if (!string.IsNullOrWhiteSpace(rep.PluginIssueDetails))
+                    ImGui.TextWrapped(rep.PluginIssueDetails);
+                if (!string.IsNullOrWhiteSpace(rep.PluginIssueMitigation))
+                    ImGui.TextColored(new Vector4(0.58f, 0.92f, 0.65f, 1f), $"Action: {rep.PluginIssueMitigation}");
+            }
+            ImGui.EndChild();
+            ImGui.PopStyleColor();
+            return;
+        }
 
         ImGui.Separator();
 

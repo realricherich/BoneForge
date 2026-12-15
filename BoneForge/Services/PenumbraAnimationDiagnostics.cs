@@ -1,6 +1,5 @@
 using System.Text.RegularExpressions;
 using BoneForge.Ipc;
-using BoneForge.Models;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Newtonsoft.Json.Linq;
@@ -34,6 +33,8 @@ public sealed record PenumbraCollectionSummary(
 
 public sealed record PenumbraDiagnosticsReport(
     DateTimeOffset ScannedAt,
+    bool IsPenumbraRunning,
+    string PenumbraVersionText,
     string ActiveCollectionName,
     Guid ActiveCollectionId,
     string PenumbraModRoot,
@@ -43,12 +44,16 @@ public sealed record PenumbraDiagnosticsReport(
     int ErrorCount,
     int WarningCount,
     int InfoCount,
+    string? PluginIssueTitle,
+    string? PluginIssueDetails,
+    string? PluginIssueMitigation,
     List<PenumbraAnimDiagnosticItem> Items);
 
 /// <summary>
-/// Inspects Penumbra active/selected collections on disk + BoneForge live IPC overrides
-/// to detect any enabled mods modifying .pap, .sklb, .skp, .tmb, .phyb, .eid, or .avfx files
-/// that may cause animation distortion, skeleton mismatches, or FFXIV crashes.
+/// Inspects Penumbra active/selected collections (via live Penumbra IPC + disk fallback)
+/// and BoneForge live IPC overrides to detect any enabled mods modifying
+/// .pap, .sklb, .skp, .tmb, .phyb, .eid, or .avfx files that may cause animation distortion,
+/// skeleton mismatches, or FFXIV crashes.
 /// </summary>
 public sealed class PenumbraAnimationDiagnostics
 {
@@ -81,12 +86,20 @@ public sealed class PenumbraAnimationDiagnostics
         _log = log;
     }
 
+    private sealed class ResolvedModSetting
+    {
+        public bool Enabled;
+        public int Priority;
+        public Dictionary<string, List<string>>? OptionNames;
+        public Dictionary<string, long>? OptionMasks;
+    }
+
     private sealed class CollectionDef
     {
         public Guid Id;
         public string Name = string.Empty;
         public List<Guid> Inheritance = [];
-        public Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)> ModSettings =
+        public Dictionary<string, ResolvedModSetting> ModSettings =
             new(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -108,20 +121,50 @@ public sealed class PenumbraAnimationDiagnostics
         bool includeCleanInfoEntries = true,
         CancellationToken ct = default)
     {
+        _ipc.RefreshAvailability();
+
         var items = new List<PenumbraAnimDiagnosticItem>();
         var modRoot = _ipc.GetPenumbraModDirectory();
         var penDir = string.IsNullOrWhiteSpace(_pluginConfigsDir)
             ? string.Empty
             : Path.Combine(_pluginConfigsDir, "Penumbra");
+        var penConfigJson = string.IsNullOrWhiteSpace(_pluginConfigsDir)
+            ? string.Empty
+            : Path.Combine(_pluginConfigsDir, "Penumbra.json");
 
+        var isPenumbraRunning = _ipc.IsPenumbraAvailable;
+        var hasPenumbraDiskConfig = (!string.IsNullOrEmpty(penConfigJson) && File.Exists(penConfigJson))
+                                    || (!string.IsNullOrEmpty(penDir) && Directory.Exists(penDir));
+
+        // Load collections from disk and merge with live collections from Penumbra IPC
         var collections = LoadCollections(penDir);
+        var ipcCollections = _ipc.GetPenumbraCollectionsViaIpc();
+        foreach (var (cid, cname) in ipcCollections)
+        {
+            if (cid == Guid.Empty)
+                continue;
+            if (collections.TryGetValue(cid, out var existing))
+            {
+                if (!string.IsNullOrWhiteSpace(cname))
+                    existing.Name = cname;
+            }
+            else
+            {
+                collections[cid] = new CollectionDef
+                {
+                    Id = cid,
+                    Name = string.IsNullOrWhiteSpace(cname) ? cid.ToString("N")[..8] : cname,
+                };
+            }
+        }
+
         var (liveCollId, liveCollName) = _ipc.GetActiveCollectionForDiagnostics(targetObjectIndex);
 
         var targetCollId = requestedCollectionId is { } rid && rid != Guid.Empty
             ? rid
             : liveCollId != Guid.Empty
                 ? liveCollId
-                : ResolveDefaultCollectionId(penDir, collections);
+                : ResolveDefaultCollectionId(penDir, penConfigJson, collections);
 
         var activeCollName = collections.TryGetValue(targetCollId, out var activeCollDef)
             ? activeCollDef.Name
@@ -136,26 +179,54 @@ public sealed class PenumbraAnimationDiagnostics
             .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (string.IsNullOrWhiteSpace(modRoot) || !Directory.Exists(modRoot))
+        // Check plugin/mod-directory availability as a plugin status banner — NEVER as a fake mod row!
+        if (!isPenumbraRunning && !hasPenumbraDiskConfig)
         {
-            items.Add(new PenumbraAnimDiagnosticItem(
-                DiagnosticSeverity.Warning,
-                "Penumbra Config",
-                "Penumbra",
-                string.Empty,
-                0,
+            return BuildReport(
+                isPenumbraRunning,
+                _ipc.PenumbraVersionText,
                 activeCollName,
-                string.Empty,
-                "Penumbra ModDirectory not found or unset",
-                $"Checked '{penDir}'. Make sure Penumbra is installed and its Mod Directory is configured so BoneForge can audit animation & skeleton assets.",
-                "Configure Penumbra ModDirectory in Penumbra Settings."));
-
-            return BuildReport(activeCollName, targetCollId, modRoot, availableColls, 0, 0, items);
+                targetCollId,
+                modRoot,
+                availableColls,
+                0,
+                0,
+                "Penumbra plugin not detected",
+                $"Penumbra IPC is not active and no Penumbra configuration was found in '{_pluginConfigsDir}'.",
+                "Install and enable the Penumbra plugin in Dalamud, then click Scan Collection.",
+                items);
         }
 
-        // Resolve collection inheritance (most-specific collection wins over inherited parents)
-        var effectiveModSettings = ResolveInheritedModSettings(targetCollId, collections);
+        if (string.IsNullOrWhiteSpace(modRoot) || !Directory.Exists(modRoot))
+        {
+            return BuildReport(
+                isPenumbraRunning,
+                _ipc.PenumbraVersionText,
+                activeCollName,
+                targetCollId,
+                modRoot,
+                availableColls,
+                0,
+                0,
+                "Penumbra Mod Root Directory is unset or missing",
+                string.IsNullOrWhiteSpace(modRoot)
+                    ? "Penumbra is loaded, but its Root Mod Directory is currently empty."
+                    : $"Penumbra's configured Mod Directory does not exist on disk: '{modRoot}'.",
+                "Open Penumbra Settings -> General and verify your Root Directory path.",
+                items);
+        }
+
+        // Resolve effective enabled mods: prefer authoritative live Penumbra IPC first, then fall back to disk inheritance
+        var ipcModNames = _ipc.GetPenumbraModListViaIpc();
+        var effectiveModSettings = ResolveEffectiveModSettings(targetCollId, collections);
         var totalEnabledMods = effectiveModSettings.Values.Count(m => m.Enabled);
+
+        // Update enabled mod count in the collection dropdown entry for the scanned collection
+        for (var i = 0; i < availableColls.Count; i++)
+        {
+            if (availableColls[i].Id == targetCollId)
+                availableColls[i] = availableColls[i] with { EnabledModCount = totalEnabledMods };
+        }
 
         var contributions = new List<ModAssetContribution>();
         var animModDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -172,8 +243,11 @@ public sealed class PenumbraAnimationDiagnostics
             if (!Directory.Exists(modFolder))
                 continue;
 
-            var modName = ReadModName(modFolder, modDir);
-            var modContribs = ExtractModAnimContributions(modFolder, modDir, modName, setting.Priority, setting.Settings);
+            var modName = ipcModNames.TryGetValue(modDir, out var ipcName) && !string.IsNullOrWhiteSpace(ipcName)
+                ? ipcName.Trim()
+                : ReadModName(modFolder, modDir);
+
+            var modContribs = ExtractModAnimContributions(modFolder, modDir, modName, setting);
             if (modContribs.Count > 0)
             {
                 animModDirs.Add(modDir);
@@ -195,7 +269,7 @@ public sealed class PenumbraAnimationDiagnostics
                 contributions.Add(new ModAssetContribution
                 {
                     ModName = temp.Tag,
-                    ModDirectory = "(Temp IPC)",
+                    ModDirectory = "(BoneForge Temp IPC)",
                     Priority = temp.Priority,
                     SourceLabel = "BoneForge Temp Swap",
                     GamePath = NormalizeGamePath(gamePath),
@@ -206,10 +280,19 @@ public sealed class PenumbraAnimationDiagnostics
             }
         }
 
+        for (var i = 0; i < availableColls.Count; i++)
+        {
+            if (availableColls[i].Id == targetCollId)
+                availableColls[i] = availableColls[i] with { AnimModCount = animModDirs.Count };
+        }
+
         // Group contributions by normalized GamePath to detect effective winner & multi-mod priority conflicts
         var byGamePath = contributions
             .GroupBy(c => c.GamePath, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.Priority).ThenBy(x => x.ModName, StringComparer.OrdinalIgnoreCase).ToList(), StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(x => x.Priority).ThenBy(x => x.ModName, StringComparer.OrdinalIgnoreCase).ToList(),
+                StringComparer.OrdinalIgnoreCase);
 
         // Cache parsed .sklb files so we only parse each skeleton once
         var sklbCache = new Dictionary<string, HavokBinaryReader.ParsedSklbData?>(StringComparer.OrdinalIgnoreCase);
@@ -368,26 +451,38 @@ public sealed class PenumbraAnimationDiagnostics
             .ToList();
 
         return BuildReport(
+            isPenumbraRunning,
+            _ipc.PenumbraVersionText,
             activeCollName,
             targetCollId,
             modRoot,
             availableColls,
             totalEnabledMods,
             animModDirs.Count,
+            null,
+            null,
+            null,
             items);
     }
 
     private static PenumbraDiagnosticsReport BuildReport(
+        bool isPenumbraRunning,
+        string penumbraVersionText,
         string collName,
         Guid collId,
         string modRoot,
         List<PenumbraCollectionSummary> availableColls,
         int totalEnabledMods,
         int animAffectingModCount,
+        string? pluginIssueTitle,
+        string? pluginIssueDetails,
+        string? pluginIssueMitigation,
         List<PenumbraAnimDiagnosticItem> items)
     {
         return new PenumbraDiagnosticsReport(
             DateTimeOffset.UtcNow,
+            isPenumbraRunning,
+            penumbraVersionText,
             collName,
             collId,
             modRoot,
@@ -397,7 +492,38 @@ public sealed class PenumbraAnimationDiagnostics
             items.Count(i => i.Severity == DiagnosticSeverity.Error),
             items.Count(i => i.Severity == DiagnosticSeverity.Warning),
             items.Count(i => i.Severity == DiagnosticSeverity.Info),
+            pluginIssueTitle,
+            pluginIssueDetails,
+            pluginIssueMitigation,
             items);
+    }
+
+    private Dictionary<string, ResolvedModSetting> ResolveEffectiveModSettings(
+        Guid targetCollId,
+        Dictionary<Guid, CollectionDef> diskCollections)
+    {
+        // Prefer live Penumbra IPC (handles all collection inheritance, temporary settings, and option names directly)
+        if (_ipc.IsPenumbraAvailable && targetCollId != Guid.Empty)
+        {
+            var ipcAll = _ipc.GetPenumbraAllModSettingsViaIpc(targetCollId);
+            if (ipcAll is not null)
+            {
+                var map = new Dictionary<string, ResolvedModSetting>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (modDir, tuple) in ipcAll)
+                {
+                    map[modDir] = new ResolvedModSetting
+                    {
+                        Enabled = tuple.Enabled,
+                        Priority = tuple.Priority,
+                        OptionNames = tuple.Options,
+                    };
+                }
+                return map;
+            }
+        }
+
+        // Fallback: resolve inheritance from disk collections/*.json
+        return ResolveInheritedModSettingsFromDisk(targetCollId, diskCollections);
     }
 
     private void AnalyzeSklbMod(
@@ -810,18 +936,34 @@ public sealed class PenumbraAnimationDiagnostics
 
                         var enabled = modSet["Enabled"]?.Value<bool>() ?? false;
                         var priority = modSet["Priority"]?.Value<int>() ?? 0;
-                        var groupOpts = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                        var groupMasks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                        var groupNames = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
                         if (modSet["Settings"] is JObject grpObj)
                         {
                             foreach (var gProp in grpObj.Properties())
                             {
-                                if (long.TryParse(gProp.Value?.ToString(), out var mask))
-                                    groupOpts[gProp.Name] = mask;
+                                if (gProp.Value is JArray nameArr)
+                                {
+                                    groupNames[gProp.Name] = nameArr
+                                        .Select(t => t.ToString())
+                                        .Where(s => !string.IsNullOrEmpty(s))
+                                        .ToList();
+                                }
+                                else if (long.TryParse(gProp.Value?.ToString(), out var mask))
+                                {
+                                    groupMasks[gProp.Name] = mask;
+                                }
                             }
                         }
 
-                        def.ModSettings[prop.Name] = (enabled, priority, groupOpts);
+                        def.ModSettings[prop.Name] = new ResolvedModSetting
+                        {
+                            Enabled = enabled,
+                            Priority = priority,
+                            OptionNames = groupNames.Count > 0 ? groupNames : null,
+                            OptionMasks = groupMasks.Count > 0 ? groupMasks : null,
+                        };
                     }
                 }
 
@@ -836,32 +978,55 @@ public sealed class PenumbraAnimationDiagnostics
         return map;
     }
 
-    private static Guid ResolveDefaultCollectionId(string penDir, Dictionary<Guid, CollectionDef> collections)
+    private Guid ResolveDefaultCollectionId(
+        string penDir,
+        string penConfigJson,
+        Dictionary<Guid, CollectionDef> collections)
     {
-        try
+        // Try Penumbra IPC Current (0xE2) and Default (0xE0)
+        foreach (var cType in new byte[] { 0xE2, 0xE0 })
         {
-            var activeFile = Path.Combine(penDir, "collection_by_type.json");
-            if (File.Exists(activeFile))
-            {
-                var obj = JObject.Parse(File.ReadAllText(activeFile));
-                var defIdStr = obj["Default"]?.ToString();
-                if (Guid.TryParse(defIdStr, out var id) && collections.ContainsKey(id))
-                    return id;
-            }
+            var col = _ipc.GetPenumbraCollectionByTypeViaIpc(cType);
+            if (col is { Id: var id } && id != Guid.Empty)
+                return id;
         }
-        catch
+
+        // Fall back to Penumbra JSON config files on disk
+        var candidateFiles = new[]
         {
-            // Ignore parse errors
+            Path.Combine(penDir, "active_collections.json"),
+            Path.Combine(penDir, "collection_by_type.json"),
+            penConfigJson,
+        };
+
+        foreach (var file in candidateFiles)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(file) || !File.Exists(file))
+                    continue;
+                var obj = JObject.Parse(File.ReadAllText(file));
+                foreach (var key in new[] { "Current", "Default", "CurrentCollection" })
+                {
+                    var idStr = obj[key]?.ToString();
+                    if (Guid.TryParse(idStr, out var id) && collections.ContainsKey(id))
+                        return id;
+                }
+            }
+            catch
+            {
+                // Try next file
+            }
         }
 
         return collections.Keys.FirstOrDefault();
     }
 
-    private static Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)> ResolveInheritedModSettings(
+    private static Dictionary<string, ResolvedModSetting> ResolveInheritedModSettingsFromDisk(
         Guid rootId,
         Dictionary<Guid, CollectionDef> collections)
     {
-        var result = new Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, ResolvedModSetting>(StringComparer.OrdinalIgnoreCase);
         var visited = new HashSet<Guid>();
 
         void Visit(Guid id)
@@ -904,8 +1069,7 @@ public sealed class PenumbraAnimationDiagnostics
         string modFolder,
         string modDir,
         string modName,
-        int priority,
-        Dictionary<string, long> groupSelections)
+        ResolvedModSetting setting)
     {
         var results = new List<ModAssetContribution>();
 
@@ -928,7 +1092,7 @@ public sealed class PenumbraAnimationDiagnostics
                     {
                         ModName = modName,
                         ModDirectory = modDir,
-                        Priority = priority,
+                        Priority = setting.Priority,
                         SourceLabel = sourceLabel,
                         GamePath = gPath,
                         TargetPath = fullLocal,
@@ -950,7 +1114,7 @@ public sealed class PenumbraAnimationDiagnostics
                     {
                         ModName = modName,
                         ModDirectory = modDir,
-                        Priority = priority,
+                        Priority = setting.Priority,
                         SourceLabel = $"{sourceLabel} [Swap]",
                         GamePath = gPath,
                         TargetPath = targetGPath,
@@ -975,10 +1139,28 @@ public sealed class PenumbraAnimationDiagnostics
                     var grpName = grp["Name"]?.ToString() ?? string.Empty;
                     var grpType = grp["Type"]?.ToString() ?? "Single";
                     var defaultSettings = grp["DefaultSettings"]?.Value<long>() ?? 0L;
-                    var effectiveMask = groupSelections.TryGetValue(grpName, out var sel) ? sel : defaultSettings;
 
                     if (grp["Options"] is not JArray opts || opts.Count == 0)
                         continue;
+
+                    if (setting.OptionNames is not null && setting.OptionNames.TryGetValue(grpName, out var selectedNames))
+                    {
+                        var selectedSet = new HashSet<string>(selectedNames, StringComparer.OrdinalIgnoreCase);
+                        for (var i = 0; i < opts.Count; i++)
+                        {
+                            if (opts[i] is not JObject optObj)
+                                continue;
+                            var optName = optObj["Name"]?.ToString() ?? string.Empty;
+                            if (!selectedSet.Contains(optName))
+                                continue;
+                            CollectFromOptionObj(optObj, $"{grpName}: {optName}");
+                        }
+                        continue;
+                    }
+
+                    var effectiveMask = setting.OptionMasks is not null && setting.OptionMasks.TryGetValue(grpName, out var mask)
+                        ? mask
+                        : defaultSettings;
 
                     if (string.Equals(grpType, "Multi", StringComparison.OrdinalIgnoreCase))
                     {

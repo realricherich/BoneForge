@@ -213,6 +213,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly ICallGateSubscriber<int, int> _penumbraGetCutsceneParentIndex;
     private readonly ICallGateSubscriber<Guid, string, string, (bool, bool, int, IReadOnlyDictionary<string, IReadOnlyList<string>>), string, int, int> _penumbraSetTempModSettings;
     private readonly ICallGateSubscriber<Guid, int, int> _penumbraRemoveAllTempModSettings;
+    private readonly ICallGateSubscriber<string> _penumbraGetModDirectory;
+    private readonly ICallGateSubscriber<Dictionary<Guid, string>> _penumbraGetCollections;
+    private readonly ICallGateSubscriber<byte, (Guid Id, string Name)?> _penumbraGetCollectionByType;
+    private readonly ICallGateSubscriber<Dictionary<string, string>> _penumbraGetModList;
+    private readonly ICallGateSubscriber<Guid, bool, bool, int, (int, Dictionary<string, (bool, int, Dictionary<string, List<string>>, bool, bool)>?)> _penumbraGetAllModSettings;
 
     // Glamourer IPC v2 subscribers
     private readonly ICallGateSubscriber<(int, int)> _glamourerApiVersion;
@@ -335,6 +340,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         _penumbraGetCutsceneParentIndex = pluginInterface.GetIpcSubscriber<int, int>("Penumbra.GetCutsceneParentIndex");
         _penumbraSetTempModSettings = pluginInterface.GetIpcSubscriber<Guid, string, string, (bool, bool, int, IReadOnlyDictionary<string, IReadOnlyList<string>>), string, int, int>("Penumbra.SetTemporaryModSettings.V5");
         _penumbraRemoveAllTempModSettings = pluginInterface.GetIpcSubscriber<Guid, int, int>("Penumbra.RemoveAllTemporaryModSettings.V5");
+        _penumbraGetModDirectory = pluginInterface.GetIpcSubscriber<string>("Penumbra.GetModDirectory");
+        _penumbraGetCollections = pluginInterface.GetIpcSubscriber<Dictionary<Guid, string>>("Penumbra.GetCollections.V5");
+        _penumbraGetCollectionByType = pluginInterface.GetIpcSubscriber<byte, (Guid Id, string Name)?>("Penumbra.GetCollection");
+        _penumbraGetModList = pluginInterface.GetIpcSubscriber<Dictionary<string, string>>("Penumbra.GetModList");
+        _penumbraGetAllModSettings = pluginInterface.GetIpcSubscriber<Guid, bool, bool, int, (int, Dictionary<string, (bool, int, Dictionary<string, List<string>>, bool, bool)>?)>("Penumbra.GetAllModSettings");
 
         _glamourerApiVersion = pluginInterface.GetIpcSubscriber<(int, int)>("Glamourer.ApiVersion.V2");
         _glamourerGetState = pluginInterface.GetIpcSubscriber<int, uint, (int, JObject?)>("Glamourer.GetState");
@@ -395,21 +405,100 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public (Guid Id, string Name) GetActiveCollectionForDiagnostics(int objectIndex = 0)
     {
+        RefreshAvailability();
         if (!IsPenumbraAvailable)
             return (Guid.Empty, "Default");
 
         try
         {
-            var info = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
-            if (info.ObjectValid)
-                return info.EffectiveCollection;
+            if (objectIndex >= 0)
+            {
+                var info = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
+                if (info.ObjectValid && info.EffectiveCollection.Id != Guid.Empty)
+                    return info.EffectiveCollection;
+            }
         }
         catch
         {
-            // Ignore Penumbra IPC errors
+            // Fall through to Current/Default collection IPC
+        }
+
+        // ApiCollectionType: Current = 0xE2, Default = 0xE0, Yourself = 0x00
+        foreach (var collType in new byte[] { 0xE2, 0xE0, 0x00 })
+        {
+            try
+            {
+                var col = _penumbraGetCollectionByType.InvokeFunc(collType);
+                if (col is { Id: var id, Name: var name } && id != Guid.Empty)
+                    return (id, name);
+            }
+            catch
+            {
+                // Try next collection type
+            }
         }
 
         return (Guid.Empty, "Default");
+    }
+
+    public Dictionary<Guid, string> GetPenumbraCollectionsViaIpc()
+    {
+        try
+        {
+            var res = _penumbraGetCollections.InvokeFunc();
+            if (res is not null)
+                return res;
+        }
+        catch
+        {
+            // Penumbra unavailable
+        }
+        return [];
+    }
+
+    public (Guid Id, string Name)? GetPenumbraCollectionByTypeViaIpc(byte collectionType)
+    {
+        try
+        {
+            return _penumbraGetCollectionByType.InvokeFunc(collectionType);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public Dictionary<string, string> GetPenumbraModListViaIpc()
+    {
+        try
+        {
+            var res = _penumbraGetModList.InvokeFunc();
+            if (res is not null)
+                return res;
+        }
+        catch
+        {
+            // Penumbra unavailable
+        }
+        return [];
+    }
+
+    public Dictionary<string, (bool Enabled, int Priority, Dictionary<string, List<string>> Options, bool Inherited, bool Temporary)>? GetPenumbraAllModSettingsViaIpc(Guid collectionId)
+    {
+        if (collectionId == Guid.Empty)
+            return null;
+
+        try
+        {
+            var (ec, dict) = _penumbraGetAllModSettings.InvokeFunc(collectionId, false, false, 0);
+            if (ec == 0 && dict is not null)
+                return dict;
+        }
+        catch
+        {
+            // Fall back to disk parsing
+        }
+        return null;
     }
 
     public List<AppliedTempModSnapshot> GetAppliedTempModsSnapshot() =>
@@ -714,21 +803,51 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
     public string GetPenumbraModDirectory()
     {
-        if (string.IsNullOrWhiteSpace(_pluginConfigsDir))
-            return string.Empty;
-
+        // 1. Query live Penumbra IPC first (always authoritative regardless of config path)
         try
         {
-            var penConfig = Path.Combine(_pluginConfigsDir, "Penumbra", "config.json");
-            if (!File.Exists(penConfig))
-                return string.Empty;
-            var obj = JObject.Parse(File.ReadAllText(penConfig));
-            return obj["ModDirectory"]?.ToString() ?? string.Empty;
+            var ipcDir = _penumbraGetModDirectory.InvokeFunc();
+            if (!string.IsNullOrWhiteSpace(ipcDir))
+            {
+                if (!IsPenumbraAvailable)
+                    RefreshAvailability();
+                return ipcDir.Trim();
+            }
         }
         catch
         {
-            return string.Empty;
+            // Penumbra IPC unavailable; fall back to config files on disk
         }
+
+        if (string.IsNullOrWhiteSpace(_pluginConfigsDir))
+            return string.Empty;
+
+        // 2. Standard Dalamud ConfigFile for Penumbra is pluginConfigs/Penumbra.json;
+        //    also check legacy/alternate pluginConfigs/Penumbra/config.json as fallback.
+        var candidateConfigs = new[]
+        {
+            Path.Combine(_pluginConfigsDir, "Penumbra.json"),
+            Path.Combine(_pluginConfigsDir, "Penumbra", "config.json"),
+        };
+
+        foreach (var penConfig in candidateConfigs)
+        {
+            try
+            {
+                if (!File.Exists(penConfig))
+                    continue;
+                var obj = JObject.Parse(File.ReadAllText(penConfig));
+                var dir = obj["ModDirectory"]?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(dir))
+                    return dir;
+            }
+            catch
+            {
+                // Try next config location
+            }
+        }
+
+        return string.Empty;
     }
 
     public List<SavedGlamourerDesign> ScanSavedGlamourerDesigns(int maxDesigns = 500)
