@@ -28,6 +28,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ModBoneImporter _modBoneImporter;
     private readonly CustomizePlusIpc _customizePlusIpc;
     private readonly PenumbraGlamourerIpc _penumbraGlamourerIpc;
+    private readonly PenumbraAnimationDiagnostics _penumbraDiagnostics;
     private readonly BoneInjector _boneInjector;
     private readonly MainWindow _mainWindow;
 
@@ -51,6 +52,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _skeletonService = new SkeletonService(pluginLog);
         _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, _config, dataManager, objectTable, gameInterop, pluginLog);
+        _penumbraDiagnostics = new PenumbraAnimationDiagnostics(_pluginInterface, dataManager, _penumbraGlamourerIpc, pluginLog);
         _assetLoader = new GameModelAssetLoader(dataManager, _penumbraGlamourerIpc, pluginLog);
         _modBoneImporter = new ModBoneImporter();
         _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, pluginLog);
@@ -66,6 +68,7 @@ public sealed class Plugin : IDalamudPlugin
             _modBoneImporter,
             _customizePlusIpc,
             _penumbraGlamourerIpc,
+            _penumbraDiagnostics,
             textureProvider,
             _assetLoader);
 

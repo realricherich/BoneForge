@@ -13,90 +13,133 @@ public sealed class BoneInjector(
     IObjectTable objectTable,
     IPluginLog log) : IDisposable
 {
-    private readonly Dictionary<uint, List<BoneInjectionRule>> _sessionRulesByObjectId = [];
+    private readonly Dictionary<uint, (int NativeCount, List<BoneInjectionRule> Rules)> _sessionRulesByObjectId = [];
     private readonly Dictionary<string, List<BoneInjectionRule>> _catalogRulesByModelId = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<uint> _checkedNoMatchEntityIds = [];
 
     public IReadOnlyList<BoneInjectionRule> GetRulesForObject(IGameObject? obj)
     {
         if (obj is null) return [];
 
-        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var sessionRules))
-            return sessionRules;
-
-        var rules = EnsureAutoRulesForActor(obj);
-        return rules ?? (IReadOnlyList<BoneInjectionRule>)[];
-    }
-
-    private List<BoneInjectionRule>? EnsureAutoRulesForActor(IGameObject obj)
-    {
-        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var existing))
-            return existing;
-
-        if (_checkedNoMatchEntityIds.Contains(obj.EntityId))
-            return null;
-
-        var actorName = obj.Name.TextValue;
-        var matchedProfile = FindMatchingProfile(actorName, 0);
-        ActorSkeletonSnapshot? snap = null;
-        if (matchedProfile is null)
+        var snap = skeletonService.InspectActor(obj);
+        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var sessionEntry))
         {
-            snap = skeletonService.InspectActor(obj);
             if (snap is not null)
-                matchedProfile = FindMatchingProfile(snap.ActorName, snap.ModelId);
-        }
-
-        if (matchedProfile is { AutoApplyOnLoad: true })
-        {
-            var cloned = matchedProfile.Rules.Select(r => r.Clone()).ToList();
-            _sessionRulesByObjectId[obj.EntityId] = cloned;
-            return cloned;
-        }
-
-        snap ??= skeletonService.InspectActor(obj);
-        var modelId = snap?.ModelId ?? 0;
-
-        var bossMatch = BodyModPacks.BossPresets.FirstOrDefault(b =>
-            (modelId > 0 && b.DefaultModelId == modelId) ||
-            (!string.IsNullOrWhiteSpace(actorName) &&
-             actorName.Contains(CleanActorMatchName(b.DisplayName), StringComparison.OrdinalIgnoreCase)));
-        if (bossMatch is not null)
-        {
-            var autoBoss = bossMatch.RecommendedRules.Select(r => r.Clone()).ToList();
-            _sessionRulesByObjectId[obj.EntityId] = autoBoss;
-            return autoBoss;
-        }
-
-        var demiMatch = DemihumanCatalog.Entries.FirstOrDefault(d =>
-            (modelId > 0 && d.ModelCharaId == modelId) ||
-            (!string.IsNullOrWhiteSpace(actorName) &&
-             actorName.Contains(CleanActorMatchName(d.Name), StringComparison.OrdinalIgnoreCase)));
-        if (demiMatch is not null)
-        {
-            var autoDemi = demiMatch.HumanConversionRules.Select(r => r.Clone()).ToList();
-            _sessionRulesByObjectId[obj.EntityId] = autoDemi;
-            return autoDemi;
-        }
-
-        if (snap is not null && snap.Bones.Count > 0)
-        {
-            var nativeSet = snap.Bones.Select(b => b.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var autoMissing = BodyModPacks.ModPacks[0].Bones
-                .Where(b => !nativeSet.Contains(b.BoneName))
-                .Select(b => b.Clone())
-                .ToList();
-
-            if (autoMissing.Count > 0)
             {
-                _sessionRulesByObjectId[obj.EntityId] = autoMissing;
-                return autoMissing;
+                var nativeCount = snap.Bones.Count(b => !b.IsInjected);
+                if (nativeCount != sessionEntry.NativeCount)
+                {
+                    _sessionRulesByObjectId.Remove(obj.EntityId);
+                }
+                else
+                {
+                    AppendMissingUniversalFacialBones(sessionEntry.Rules, snap);
+                    return sessionEntry.Rules;
+                }
+            }
+            else
+            {
+                return sessionEntry.Rules;
             }
         }
 
-        if (_checkedNoMatchEntityIds.Count > 2048)
-            _checkedNoMatchEntityIds.Clear();
-        _checkedNoMatchEntityIds.Add(obj.EntityId);
+        var rules = EnsureAutoRulesForActor(obj, snap);
+        return rules ?? (IReadOnlyList<BoneInjectionRule>)[];
+    }
+
+    private List<BoneInjectionRule>? EnsureAutoRulesForActor(IGameObject obj, ActorSkeletonSnapshot? existingSnap = null)
+    {
+        var snap = existingSnap ?? skeletonService.InspectActor(obj);
+        if (snap is null || snap.Bones.Count == 0)
+            return null;
+
+        var nativeCount = snap.Bones.Count(b => !b.IsInjected);
+        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var existing))
+        {
+            if (existing.NativeCount == nativeCount)
+            {
+                AppendMissingUniversalFacialBones(existing.Rules, snap);
+                return existing.Rules;
+            }
+            _sessionRulesByObjectId.Remove(obj.EntityId);
+        }
+
+        var actorName = obj.Name.TextValue;
+        var matchedProfile = FindMatchingProfile(actorName, snap.ModelId);
+        List<BoneInjectionRule> rules;
+
+        if (matchedProfile is { AutoApplyOnLoad: true })
+        {
+            rules = matchedProfile.Rules.Select(r => r.Clone()).ToList();
+        }
+        else
+        {
+            var bossMatch = BodyModPacks.BossPresets.FirstOrDefault(b =>
+                (snap.ModelId > 0 && b.DefaultModelId == snap.ModelId) ||
+                (!string.IsNullOrWhiteSpace(actorName) &&
+                 actorName.Contains(CleanActorMatchName(b.DisplayName), StringComparison.OrdinalIgnoreCase)));
+
+            if (bossMatch is not null)
+            {
+                rules = bossMatch.RecommendedRules.Select(r => r.Clone()).ToList();
+            }
+            else
+            {
+                var demiMatch = DemihumanCatalog.Entries.FirstOrDefault(d =>
+                    (snap.ModelId > 0 && d.ModelCharaId == snap.ModelId) ||
+                    (!string.IsNullOrWhiteSpace(actorName) &&
+                     actorName.Contains(CleanActorMatchName(d.Name), StringComparison.OrdinalIgnoreCase)));
+
+                if (demiMatch is not null)
+                {
+                    rules = demiMatch.HumanConversionRules.Select(r => r.Clone()).ToList();
+                }
+                else
+                {
+                    var nativeSet = snap.Bones.Select(b => b.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    rules = BodyModPacks.ModPacks[0].Bones
+                        .Where(b => !nativeSet.Contains(b.BoneName))
+                        .Select(b => b.Clone())
+                        .ToList();
+                }
+            }
+        }
+
+        // Always ensure cross-race/Dawntrail facial parity bones are injected automatically on every race/Demi-Human
+        AppendMissingUniversalFacialBones(rules, snap);
+
+        if (rules.Count > 0)
+        {
+            _sessionRulesByObjectId[obj.EntityId] = (nativeCount, rules);
+            return rules;
+        }
+
         return null;
+    }
+
+    private static int AppendMissingUniversalFacialBones(
+        List<BoneInjectionRule> targetRules,
+        ActorSkeletonSnapshot snap)
+    {
+        var existingNames = snap.Bones
+            .Where(b => !b.IsInjected)
+            .Select(b => b.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in targetRules)
+            existingNames.Add(r.BoneName);
+
+        var added = 0;
+        foreach (var facialRule in BodyModPacks.UniversalFacialBones)
+        {
+            if (existingNames.Contains(facialRule.BoneName))
+                continue;
+
+            targetRules.Add(facialRule.Clone());
+            existingNames.Add(facialRule.BoneName);
+            added++;
+        }
+
+        return added;
     }
 
     private static string CleanActorMatchName(string displayName)
@@ -160,18 +203,21 @@ public sealed class BoneInjector(
             .GroupBy(r => r.BoneName, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First().Clone())
             .ToList();
-        _sessionRulesByObjectId[obj.EntityId] = list;
+        var nativeCount = _sessionRulesByObjectId.TryGetValue(obj.EntityId, out var prev) ? prev.NativeCount : 0;
+        _sessionRulesByObjectId[obj.EntityId] = (nativeCount, list);
     }
 
     public void AddOrMergeRules(IGameObject obj, IEnumerable<BoneInjectionRule> incomingRules, bool overwriteExisting)
     {
-        if (!_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var list))
+        if (!_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var entry))
         {
-            list = [];
-            _sessionRulesByObjectId[obj.EntityId] = list;
+            var snap = skeletonService.InspectActor(obj);
+            var nativeCount = snap?.Bones.Count(b => !b.IsInjected) ?? 0;
+            entry = (nativeCount, []);
+            _sessionRulesByObjectId[obj.EntityId] = entry;
         }
 
-        MergeRulesIntoList(list, incomingRules, overwriteExisting);
+        MergeRulesIntoList(entry.Rules, incomingRules, overwriteExisting);
     }
 
     private static void MergeRulesIntoList(
@@ -198,8 +244,8 @@ public sealed class BoneInjector(
 
     public void RemoveRule(IGameObject obj, Guid ruleId)
     {
-        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var list))
-            list.RemoveAll(r => r.Id == ruleId);
+        if (_sessionRulesByObjectId.TryGetValue(obj.EntityId, out var entry))
+            entry.Rules.RemoveAll(r => r.Id == ruleId);
     }
 
     public void SaveProfileForActor(IGameObject obj, uint modelId)
@@ -232,7 +278,6 @@ public sealed class BoneInjector(
                 Rules = rules.Select(r => r.Clone()).ToList(),
             });
         }
-        _checkedNoMatchEntityIds.Clear();
     }
 
     public void OnFrameworkUpdate()

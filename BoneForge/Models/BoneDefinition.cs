@@ -171,6 +171,9 @@ public sealed class GlamourerNpcProfile
     public bool PreserveBonesAndAnimations { get; set; } = true;
     public bool CutsceneSafeMode { get; set; } = true;
     public bool ForceHumanModelIdForDemiHuman { get; set; } = true;
+    public string SourceDesignIdentifier { get; set; } = string.Empty;
+    public string SourceDesignFilePath { get; set; } = string.Empty;
+    public bool SyncWithGlamourerDesign { get; set; } = true;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public GlamourerNpcProfile Clone() => new()
@@ -186,6 +189,9 @@ public sealed class GlamourerNpcProfile
         PreserveBonesAndAnimations = PreserveBonesAndAnimations,
         CutsceneSafeMode = CutsceneSafeMode,
         ForceHumanModelIdForDemiHuman = ForceHumanModelIdForDemiHuman,
+        SourceDesignIdentifier = SourceDesignIdentifier,
+        SourceDesignFilePath = SourceDesignFilePath,
+        SyncWithGlamourerDesign = SyncWithGlamourerDesign,
         UpdatedAt = UpdatedAt,
     };
 }

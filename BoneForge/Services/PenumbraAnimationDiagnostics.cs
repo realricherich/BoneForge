@@ -1,0 +1,1035 @@
+using System.Text.RegularExpressions;
+using BoneForge.Ipc;
+using BoneForge.Models;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+using Newtonsoft.Json.Linq;
+
+namespace BoneForge.Services;
+
+public enum DiagnosticSeverity
+{
+    Error = 0,
+    Warning = 1,
+    Info = 2,
+}
+
+public sealed record PenumbraAnimDiagnosticItem(
+    DiagnosticSeverity Severity,
+    string Category,
+    string ModName,
+    string ModDirectory,
+    int Priority,
+    string CollectionName,
+    string GamePath,
+    string Title,
+    string Details,
+    string Mitigation);
+
+public sealed record PenumbraCollectionSummary(
+    Guid Id,
+    string Name,
+    int EnabledModCount,
+    int AnimModCount);
+
+public sealed record PenumbraDiagnosticsReport(
+    DateTimeOffset ScannedAt,
+    string ActiveCollectionName,
+    Guid ActiveCollectionId,
+    string PenumbraModRoot,
+    List<PenumbraCollectionSummary> AvailableCollections,
+    int TotalEnabledMods,
+    int AnimAffectingModCount,
+    int ErrorCount,
+    int WarningCount,
+    int InfoCount,
+    List<PenumbraAnimDiagnosticItem> Items);
+
+/// <summary>
+/// Inspects Penumbra active/selected collections on disk + BoneForge live IPC overrides
+/// to detect any enabled mods modifying .pap, .sklb, .skp, .tmb, .phyb, .eid, or .avfx files
+/// that may cause animation distortion, skeleton mismatches, or FFXIV crashes.
+/// </summary>
+public sealed class PenumbraAnimationDiagnostics
+{
+    private static readonly string[] AnimationExtensions =
+        [".pap", ".sklb", ".skp", ".tmb", ".phyb", ".eid", ".avfx"];
+
+    private static readonly Regex CodeFromPathRegex =
+        new(@"chara/(human|demihuman|monster)/([cdm]\d{4})/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SklbFileCodeRegex =
+        new(@"([cdm]\d{4})([bfhwte]\d{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly string[] CoreBodySkeletonBones =
+        ["n_root", "n_hara", "j_kosi", "j_sebo_a", "j_kubi", "j_kao"];
+
+    private readonly string _pluginConfigsDir;
+    private readonly IDataManager _dataManager;
+    private readonly PenumbraGlamourerIpc _ipc;
+    private readonly IPluginLog _log;
+
+    public PenumbraAnimationDiagnostics(
+        IDalamudPluginInterface pluginInterface,
+        IDataManager dataManager,
+        PenumbraGlamourerIpc ipc,
+        IPluginLog log)
+    {
+        _pluginConfigsDir = pluginInterface.ConfigDirectory.Parent?.FullName ?? string.Empty;
+        _dataManager = dataManager;
+        _ipc = ipc;
+        _log = log;
+    }
+
+    private sealed class CollectionDef
+    {
+        public Guid Id;
+        public string Name = string.Empty;
+        public List<Guid> Inheritance = [];
+        public Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)> ModSettings =
+            new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class ModAssetContribution
+    {
+        public required string ModName;
+        public required string ModDirectory;
+        public required int Priority;
+        public required string SourceLabel;
+        public required string GamePath;
+        public required string TargetPath; // local file path or swap game path
+        public required bool IsFileSwap;
+        public bool IsTempBoneForgeOverride;
+    }
+
+    public PenumbraDiagnosticsReport RunScan(
+        Guid? requestedCollectionId = null,
+        int targetObjectIndex = 0,
+        bool includeCleanInfoEntries = true,
+        CancellationToken ct = default)
+    {
+        var items = new List<PenumbraAnimDiagnosticItem>();
+        var modRoot = _ipc.GetPenumbraModDirectory();
+        var penDir = string.IsNullOrWhiteSpace(_pluginConfigsDir)
+            ? string.Empty
+            : Path.Combine(_pluginConfigsDir, "Penumbra");
+
+        var collections = LoadCollections(penDir);
+        var (liveCollId, liveCollName) = _ipc.GetActiveCollectionForDiagnostics(targetObjectIndex);
+
+        var targetCollId = requestedCollectionId is { } rid && rid != Guid.Empty
+            ? rid
+            : liveCollId != Guid.Empty
+                ? liveCollId
+                : ResolveDefaultCollectionId(penDir, collections);
+
+        var activeCollName = collections.TryGetValue(targetCollId, out var activeCollDef)
+            ? activeCollDef.Name
+            : (!string.IsNullOrWhiteSpace(liveCollName) ? liveCollName : "Default");
+
+        var availableColls = collections.Values
+            .Select(c => new PenumbraCollectionSummary(
+                c.Id,
+                string.IsNullOrWhiteSpace(c.Name) ? c.Id.ToString("N")[..8] : c.Name,
+                c.ModSettings.Values.Count(v => v.Enabled),
+                0))
+            .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (string.IsNullOrWhiteSpace(modRoot) || !Directory.Exists(modRoot))
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Warning,
+                "Penumbra Config",
+                "Penumbra",
+                string.Empty,
+                0,
+                activeCollName,
+                string.Empty,
+                "Penumbra ModDirectory not found or unset",
+                $"Checked '{penDir}'. Make sure Penumbra is installed and its Mod Directory is configured so BoneForge can audit animation & skeleton assets.",
+                "Configure Penumbra ModDirectory in Penumbra Settings."));
+
+            return BuildReport(activeCollName, targetCollId, modRoot, availableColls, 0, 0, items);
+        }
+
+        // Resolve collection inheritance (most-specific collection wins over inherited parents)
+        var effectiveModSettings = ResolveInheritedModSettings(targetCollId, collections);
+        var totalEnabledMods = effectiveModSettings.Values.Count(m => m.Enabled);
+
+        var contributions = new List<ModAssetContribution>();
+        var animModDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (modDir, setting) in effectiveModSettings)
+        {
+            if (ct.IsCancellationRequested)
+                break;
+
+            if (!setting.Enabled)
+                continue;
+
+            var modFolder = Path.Combine(modRoot, modDir);
+            if (!Directory.Exists(modFolder))
+                continue;
+
+            var modName = ReadModName(modFolder, modDir);
+            var modContribs = ExtractModAnimContributions(modFolder, modDir, modName, setting.Priority, setting.Settings);
+            if (modContribs.Count > 0)
+            {
+                animModDirs.Add(modDir);
+                contributions.AddRange(modContribs);
+            }
+        }
+
+        // Also inspect active BoneForge temporary Penumbra swaps applied onto the target collection or All
+        foreach (var temp in _ipc.GetAppliedTempModsSnapshot())
+        {
+            if (temp.CollectionId != Guid.Empty && targetCollId != Guid.Empty && temp.CollectionId != targetCollId)
+                continue;
+
+            animModDirs.Add(temp.Tag);
+            foreach (var (gamePath, targetPath) in temp.Swaps)
+            {
+                if (!IsAnimationAssetPath(gamePath) && !IsAnimationAssetPath(targetPath))
+                    continue;
+                contributions.Add(new ModAssetContribution
+                {
+                    ModName = temp.Tag,
+                    ModDirectory = "(Temp IPC)",
+                    Priority = temp.Priority,
+                    SourceLabel = "BoneForge Temp Swap",
+                    GamePath = NormalizeGamePath(gamePath),
+                    TargetPath = targetPath,
+                    IsFileSwap = !Path.IsPathRooted(targetPath),
+                    IsTempBoneForgeOverride = true,
+                });
+            }
+        }
+
+        // Group contributions by normalized GamePath to detect effective winner & multi-mod priority conflicts
+        var byGamePath = contributions
+            .GroupBy(c => c.GamePath, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.Priority).ThenBy(x => x.ModName, StringComparer.OrdinalIgnoreCase).ToList(), StringComparer.OrdinalIgnoreCase);
+
+        // Cache parsed .sklb files so we only parse each skeleton once
+        var sklbCache = new Dictionary<string, HavokBinaryReader.ParsedSklbData?>(StringComparer.OrdinalIgnoreCase);
+
+        HavokBinaryReader.ParsedSklbData? ResolveEffectiveSklb(string sklbGamePath)
+        {
+            var norm = NormalizeGamePath(sklbGamePath);
+            if (sklbCache.TryGetValue(norm, out var cached))
+                return cached;
+
+            HavokBinaryReader.ParsedSklbData? parsed = null;
+            if (byGamePath.TryGetValue(norm, out var sklbMods) && sklbMods.Count > 0)
+            {
+                var top = sklbMods[0];
+                if (!top.IsFileSwap && File.Exists(top.TargetPath))
+                {
+                    try { parsed = HavokBinaryReader.ParseSklb(File.ReadAllBytes(top.TargetPath)); }
+                    catch { /* recorded below when inspecting SKLB itself */ }
+                }
+                else if (top.IsFileSwap)
+                {
+                    var swapNorm = NormalizeGamePath(top.TargetPath);
+                    if (!string.Equals(swapNorm, norm, StringComparison.OrdinalIgnoreCase))
+                        parsed = ResolveEffectiveSklb(swapNorm);
+                }
+            }
+
+            if (parsed is null)
+            {
+                try
+                {
+                    var f = _dataManager.GetFile(norm);
+                    if (f is not null && f.Data.Length > 0)
+                        parsed = HavokBinaryReader.ParseSklb(f.Data);
+                }
+                catch
+                {
+                    // Missing vanilla file
+                }
+            }
+
+            sklbCache[norm] = parsed;
+            return parsed;
+        }
+
+        foreach (var (gamePath, list) in byGamePath.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (ct.IsCancellationRequested)
+                break;
+
+            var ext = Path.GetExtension(gamePath).ToLowerInvariant();
+            var winner = list[0];
+
+            // 1. Multi-mod priority conflicts on the same animation/skeleton path
+            if (list.Count > 1)
+            {
+                var modSummary = string.Join(" > ", list.Select(x => $"{x.ModName} (P{x.Priority})"));
+                var samePriorityTie = list.Count(x => x.Priority == winner.Priority) > 1;
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    samePriorityTie ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning,
+                    "Mod Conflict",
+                    winner.ModName,
+                    winner.ModDirectory,
+                    winner.Priority,
+                    activeCollName,
+                    gamePath,
+                    samePriorityTie
+                        ? $"Priority tie ({list.Count} mods modify {Path.GetFileName(gamePath)})"
+                        : $"Multiple mods overwrite {Path.GetFileName(gamePath)} ({list.Count} mods)",
+                    $"Overlapping mods in '{activeCollName}': {modSummary}. Mixing custom skeletons/animations between mods frequently breaks pose playback or causes out-of-bounds Havok crashes.",
+                    samePriorityTie
+                        ? "Adjust mod priorities in Penumbra or disable the conflicting animation/skeleton option."
+                        : $"Active winner is '{winner.ModName}' (P{winner.Priority}); verify lower-priority mods don't depend on their own copy of this asset."));
+            }
+
+            // 2. Inspect effective winner file (or each mod file if it has structural errors)
+            foreach (var c in list)
+            {
+                if (!c.IsFileSwap)
+                {
+                    if (!File.Exists(c.TargetPath))
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Error,
+                            "Missing Asset",
+                            c.ModName,
+                            c.ModDirectory,
+                            c.Priority,
+                            activeCollName,
+                            gamePath,
+                            "Missing modded animation/skeleton file on disk",
+                            $"Mod option '{c.SourceLabel}' maps '{gamePath}' to '{c.TargetPath}', which does not exist.",
+                            "Reinstall or repair the mod in Penumbra."));
+                        continue;
+                    }
+                }
+                else
+                {
+                    AnalyzeFileSwap(c, activeCollName, ResolveEffectiveSklb, items);
+                    continue;
+                }
+
+                try
+                {
+                    if (ext == ".sklb")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        AnalyzeSklbMod(c, bytes, activeCollName, items, includeCleanInfoEntries && ReferenceEquals(c, winner));
+                    }
+                    else if (ext == ".pap")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        AnalyzePapMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && ReferenceEquals(c, winner));
+                    }
+                    else if (ext is ".tmb" or ".phyb" or ".eid" or ".avfx" or ".skp")
+                    {
+                        if (includeCleanInfoEntries && ReferenceEquals(c, winner) && list.Count == 1)
+                        {
+                            items.Add(new PenumbraAnimDiagnosticItem(
+                                DiagnosticSeverity.Info,
+                                $"{ext.TrimStart('.').ToUpperInvariant()} Override",
+                                c.ModName,
+                                c.ModDirectory,
+                                c.Priority,
+                                activeCollName,
+                                gamePath,
+                                $"Active {ext} animation/physics mod ({c.SourceLabel})",
+                                $"Mod '{c.ModName}' replaces '{gamePath}' (file size {new FileInfo(c.TargetPath).Length:N0} bytes).",
+                                "Active override (no structural issues detected)."));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    items.Add(new PenumbraAnimDiagnosticItem(
+                        DiagnosticSeverity.Error,
+                        "Parse Failure",
+                        c.ModName,
+                        c.ModDirectory,
+                        c.Priority,
+                        activeCollName,
+                        gamePath,
+                        $"Failed to inspect modded {ext} file",
+                        $"Error reading '{c.TargetPath}': {ex.Message}",
+                        "Verify the file is not corrupted or packed in an invalid format."));
+                }
+            }
+        }
+
+        // Order Errors first, then Warnings, then Info
+        items = items
+            .OrderBy(i => (int)i.Severity)
+            .ThenByDescending(i => i.Priority)
+            .ThenBy(i => i.ModName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.GamePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return BuildReport(
+            activeCollName,
+            targetCollId,
+            modRoot,
+            availableColls,
+            totalEnabledMods,
+            animModDirs.Count,
+            items);
+    }
+
+    private static PenumbraDiagnosticsReport BuildReport(
+        string collName,
+        Guid collId,
+        string modRoot,
+        List<PenumbraCollectionSummary> availableColls,
+        int totalEnabledMods,
+        int animAffectingModCount,
+        List<PenumbraAnimDiagnosticItem> items)
+    {
+        return new PenumbraDiagnosticsReport(
+            DateTimeOffset.UtcNow,
+            collName,
+            collId,
+            modRoot,
+            availableColls,
+            totalEnabledMods,
+            animAffectingModCount,
+            items.Count(i => i.Severity == DiagnosticSeverity.Error),
+            items.Count(i => i.Severity == DiagnosticSeverity.Warning),
+            items.Count(i => i.Severity == DiagnosticSeverity.Info),
+            items);
+    }
+
+    private void AnalyzeSklbMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
+    {
+        var parsed = HavokBinaryReader.ParseSklb(bytes);
+        if (parsed is null)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Invalid SKLB",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "Corrupt or unrecognized SKLB Havok header",
+                $"Could not find a valid Havok packfile inside '{c.TargetPath}'. Game will crash when loading actors using '{c.GamePath}'.",
+                "Disable this skeleton option or replace it with a valid Dawntrail-compatible .sklb."));
+            return;
+        }
+
+        foreach (var err in parsed.StructuralErrors)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Corrupt Skeleton",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "Invalid SKLB bone hierarchy (crash risk)",
+                $"{err} (Mod: '{c.ModName}', Option: '{c.SourceLabel}').",
+                "Fix or disable this skeleton mod in Penumbra."));
+        }
+
+        // Check core body bones when modifying a base body skeleton (b0001)
+        if (c.GamePath.Contains("/skeleton/base/b0001/", StringComparison.OrdinalIgnoreCase))
+        {
+            var missingCore = CoreBodySkeletonBones.Where(b => !parsed.IndexByName.ContainsKey(b)).ToArray();
+            if (missingCore.Length > 0)
+            {
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    DiagnosticSeverity.Error,
+                    "Missing Core Bones",
+                    c.ModName,
+                    c.ModDirectory,
+                    c.Priority,
+                    collName,
+                    c.GamePath,
+                    $"Modded base skeleton missing core bones ({string.Join(", ", missingCore)})",
+                    $"'{c.GamePath}' in '{c.ModName}' has {parsed.BoneNames.Length} bones but omits required FFXIV bones: {string.Join(", ", missingCore)}. Animations targeting these bones will distort or fail.",
+                    "Disable incompatible custom skeleton or verify race match."));
+            }
+        }
+
+        // Compare bone count & missing vanilla bones against game base file
+        try
+        {
+            var vanillaFile = _dataManager.GetFile(c.GamePath);
+            if (vanillaFile is not null && vanillaFile.Data.Length > 0)
+            {
+                var vanillaSklb = HavokBinaryReader.ParseSklb(vanillaFile.Data);
+                if (vanillaSklb is not null && vanillaSklb.BoneNames.Length > 0)
+                {
+                    var droppedVanilla = vanillaSklb.BoneNames
+                        .Where(bn => !parsed.IndexByName.ContainsKey(bn))
+                        .ToArray();
+
+                    if (parsed.BoneNames.Length < vanillaSklb.BoneNames.Length)
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Error,
+                            "Shrunk Skeleton",
+                            c.ModName,
+                            c.ModDirectory,
+                            c.Priority,
+                            collName,
+                            c.GamePath,
+                            $"Skeleton has fewer bones than vanilla ({parsed.BoneNames.Length} vs {vanillaSklb.BoneNames.Length})",
+                            $"Vanilla '{c.GamePath}' has {vanillaSklb.BoneNames.Length} bones, while '{c.ModName}' only defines {parsed.BoneNames.Length} bones (missing: {string.Join(", ", droppedVanilla.Take(8))}{(droppedVanilla.Length > 8 ? "..." : "")}). Vanilla/modded animations indexing higher bones will out-of-bounds crash!",
+                            "Re-export skeleton from current Dawntrail vanilla skeleton preserving all indices, or rely on BoneForge crash-guard bounds clamping."));
+                    }
+                    else if (droppedVanilla.Length > 0)
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Warning,
+                            "Renamed/Missing Bones",
+                            c.ModName,
+                            c.ModDirectory,
+                            c.Priority,
+                            collName,
+                            c.GamePath,
+                            $"Skeleton removed or renamed {droppedVanilla.Length} vanilla bones",
+                            $"Missing vanilla bones: {string.Join(", ", droppedVanilla.Take(8))}{(droppedVanilla.Length > 8 ? "..." : "")}. Animations driving those bones may deform.",
+                            "Verify custom skeleton compatibility."));
+                    }
+                    else if (emitCleanInfo && parsed.StructuralErrors.Count == 0)
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Info,
+                            "SKLB Override",
+                            c.ModName,
+                            c.ModDirectory,
+                            c.Priority,
+                            collName,
+                            c.GamePath,
+                            $"Valid SKLB override ({parsed.BoneNames.Length} bones vs vanilla {vanillaSklb.BoneNames.Length})",
+                            $"Mod '{c.ModName}' adds {Math.Max(0, parsed.BoneNames.Length - vanillaSklb.BoneNames.Length)} extra bones while preserving all vanilla indices.",
+                            "Safe skeleton extension."));
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore vanilla comparison failure
+        }
+    }
+
+    private void AnalyzePapMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
+    {
+        var pap = HavokBinaryReader.ParsePap(bytes, decodeAnimations: false);
+        if (pap is null)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Invalid PAP",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "Unreadable PAP packfile",
+                $"'{c.TargetPath}' could not be parsed as a valid FFXIV .pap animation pack.",
+                "Disable or replace this animation mod."));
+            return;
+        }
+
+        foreach (var err in pap.ParseErrors)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Corrupt PAP",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "PAP header or Havok packfile error",
+                $"{err} (Mod: '{c.ModName}').",
+                "Check or disable this animation mod in Penumbra."));
+        }
+
+        var expectedSklbPath = InferSklbPathFromGamePath(c.GamePath);
+        var targetSklb = !string.IsNullOrEmpty(expectedSklbPath) ? resolveSklb(expectedSklbPath) : null;
+        var pathCodeMatch = CodeFromPathRegex.Match(c.GamePath);
+        var pathRaceCode = pathCodeMatch.Success ? pathCodeMatch.Groups[2].Value.ToLowerInvariant() : string.Empty;
+
+        var oobCount = 0;
+        var oobDetail = string.Empty;
+        var mismatchCount = 0;
+        var mismatchDetail = string.Empty;
+        var hasEmbeddedSkel = pap.EmbeddedSkeletons.Count > 0 && pap.EmbeddedSkeletons[0].BoneNames.Length > 0;
+        var embeddedCount = hasEmbeddedSkel ? pap.EmbeddedSkeletons[0].BoneNames.Length : 0;
+
+        foreach (var anim in pap.Animations)
+        {
+            if (targetSklb is not null && anim.MaxBoneIndex >= targetSklb.BoneNames.Length)
+            {
+                oobCount++;
+                if (string.IsNullOrEmpty(oobDetail))
+                {
+                    oobDetail =
+                        $"Animation '{anim.Name}' indexes bone #{anim.MaxBoneIndex} while target skeleton " +
+                        $"'{expectedSklbPath}' only has {targetSklb.BoneNames.Length} bones " +
+                        $"(Origin='{anim.OriginalSkeletonName}', EmbeddedSkel={(hasEmbeddedSkel ? $"{embeddedCount} bones" : "None")}).";
+                }
+            }
+
+            if (!string.IsNullOrEmpty(pathRaceCode) && !string.IsNullOrEmpty(anim.OriginalSkeletonName))
+            {
+                var origCodeMatch = SklbFileCodeRegex.Match(anim.OriginalSkeletonName);
+                var origRaceCode = origCodeMatch.Success ? origCodeMatch.Groups[1].Value.ToLowerInvariant() : string.Empty;
+                if (!string.IsNullOrEmpty(origRaceCode) && !string.Equals(origRaceCode, pathRaceCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    mismatchCount++;
+                    if (string.IsNullOrEmpty(mismatchDetail))
+                    {
+                        mismatchDetail =
+                            $"Animation '{anim.Name}' was authored for skeleton '{anim.OriginalSkeletonName}' ({origRaceCode}) " +
+                            $"but is placed at '{c.GamePath}' ({pathRaceCode})" +
+                            (hasEmbeddedSkel
+                                ? " (has embedded Havok mapper skeleton)."
+                                : " without an embedded mapper skeleton — bone indices will map to wrong bones!");
+                    }
+                }
+            }
+        }
+
+        if (oobCount > 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Bone Index Out-of-Bounds",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Custom animation exceeds skeleton bone count ({oobCount} anims) — CRASH RISK",
+                oobDetail,
+                "Verify matching IVCS/custom skeleton mod is enabled, or keep BoneForge running so its Havok bounds sanitizer remaps/clamps tracks before sampling."));
+        }
+        else if (mismatchCount > 0)
+        {
+            var sev = hasEmbeddedSkel ? DiagnosticSeverity.Warning : DiagnosticSeverity.Error;
+            items.Add(new PenumbraAnimDiagnosticItem(
+                sev,
+                "Race / Skeleton Mismatch",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                hasEmbeddedSkel
+                    ? $"Cross-race PAP ({mismatchCount} anims rely on Havok retargeting)"
+                    : $"Unmapped cross-race PAP ({mismatchCount} anims lack mapper skeleton!)",
+                mismatchDetail,
+                hasEmbeddedSkel
+                    ? "Havok will retarget via embedded skeleton, though subtle posture/proportion skew can still happen on Demi-Humans."
+                    : "Do not swap .pap files across races/Demi-Humans without an embedded hkaSkeleton; this causes severe skew or crashes."));
+        }
+        else if (emitCleanInfo && pap.ParseErrors.Count == 0)
+        {
+            var maxBoneIdx = pap.Animations.Count > 0 ? pap.Animations.Max(a => a.MaxBoneIndex) : -1;
+            var tgtCountText = targetSklb is not null ? $" / {targetSklb.BoneNames.Length} target bones" : string.Empty;
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "PAP Animation Mod",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Modifies {pap.Animations.Count} animations (max bone #{maxBoneIdx}{tgtCountText})",
+                $"Mod '{c.ModName}' overrides '{c.GamePath}' ({c.SourceLabel}).",
+                "Track indices are within target skeleton bounds."));
+        }
+    }
+
+    private void AnalyzeFileSwap(
+        ModAssetContribution c,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        List<PenumbraAnimDiagnosticItem> items)
+    {
+        var ext = Path.GetExtension(c.GamePath).ToLowerInvariant();
+        var srcMatch = CodeFromPathRegex.Match(c.GamePath);
+        var dstMatch = CodeFromPathRegex.Match(c.TargetPath);
+
+        if (srcMatch.Success && dstMatch.Success)
+        {
+            var srcFolder = srcMatch.Groups[1].Value.ToLowerInvariant();
+            var srcCode = srcMatch.Groups[2].Value.ToLowerInvariant();
+            var dstFolder = dstMatch.Groups[1].Value.ToLowerInvariant();
+            var dstCode = dstMatch.Groups[2].Value.ToLowerInvariant();
+
+            if (!string.Equals(srcFolder, dstFolder, StringComparison.OrdinalIgnoreCase) && !c.IsTempBoneForgeOverride)
+            {
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    DiagnosticSeverity.Error,
+                    "Cross-Category FileSwap",
+                    c.ModName,
+                    c.ModDirectory,
+                    c.Priority,
+                    collName,
+                    c.GamePath,
+                    $"Swaps {srcFolder} ({srcCode}) {ext} -> {dstFolder} ({dstCode})",
+                    $"Swapping animation/skeleton paths across {srcFolder} and {dstFolder} causes mismatched bone indices and crashes on custom animations.",
+                    "Remove this cross-category FileSwap or let BoneForge handle Demi-Human -> Human conversion safely."));
+                return;
+            }
+
+            if (ext == ".sklb")
+            {
+                var srcSkel = resolveSklb(c.GamePath);
+                var dstSkel = resolveSklb(c.TargetPath);
+                if (srcSkel is not null && dstSkel is not null && dstSkel.BoneNames.Length < srcSkel.BoneNames.Length)
+                {
+                    items.Add(new PenumbraAnimDiagnosticItem(
+                        DiagnosticSeverity.Error,
+                        "Skeleton FileSwap Shrink",
+                        c.ModName,
+                        c.ModDirectory,
+                        c.Priority,
+                        collName,
+                        c.GamePath,
+                        $"Skeleton swap reduces bone count ({srcSkel.BoneNames.Length} -> {dstSkel.BoneNames.Length})",
+                        $"Replacing '{c.GamePath}' ({srcSkel.BoneNames.Length} bones) with '{c.TargetPath}' ({dstSkel.BoneNames.Length} bones) will crash animations indexing bones >= {dstSkel.BoneNames.Length}.",
+                        "Choose a target skeleton with >= bone count."));
+                    return;
+                }
+            }
+
+            if (!string.Equals(srcCode, dstCode, StringComparison.OrdinalIgnoreCase) && !c.IsTempBoneForgeOverride)
+            {
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    DiagnosticSeverity.Warning,
+                    "Cross-Race Animation Swap",
+                    c.ModName,
+                    c.ModDirectory,
+                    c.Priority,
+                    collName,
+                    c.GamePath,
+                    $"Redirects {srcCode} {ext} -> {dstCode}",
+                    $"FileSwap from '{c.GamePath}' to '{c.TargetPath}' in '{c.ModName}' can skew proportions or facial expressions when bones differ.",
+                    "Confirm animation/skeleton compatibility across races."));
+                return;
+            }
+        }
+
+        if (!c.IsTempBoneForgeOverride)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "Animation FileSwap",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Redirects {Path.GetFileName(c.GamePath)} -> {c.TargetPath}",
+                $"FileSwap defined in '{c.ModName}' ({c.SourceLabel}).",
+                "Monitor if animations appear offset."));
+        }
+    }
+
+    private static string? InferSklbPathFromGamePath(string gamePath)
+    {
+        var norm = NormalizeGamePath(gamePath);
+        var parts = norm.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 5 || !string.Equals(parts[0], "chara", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var folder = parts[1].ToLowerInvariant();
+        var code = parts[2].ToLowerInvariant();
+        var slot = parts[4].ToLowerInvariant();
+
+        if (folder == "human" && slot.StartsWith("f", StringComparison.Ordinal))
+            return $"chara/human/{code}/skeleton/face/{slot}/skl_{code}{slot}.sklb";
+
+        return folder switch
+        {
+            "human" => $"chara/human/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            "demihuman" => $"chara/demihuman/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            "monster" => $"chara/monster/{code}/skeleton/base/b0001/skl_{code}b0001.sklb",
+            _ => null,
+        };
+    }
+
+    private Dictionary<Guid, CollectionDef> LoadCollections(string penDir)
+    {
+        var map = new Dictionary<Guid, CollectionDef>();
+        var collsDir = Path.Combine(penDir, "collections");
+        if (!Directory.Exists(collsDir))
+            return map;
+
+        foreach (var file in Directory.EnumerateFiles(collsDir, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                var obj = JObject.Parse(File.ReadAllText(file));
+                var idStr = obj["Id"]?.ToString() ?? Path.GetFileNameWithoutExtension(file);
+                if (!Guid.TryParse(idStr, out var id))
+                    continue;
+
+                var def = new CollectionDef
+                {
+                    Id = id,
+                    Name = obj["Name"]?.ToString() ?? id.ToString("N")[..8],
+                };
+
+                if (obj["Inheritance"] is JArray inhArr)
+                {
+                    foreach (var tok in inhArr)
+                    {
+                        if (Guid.TryParse(tok.ToString(), out var parentId))
+                            def.Inheritance.Add(parentId);
+                    }
+                }
+
+                if (obj["Settings"] is JObject settingsObj)
+                {
+                    foreach (var prop in settingsObj.Properties())
+                    {
+                        if (prop.Value is not JObject modSet)
+                            continue;
+
+                        var enabled = modSet["Enabled"]?.Value<bool>() ?? false;
+                        var priority = modSet["Priority"]?.Value<int>() ?? 0;
+                        var groupOpts = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+                        if (modSet["Settings"] is JObject grpObj)
+                        {
+                            foreach (var gProp in grpObj.Properties())
+                            {
+                                if (long.TryParse(gProp.Value?.ToString(), out var mask))
+                                    groupOpts[gProp.Name] = mask;
+                            }
+                        }
+
+                        def.ModSettings[prop.Name] = (enabled, priority, groupOpts);
+                    }
+                }
+
+                map[id] = def;
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"Skipping malformed Penumbra collection '{file}': {ex.Message}");
+            }
+        }
+
+        return map;
+    }
+
+    private static Guid ResolveDefaultCollectionId(string penDir, Dictionary<Guid, CollectionDef> collections)
+    {
+        try
+        {
+            var activeFile = Path.Combine(penDir, "collection_by_type.json");
+            if (File.Exists(activeFile))
+            {
+                var obj = JObject.Parse(File.ReadAllText(activeFile));
+                var defIdStr = obj["Default"]?.ToString();
+                if (Guid.TryParse(defIdStr, out var id) && collections.ContainsKey(id))
+                    return id;
+            }
+        }
+        catch
+        {
+            // Ignore parse errors
+        }
+
+        return collections.Keys.FirstOrDefault();
+    }
+
+    private static Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)> ResolveInheritedModSettings(
+        Guid rootId,
+        Dictionary<Guid, CollectionDef> collections)
+    {
+        var result = new Dictionary<string, (bool Enabled, int Priority, Dictionary<string, long> Settings)>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<Guid>();
+
+        void Visit(Guid id)
+        {
+            if (!visited.Add(id) || !collections.TryGetValue(id, out var col))
+                return;
+
+            foreach (var modKv in col.ModSettings)
+                result.TryAdd(modKv.Key, modKv.Value);
+
+            foreach (var parentId in col.Inheritance)
+                Visit(parentId);
+        }
+
+        Visit(rootId);
+        return result;
+    }
+
+    private static string ReadModName(string modFolder, string fallbackDir)
+    {
+        try
+        {
+            var metaPath = Path.Combine(modFolder, "meta.json");
+            if (File.Exists(metaPath))
+            {
+                var obj = JObject.Parse(File.ReadAllText(metaPath));
+                var name = obj["Name"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(name))
+                    return name.Trim();
+            }
+        }
+        catch
+        {
+            // Fall back to folder name
+        }
+        return fallbackDir;
+    }
+
+    private static List<ModAssetContribution> ExtractModAnimContributions(
+        string modFolder,
+        string modDir,
+        string modName,
+        int priority,
+        Dictionary<string, long> groupSelections)
+    {
+        var results = new List<ModAssetContribution>();
+
+        void CollectFromOptionObj(JObject obj, string sourceLabel)
+        {
+            if (obj["Files"] is JObject filesObj)
+            {
+                foreach (var prop in filesObj.Properties())
+                {
+                    var gPath = NormalizeGamePath(prop.Name);
+                    if (!IsAnimationAssetPath(gPath))
+                        continue;
+
+                    var relLocal = prop.Value?.ToString() ?? string.Empty;
+                    var fullLocal = Path.IsPathRooted(relLocal)
+                        ? relLocal
+                        : Path.GetFullPath(Path.Combine(modFolder, relLocal));
+
+                    results.Add(new ModAssetContribution
+                    {
+                        ModName = modName,
+                        ModDirectory = modDir,
+                        Priority = priority,
+                        SourceLabel = sourceLabel,
+                        GamePath = gPath,
+                        TargetPath = fullLocal,
+                        IsFileSwap = false,
+                    });
+                }
+            }
+
+            if (obj["FileSwaps"] is JObject swapsObj)
+            {
+                foreach (var prop in swapsObj.Properties())
+                {
+                    var gPath = NormalizeGamePath(prop.Name);
+                    var targetGPath = NormalizeGamePath(prop.Value?.ToString() ?? string.Empty);
+                    if (!IsAnimationAssetPath(gPath) && !IsAnimationAssetPath(targetGPath))
+                        continue;
+
+                    results.Add(new ModAssetContribution
+                    {
+                        ModName = modName,
+                        ModDirectory = modDir,
+                        Priority = priority,
+                        SourceLabel = $"{sourceLabel} [Swap]",
+                        GamePath = gPath,
+                        TargetPath = targetGPath,
+                        IsFileSwap = true,
+                    });
+                }
+            }
+        }
+
+        try
+        {
+            var defFile = Path.Combine(modFolder, "default_mod.json");
+            if (File.Exists(defFile))
+                CollectFromOptionObj(JObject.Parse(File.ReadAllText(defFile)), "Default");
+
+            foreach (var grpFile in Directory.EnumerateFiles(modFolder, "group_*.json", SearchOption.TopDirectoryOnly)
+                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var grp = JObject.Parse(File.ReadAllText(grpFile));
+                    var grpName = grp["Name"]?.ToString() ?? string.Empty;
+                    var grpType = grp["Type"]?.ToString() ?? "Single";
+                    var defaultSettings = grp["DefaultSettings"]?.Value<long>() ?? 0L;
+                    var effectiveMask = groupSelections.TryGetValue(grpName, out var sel) ? sel : defaultSettings;
+
+                    if (grp["Options"] is not JArray opts || opts.Count == 0)
+                        continue;
+
+                    if (string.Equals(grpType, "Multi", StringComparison.OrdinalIgnoreCase))
+                    {
+                        for (var i = 0; i < Math.Min(opts.Count, 62); i++)
+                        {
+                            if ((effectiveMask & (1L << i)) == 0)
+                                continue;
+                            if (opts[i] is JObject optObj)
+                            {
+                                var optName = optObj["Name"]?.ToString() ?? $"Option {i}";
+                                CollectFromOptionObj(optObj, $"{grpName}: {optName}");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var idx = (int)effectiveMask;
+                        if (idx >= 0 && idx < opts.Count && opts[idx] is JObject optObj)
+                        {
+                            var optName = optObj["Name"]?.ToString() ?? $"Option {idx}";
+                            CollectFromOptionObj(optObj, $"{grpName}: {optName}");
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable option group
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed mod files
+        }
+
+        return results;
+    }
+
+    private static bool IsAnimationAssetPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        foreach (var ext in AnimationExtensions)
+        {
+            if (path.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static string NormalizeGamePath(string path) =>
+        path.Trim().Replace('\\', '/').TrimStart('/');
+}

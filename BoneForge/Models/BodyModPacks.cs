@@ -259,4 +259,89 @@ public static class BodyModPacks
             ],
             "EW"),
     ];
+
+    /// <summary>
+    /// Cross-race universal facial bone parity rules targeting PartialSkeleton[1] (with fallback to PartialSkeleton[0]).
+    /// Automatically injected whenever a race/Demi-Human skeleton lacks eyelid, brow, pupil, cheek, lip, jaw, or ear bones.
+    /// </summary>
+    public static readonly IReadOnlyList<BoneInjectionRule> UniversalFacialBones =
+    [
+        Rule("j_kao", "Universal Face Parity", "Head & Face", "j_kubi", ["j_sebo_c", "n_root"], new(0.0f, 0.13f, 0.0f), null, 0.65f, 1),
+        Rule("j_f_ago", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.0f, -0.025f, 0.03f), null, 0.65f, 1),
+        Rule("j_f_eye_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.031f, 0.068f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_eye_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(-0.031f, 0.068f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_hitomi_l", "Universal Face Parity", "Head & Face", "j_f_eye_l", ["j_kao"], new(0.0f, 0.0f, 0.012f), null, 0.65f, 1),
+        Rule("j_f_hitomi_r", "Universal Face Parity", "Head & Face", "j_f_eye_r", ["j_kao"], new(0.0f, 0.0f, 0.012f), null, 0.65f, 1),
+        Rule("j_f_mab_u_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_eye_l"], new(0.031f, 0.078f, 0.076f), null, 0.65f, 1),
+        Rule("j_f_mab_u_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_eye_r"], new(-0.031f, 0.078f, 0.076f), null, 0.65f, 1),
+        Rule("j_f_mab_l_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_eye_l"], new(0.031f, 0.060f, 0.076f), null, 0.65f, 1),
+        Rule("j_f_mab_l_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_eye_r"], new(-0.031f, 0.060f, 0.076f), null, 0.65f, 1),
+        Rule("j_f_dmab_u_in_l", "Universal Face Parity", "Head & Face", "j_f_mab_u_l", ["j_kao"], new(0.022f, 0.079f, 0.078f), null, 0.65f, 1),
+        Rule("j_f_dmab_u_in_r", "Universal Face Parity", "Head & Face", "j_f_mab_u_r", ["j_kao"], new(-0.022f, 0.079f, 0.078f), null, 0.65f, 1),
+        Rule("j_f_dmab_u_out_l", "Universal Face Parity", "Head & Face", "j_f_mab_u_l", ["j_kao"], new(0.042f, 0.076f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_dmab_u_out_r", "Universal Face Parity", "Head & Face", "j_f_mab_u_r", ["j_kao"], new(-0.042f, 0.076f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_dmab_l_in_l", "Universal Face Parity", "Head & Face", "j_f_mab_l_l", ["j_kao"], new(0.022f, 0.059f, 0.078f), null, 0.65f, 1),
+        Rule("j_f_dmab_l_in_r", "Universal Face Parity", "Head & Face", "j_f_mab_l_r", ["j_kao"], new(-0.022f, 0.059f, 0.078f), null, 0.65f, 1),
+        Rule("j_f_dmab_l_out_l", "Universal Face Parity", "Head & Face", "j_f_mab_l_l", ["j_kao"], new(0.042f, 0.061f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_dmab_l_out_r", "Universal Face Parity", "Head & Face", "j_f_mab_l_r", ["j_kao"], new(-0.042f, 0.061f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_mayu_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.024f, 0.095f, 0.084f), null, 0.65f, 1),
+        Rule("j_f_mayu_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(-0.024f, 0.095f, 0.084f), null, 0.65f, 1),
+        Rule("j_f_mmayu_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_mayu_l"], new(0.044f, 0.094f, 0.074f), null, 0.65f, 1),
+        Rule("j_f_mmayu_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_mayu_r"], new(-0.044f, 0.094f, 0.074f), null, 0.65f, 1),
+        Rule("j_f_miken_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_mayu_l"], new(0.011f, 0.090f, 0.086f), null, 0.65f, 1),
+        Rule("j_f_miken_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_mayu_r"], new(-0.011f, 0.090f, 0.086f), null, 0.65f, 1),
+        Rule("j_f_hoho_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.042f, 0.040f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_hoho_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(-0.042f, 0.040f, 0.072f), null, 0.65f, 1),
+        Rule("j_f_hana", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.0f, 0.050f, 0.096f), null, 0.65f, 1),
+        Rule("j_f_kuchi_u", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_ago"], new(0.0f, 0.024f, 0.085f), null, 0.65f, 1),
+        Rule("j_f_kuchi_l", "Universal Face Parity", "Head & Face", "j_f_ago", ["j_kao"], new(0.0f, 0.014f, 0.082f), null, 0.65f, 1),
+        Rule("j_f_lip_u_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_kuchi_u"], new(0.014f, 0.023f, 0.083f), null, 0.65f, 1),
+        Rule("j_f_lip_u_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_f_kuchi_u"], new(-0.014f, 0.023f, 0.083f), null, 0.65f, 1),
+        Rule("j_f_lip_l_l", "Universal Face Parity", "Head & Face", "j_f_ago", ["j_f_kuchi_l", "j_kao"], new(0.014f, 0.014f, 0.080f), null, 0.65f, 1),
+        Rule("j_f_lip_l_r", "Universal Face Parity", "Head & Face", "j_f_ago", ["j_f_kuchi_l", "j_kao"], new(-0.014f, 0.014f, 0.080f), null, 0.65f, 1),
+        Rule("j_f_bero", "Universal Face Parity", "Head & Face", "j_f_ago", ["j_kao"], new(0.0f, 0.018f, 0.068f), null, 0.65f, 1),
+        Rule("j_mimi_l", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(0.072f, 0.068f, -0.008f), ["j_ex_mimi_a_l"], 0.65f, 1),
+        Rule("j_mimi_r", "Universal Face Parity", "Head & Face", "j_kao", ["j_kubi"], new(-0.072f, 0.068f, -0.008f), ["j_ex_mimi_a_r"], 0.65f, 1),
+    ];
+
+    /// <summary>
+    /// Cross-race and pre-Dawntrail/Dawntrail facial bone fallback alias map so facial animation tracks
+    /// always find an equivalent target bone regardless of race or Demi-Human skeleton conventions.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string[]> FacialBoneAliases =
+        new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["j_f_mab_u_l"] = ["j_f_dmab_u_in_l", "j_f_dmab_u_out_l", "j_f_umab_l"],
+            ["j_f_mab_u_r"] = ["j_f_dmab_u_in_r", "j_f_dmab_u_out_r", "j_f_umab_r"],
+            ["j_f_mab_l_l"] = ["j_f_dmab_l_in_l", "j_f_dmab_l_out_l", "j_f_lmab_l"],
+            ["j_f_mab_l_r"] = ["j_f_dmab_l_in_r", "j_f_dmab_l_out_r", "j_f_lmab_r"],
+            ["j_f_dmab_u_in_l"] = ["j_f_mab_u_l", "j_f_umab_l"],
+            ["j_f_dmab_u_out_l"] = ["j_f_mab_u_l", "j_f_umab_l"],
+            ["j_f_dmab_u_in_r"] = ["j_f_mab_u_r", "j_f_umab_r"],
+            ["j_f_dmab_u_out_r"] = ["j_f_mab_u_r", "j_f_umab_r"],
+            ["j_f_dmab_l_in_l"] = ["j_f_mab_l_l", "j_f_lmab_l"],
+            ["j_f_dmab_l_out_l"] = ["j_f_mab_l_l", "j_f_lmab_l"],
+            ["j_f_dmab_l_in_r"] = ["j_f_mab_l_r", "j_f_lmab_r"],
+            ["j_f_dmab_l_out_r"] = ["j_f_mab_l_r", "j_f_lmab_r"],
+            ["j_f_umab_l"] = ["j_f_mab_u_l", "j_f_dmab_u_in_l"],
+            ["j_f_umab_r"] = ["j_f_mab_u_r", "j_f_dmab_u_in_r"],
+            ["j_f_lmab_l"] = ["j_f_mab_l_l", "j_f_dmab_l_in_l"],
+            ["j_f_lmab_r"] = ["j_f_mab_l_r", "j_f_dmab_l_in_r"],
+            ["j_f_hitomi_l"] = ["j_f_eye_l"],
+            ["j_f_hitomi_r"] = ["j_f_eye_r"],
+            ["j_f_mmayu_l"] = ["j_f_mayu_l"],
+            ["j_f_mmayu_r"] = ["j_f_mayu_r"],
+            ["j_f_miken_l"] = ["j_f_mayu_l"],
+            ["j_f_miken_r"] = ["j_f_mayu_r"],
+            ["j_f_kuchi_u"] = ["j_f_lip_u_l", "j_f_lip_u_r", "j_f_dlip_u_c"],
+            ["j_f_kuchi_l"] = ["j_f_lip_l_l", "j_f_lip_l_r", "j_f_dlip_l_c"],
+            ["j_f_lip_u_l"] = ["j_f_kuchi_u", "j_f_dlip_u_l"],
+            ["j_f_lip_u_r"] = ["j_f_kuchi_u", "j_f_dlip_u_r"],
+            ["j_f_lip_l_l"] = ["j_f_kuchi_l", "j_f_dlip_l_l"],
+            ["j_f_lip_l_r"] = ["j_f_kuchi_l", "j_f_dlip_l_r"],
+            ["j_mimi_l"] = ["j_ex_mimi_a_l", "j_ex_mimi_l"],
+            ["j_mimi_r"] = ["j_ex_mimi_a_r", "j_ex_mimi_r"],
+            ["j_ex_mimi_a_l"] = ["j_mimi_l", "j_ex_mimi_l"],
+            ["j_ex_mimi_a_r"] = ["j_mimi_r", "j_ex_mimi_r"],
+        };
 }

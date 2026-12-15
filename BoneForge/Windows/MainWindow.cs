@@ -22,6 +22,7 @@ public sealed class MainWindow : Window, IDisposable
     private readonly ModBoneImporter _importer;
     private readonly CustomizePlusIpc _cplusIpc;
     private readonly PenumbraGlamourerIpc _penumbraGlamourerIpc;
+    private readonly PenumbraAnimationDiagnostics _penumbraDiagnostics;
     private readonly GameModelAssetLoader _assetLoader;
     private readonly ModelViewerWidget _modelViewer;
 
@@ -53,12 +54,15 @@ public sealed class MainWindow : Window, IDisposable
     private int _ignoredHumanBodyCount = 0;
     private bool _demiDatabasePopulated;
 
-    // Glamourer NPC Profiles tab state (per-NPC savable overwriting injector + auto-populated saved designs)
+    // Glamourer NPC Profiles tab state (per-NPC savable overwriting injector + live-synced saved designs)
     private string _glamourEditingId = string.Empty;
     private string _glamourProfileName = string.Empty;
     private string _glamourActorPattern = string.Empty;
     private int _glamourModelId = 0;
     private string _glamourDesignData = string.Empty;
+    private string _glamourSourceDesignId = string.Empty;
+    private string _glamourSourceDesignPath = string.Empty;
+    private bool _glamourSyncWithDesign = true;
     private bool _glamourAutoApply = true;
     private bool _glamourApplyEquip = true;
     private bool _glamourApplyCust = true;
@@ -70,6 +74,16 @@ public sealed class MainWindow : Window, IDisposable
     private List<SavedGlamourerDesign> _savedGlamourerDesigns = [];
     private bool _savedGlamourDesignsLoaded;
     private string _penumbraModDir = string.Empty;
+    private int _lastObservedDesignSyncRev = 0;
+
+    // Penumbra Mod & Animation Diagnostics tab state
+    private PenumbraDiagnosticsReport? _diagReport;
+    private Guid? _diagSelectedCollectionId;
+    private string _diagSearch = string.Empty;
+    private bool _diagShowErrors = true;
+    private bool _diagShowWarnings = true;
+    private bool _diagShowInfo = true;
+    private string _diagExpandedKey = string.Empty;
 
     // Frame-level snapshot cache so ImGui Draw() doesn't re-scan skeletons every frame
     private string _cachedSnapKey = string.Empty;
@@ -143,6 +157,7 @@ public sealed class MainWindow : Window, IDisposable
         ModBoneImporter importer,
         CustomizePlusIpc cplusIpc,
         PenumbraGlamourerIpc penumbraGlamourerIpc,
+        PenumbraAnimationDiagnostics penumbraDiagnostics,
         ITextureProvider textureProvider,
         GameModelAssetLoader assetLoader)
         : base("BoneForge — Live Model & Skeleton Editor###BoneForgeMain")
@@ -156,6 +171,7 @@ public sealed class MainWindow : Window, IDisposable
         _importer = importer;
         _cplusIpc = cplusIpc;
         _penumbraGlamourerIpc = penumbraGlamourerIpc;
+        _penumbraDiagnostics = penumbraDiagnostics;
         _assetLoader = assetLoader;
         _modelViewer = new ModelViewerWidget(textureProvider, assetLoader);
         _demihumanDatabase = [.. DemihumanCatalog.Entries];
@@ -202,6 +218,22 @@ public sealed class MainWindow : Window, IDisposable
 
     public override void Draw()
     {
+        if (_lastObservedDesignSyncRev != _penumbraGlamourerIpc.DesignSyncRevision)
+        {
+            _lastObservedDesignSyncRev = _penumbraGlamourerIpc.DesignSyncRevision;
+            _savedGlamourerDesigns = _penumbraGlamourerIpc.ScanSavedGlamourerDesigns();
+            _savedGlamourDesignsLoaded = true;
+            _assetLoader.InvalidateCache();
+            if (!string.IsNullOrWhiteSpace(_glamourEditingId))
+            {
+                var updated = _config.GlamourerProfiles.FirstOrDefault(p =>
+                    string.Equals(p.Id, _glamourEditingId, StringComparison.OrdinalIgnoreCase));
+                if (updated is not null)
+                    LoadGlamourerProfileIntoEditor(updated);
+            }
+            _statusMessage = "Synced updated Glamourer design(s) live to NPC profiles.";
+        }
+
         var explicitTarget = _targetManager.Target ?? _targetManager.GPoseTarget;
         if (_autoFollowGameTarget && explicitTarget is not null && explicitTarget.EntityId != _lastObservedTargetId)
         {
@@ -254,6 +286,17 @@ public sealed class MainWindow : Window, IDisposable
                 if (string.Equals(_requestedTab, "glamourer", StringComparison.Ordinal))
                     _requestedTab = null;
                 DrawGlamourerProfilesTab(ctx, liveObj);
+                ImGui.EndTabItem();
+            }
+
+            var diagLabel = _diagReport is { ErrorCount: > 0 }
+                ? $"Mod & Anim Diagnostics ({_diagReport.ErrorCount} err)###DiagTab"
+                : _diagReport is { WarningCount: > 0 }
+                    ? $"Mod & Anim Diagnostics ({_diagReport.WarningCount} warn)###DiagTab"
+                    : "Mod & Anim Diagnostics###DiagTab";
+            if (ImGui.BeginTabItem(diagLabel))
+            {
+                DrawPenumbraDiagnosticsTab(liveObj);
                 ImGui.EndTabItem();
             }
 
@@ -1294,15 +1337,16 @@ public sealed class MainWindow : Window, IDisposable
                         if (ImGui.Selectable(rowLabel, string.Equals(_glamourDesignData.Trim(), gd.RawJson.Trim(), StringComparison.Ordinal)))
                         {
                             _glamourDesignData = gd.RawJson;
-                            if (string.IsNullOrWhiteSpace(_glamourProfileName))
-                                _glamourProfileName = gd.Name;
+                            _glamourSourceDesignId = gd.Identifier;
+                            _glamourSourceDesignPath = gd.FilePath;
+                            _glamourProfileName = gd.Name;
                             if (string.IsNullOrWhiteSpace(_glamourActorPattern))
                             {
                                 var paren = ctx.DisplayName.IndexOf('(');
                                 _glamourActorPattern = (paren > 0 ? ctx.DisplayName[..paren] : ctx.DisplayName).Trim();
                                 _glamourModelId = (int)ctx.ModelId;
                             }
-                            _statusMessage = $"Loaded Glamourer design '{gd.Name}' ({gd.Summary}) — click Save / Overwrite to reflect in Model Viewer.";
+                            _statusMessage = $"Loaded & linked Glamourer design '{gd.Name}' ({gd.Summary}) — click Save / Overwrite to reflect & auto-sync.";
                         }
                     }
                 }
@@ -1358,6 +1402,8 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.Checkbox("Preserve Bones & Animations (Strip Parameters)##glam_pbone", ref _glamourPreserveBones);
             ImGui.Checkbox("Cutscene-Safe Mode (No Redraw Interrupt)##glam_csafe", ref _glamourCutsceneSafe);
             ImGui.Checkbox("Force Human ModelId = 0 (Demi-Human Support)##glam_fhuman", ref _glamourForceHumanModelId);
+            ImGui.Checkbox("Live-Sync with Glamourer Design (Name & Appearance)##glam_livesync", ref _glamourSyncWithDesign);
+            DrawHelpTooltip("Live Glamourer Sync", "Monitors PluginConfigs/Glamourer/designs for edits or renames to this design and automatically updates this saved NPC profile and live actors.");
 
             ImGui.Spacing();
             ImGui.Separator();
@@ -1450,7 +1496,8 @@ public sealed class MainWindow : Window, IDisposable
                         $"Match: {(string.IsNullOrWhiteSpace(profile.ActorNamePattern) ? $"ModelId #{profile.ModelId}" : profile.ActorNamePattern)}" +
                         (profile.ModelId > 0 ? $" · ID {profile.ModelId}" : string.Empty) +
                         $" · {(profile.PreserveBonesAndAnimations ? "Bones Safe" : "Full Params")}" +
-                        $" · {(profile.CutsceneSafeMode ? "Cutscene Safe" : "Redraw")}";
+                        $" · {(profile.CutsceneSafeMode ? "Cutscene Safe" : "Redraw")}" +
+                        (profile.SyncWithGlamourerDesign && !string.IsNullOrWhiteSpace(profile.SourceDesignIdentifier) ? " · Live Synced" : string.Empty);
                     ImGui.TextDisabled(flagsSummary);
 
                     if (ImGui.SmallButton("Edit##ed"))
@@ -1506,6 +1553,9 @@ public sealed class MainWindow : Window, IDisposable
         PreserveBonesAndAnimations = _glamourPreserveBones,
         CutsceneSafeMode = _glamourCutsceneSafe,
         ForceHumanModelIdForDemiHuman = _glamourForceHumanModelId,
+        SourceDesignIdentifier = _glamourSourceDesignId,
+        SourceDesignFilePath = _glamourSourceDesignPath,
+        SyncWithGlamourerDesign = _glamourSyncWithDesign,
         UpdatedAt = DateTimeOffset.UtcNow,
     };
 
@@ -1561,12 +1611,182 @@ public sealed class MainWindow : Window, IDisposable
         _glamourActorPattern = profile.ActorNamePattern;
         _glamourModelId = (int)profile.ModelId;
         _glamourDesignData = profile.DesignData;
+        _glamourSourceDesignId = profile.SourceDesignIdentifier;
+        _glamourSourceDesignPath = profile.SourceDesignFilePath;
+        _glamourSyncWithDesign = profile.SyncWithGlamourerDesign;
         _glamourAutoApply = profile.AutoApply;
         _glamourApplyEquip = profile.ApplyEquipment;
         _glamourApplyCust = profile.ApplyCustomization;
         _glamourPreserveBones = profile.PreserveBonesAndAnimations;
         _glamourCutsceneSafe = profile.CutsceneSafeMode;
         _glamourForceHumanModelId = profile.ForceHumanModelIdForDemiHuman;
+    }
+
+    private void DrawPenumbraDiagnosticsTab(IGameObject? liveObj)
+    {
+        var targetObjIdx = liveObj?.ObjectIndex ?? 0;
+        if (_diagReport is null)
+            _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
+
+        var rep = _diagReport;
+
+        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Penumbra Active Collection Animation & Skeleton Diagnostics");
+        DrawHelpTooltip(
+            "Mod & Animation Diagnostics",
+            "Scans all enabled mods in the active or selected Penumbra collection (including inheritance & BoneForge swaps) to catch .pap, .sklb, .tmb, .phyb, .eid, and .avfx conflicts, cross-race mismatches, shrunk skeletons, or out-of-bounds Havok bone indices that can distort or crash animations.");
+
+        if (ImGui.Button("Scan Collection##diag_scan"))
+            _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
+
+        ImGui.SameLine();
+        if (ImGui.Button("Use Live Target Collection##diag_live_coll"))
+        {
+            var (liveCollId, _) = _penumbraGlamourerIpc.GetActiveCollectionForDiagnostics(targetObjIdx);
+            _diagSelectedCollectionId = liveCollId != Guid.Empty ? liveCollId : null;
+            _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
+        }
+
+        if (rep.AvailableCollections.Count > 0)
+        {
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(240f);
+            var previewColl = $"{rep.ActiveCollectionName}##diag_coll";
+            if (ImGui.BeginCombo("##diag_coll_combo", previewColl))
+            {
+                foreach (var c in rep.AvailableCollections)
+                {
+                    var selected = c.Id == rep.ActiveCollectionId;
+                    if (ImGui.Selectable($"{c.Name} ({c.EnabledModCount} enabled)##{c.Id}", selected))
+                    {
+                        _diagSelectedCollectionId = c.Id;
+                        _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
+                    }
+                }
+                ImGui.EndCombo();
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.TextDisabled($"Scanned {rep.ScannedAt.LocalDateTime:HH:mm:ss}  |  Enabled Mods: {rep.TotalEnabledMods}  |  Anim-Affecting Mods: {rep.AnimAffectingModCount}");
+
+        ImGui.Separator();
+
+        // Severity filter + Summary counts
+        ImGui.TextColored(new Vector4(0.95f, 0.35f, 0.35f, 1f), $"Errors: {rep.ErrorCount}");
+        ImGui.SameLine();
+        ImGui.Checkbox("Show Errors##diag_err", ref _diagShowErrors);
+
+        ImGui.SameLine();
+        ImGui.TextColored(new Vector4(0.96f, 0.76f, 0.28f, 1f), $"Warnings: {rep.WarningCount}");
+        ImGui.SameLine();
+        ImGui.Checkbox("Show Warnings##diag_warn", ref _diagShowWarnings);
+
+        ImGui.SameLine();
+        ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.98f, 1f), $"Info: {rep.InfoCount}");
+        ImGui.SameLine();
+        ImGui.Checkbox("Show Info##diag_info", ref _diagShowInfo);
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(260f);
+        ImGui.InputTextWithHint("##diag_search", "Filter by mod name, .pap/.sklb path, or issue...", ref _diagSearch, 96);
+
+        ImGui.Separator();
+
+        var q = _diagSearch.Trim();
+        var filtered = rep.Items.Where(it =>
+        {
+            if (it.Severity == DiagnosticSeverity.Error && !_diagShowErrors) return false;
+            if (it.Severity == DiagnosticSeverity.Warning && !_diagShowWarnings) return false;
+            if (it.Severity == DiagnosticSeverity.Info && !_diagShowInfo) return false;
+
+            if (!string.IsNullOrEmpty(q) &&
+                !it.ModName.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !it.GamePath.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !it.Title.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !it.Details.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !it.Category.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return true;
+        }).ToList();
+
+        if (filtered.Count == 0)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(
+                new Vector4(0.45f, 0.90f, 0.55f, 1f),
+                rep.Items.Count == 0
+                    ? $"No animation-affecting or conflicting mods detected in collection '{rep.ActiveCollectionName}'."
+                    : "No diagnostic entries match your current severity/search filters.");
+            return;
+        }
+
+        const ImGuiTableFlags tableFlags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp;
+        if (ImGui.BeginTable("PenumbraDiagTable", 5, tableFlags, new Vector2(-1, -1)))
+        {
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableSetupColumn("Severity", ImGuiTableColumnFlags.WidthFixed, 78f);
+            ImGui.TableSetupColumn("Affected Mod", ImGuiTableColumnFlags.WidthFixed, 190f);
+            ImGui.TableSetupColumn("Category", ImGuiTableColumnFlags.WidthFixed, 155f);
+            ImGui.TableSetupColumn("Asset Path", ImGuiTableColumnFlags.WidthStretch, 0.36f);
+            ImGui.TableSetupColumn("Issue & Recommended Action", ImGuiTableColumnFlags.WidthStretch, 0.64f);
+            ImGui.TableHeadersRow();
+
+            for (var i = 0; i < filtered.Count; i++)
+            {
+                var item = filtered[i];
+                ImGui.TableNextRow();
+                ImGui.PushID($"diag_{i}");
+
+                // Col 0: Severity badge
+                ImGui.TableNextColumn();
+                var (sevText, sevColor) = item.Severity switch
+                {
+                    DiagnosticSeverity.Error => ("ERROR", new Vector4(0.98f, 0.32f, 0.32f, 1f)),
+                    DiagnosticSeverity.Warning => ("WARN", new Vector4(0.98f, 0.78f, 0.25f, 1f)),
+                    _ => ("INFO", new Vector4(0.50f, 0.84f, 1.0f, 1f)),
+                };
+                ImGui.TextColored(sevColor, sevText);
+
+                // Col 1: Mod Name + Priority
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.ModName);
+                ImGui.TextDisabled($"Priority {item.Priority}");
+
+                // Col 2: Category
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(item.Category);
+
+                // Col 3: GamePath
+                ImGui.TableNextColumn();
+                ImGui.TextWrapped(string.IsNullOrEmpty(item.GamePath) ? "(collection-wide)" : item.GamePath);
+
+                // Col 4: Details + Expandable mitigation
+                ImGui.TableNextColumn();
+                ImGui.TextColored(sevColor, item.Title);
+                var rowKey = $"{i}_{item.ModDirectory}_{item.GamePath}";
+                var expanded = string.Equals(_diagExpandedKey, rowKey, StringComparison.Ordinal);
+                ImGui.TextWrapped(item.Details);
+                if (!string.IsNullOrWhiteSpace(item.Mitigation))
+                {
+                    if (expanded)
+                    {
+                        ImGui.TextColored(new Vector4(0.58f, 0.92f, 0.65f, 1f), $"Fix: {item.Mitigation}");
+                        if (ImGui.SmallButton("Hide Fix"))
+                            _diagExpandedKey = string.Empty;
+                    }
+                    else if (ImGui.SmallButton("Show Fix"))
+                    {
+                        _diagExpandedKey = rowKey;
+                    }
+                }
+
+                ImGui.PopID();
+            }
+
+            ImGui.EndTable();
+        }
     }
 
     private static bool MatchesActorForProfile(string actorName, uint modelId, GlamourerNpcProfile profile)

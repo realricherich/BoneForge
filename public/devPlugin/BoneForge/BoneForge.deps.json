@@ -6,7 +6,7 @@
   "compilationOptions": {},
   "targets": {
     ".NETCoreApp,Version=v10.0": {
-      "BoneForge/1.1.1.9": {
+      "BoneForge/1.1.2.10": {
         "runtime": {
           "BoneForge.dll": {}
         }
@@ -14,7 +14,7 @@
     }
   },
   "libraries": {
-    "BoneForge/1.1.1.9": {
+    "BoneForge/1.1.2.10": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
