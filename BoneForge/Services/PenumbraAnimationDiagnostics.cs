@@ -51,20 +51,29 @@ public sealed record PenumbraDiagnosticsReport(
 
 /// <summary>
 /// Inspects Penumbra active/selected collections (via live Penumbra IPC + disk fallback)
-/// and BoneForge live IPC overrides to detect any enabled mods modifying
-/// .pap, .sklb, .skp, .tmb, .phyb, .eid, or .avfx files that may cause animation distortion,
-/// skeleton mismatches, or FFXIV crashes.
+/// and BoneForge live IPC overrides to detect any enabled mods modifying animation, skeleton,
+/// physics, model, timeline, VFX, material, texture, shader, sound, or manipulation data
+/// that may distort animations or cause FFXIV crashes.
 /// </summary>
 public sealed class PenumbraAnimationDiagnostics
 {
-    private static readonly string[] AnimationExtensions =
-        [".pap", ".sklb", ".skp", ".tmb", ".phyb", ".eid", ".avfx"];
+    private static readonly string[] ScannedExtensions =
+        [".pap", ".sklb", ".skp", ".mdl", ".phyb", ".kdb", ".pbd", ".bnmb", ".tmb", ".eid", ".avfx", ".mtrl", ".tex", ".shpk", ".scd"];
+
+    private static readonly string[] CoreAnimationExtensions =
+        [".pap", ".sklb", ".skp", ".phyb", ".kdb", ".pbd", ".bnmb", ".tmb", ".eid", ".avfx"];
 
     private static readonly Regex CodeFromPathRegex =
         new(@"chara/(human|demihuman|monster)/([cdm]\d{4})/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex RaceCodeFromFilenameRegex =
+        new(@"([cdm]\d{4})([a-z]\d{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex SklbFileCodeRegex =
         new(@"([cdm]\d{4})([bfhwte]\d{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex EmbeddedAssetPathRegex =
+        new(@"((?:chara|cut|vfx|sound|bgcommon)/[a-z0-9_/\-\.]+\.(?:pap|avfx|scd|tmb|sklb|phyb|mdl|mtrl))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] CoreBodySkeletonBones =
         ["n_root", "n_hara", "j_kosi", "j_sebo_a", "j_kubi", "j_kao"];
@@ -98,6 +107,7 @@ public sealed class PenumbraAnimationDiagnostics
     {
         public Guid Id;
         public string Name = string.Empty;
+        public List<string> RawInheritance = [];
         public List<Guid> Inheritance = [];
         public Dictionary<string, ResolvedModSetting> ModSettings =
             new(StringComparer.OrdinalIgnoreCase);
@@ -113,6 +123,18 @@ public sealed class PenumbraAnimationDiagnostics
         public required string TargetPath; // local file path or swap game path
         public required bool IsFileSwap;
         public bool IsTempBoneForgeOverride;
+    }
+
+    private sealed class ModManipulationEntry
+    {
+        public required string ModName;
+        public required string ModDirectory;
+        public required int Priority;
+        public required string SourceLabel;
+        public required string Type;
+        public required string ConflictKey;
+        public required string Summary;
+        public required JObject Payload;
     }
 
     public PenumbraDiagnosticsReport RunScan(
@@ -230,6 +252,7 @@ public sealed class PenumbraAnimationDiagnostics
         }
 
         var contributions = new List<ModAssetContribution>();
+        var manipulations = new List<ModManipulationEntry>();
         var animModDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var (modDir, setting) in effectiveModSettings)
@@ -260,11 +283,12 @@ public sealed class PenumbraAnimationDiagnostics
                 ? ipcModName
                 : ReadModName(modFolder, modDir);
 
-            var modContribs = ExtractModAnimContributions(modFolder, modDir, modName, setting);
-            if (modContribs.Count > 0)
+            var (modContribs, modManips) = ExtractModContributions(modFolder, modDir, modName, setting);
+            if (modContribs.Count > 0 || modManips.Count > 0)
             {
                 animModDirs.Add(modDir);
                 contributions.AddRange(modContribs);
+                manipulations.AddRange(modManips);
             }
         }
 
@@ -277,7 +301,7 @@ public sealed class PenumbraAnimationDiagnostics
             animModDirs.Add(temp.Tag);
             foreach (var (gamePath, targetPath) in temp.Swaps)
             {
-                if (!IsAnimationAssetPath(gamePath) && !IsAnimationAssetPath(targetPath))
+                if (!IsScannedAssetPath(gamePath) && !IsScannedAssetPath(targetPath))
                     continue;
                 contributions.Add(new ModAssetContribution
                 {
@@ -359,8 +383,8 @@ public sealed class PenumbraAnimationDiagnostics
             var ext = Path.GetExtension(gamePath).ToLowerInvariant();
             var winner = list[0];
 
-            // 1. Multi-mod priority conflicts on the same animation/skeleton path
-            if (list.Count > 1)
+            // 1. Multi-mod priority conflicts on the same path (only warn for core animation/model/physics/timeline/shader/manipulation assets)
+            if (list.Count > 1 && IsConflictSensitiveExtension(ext))
             {
                 var modSummary = string.Join(" > ", list.Select(x => $"{x.ModName} (P{x.Priority})"));
                 var samePriorityTie = list.Count(x => x.Priority == winner.Priority) > 1;
@@ -375,13 +399,13 @@ public sealed class PenumbraAnimationDiagnostics
                     samePriorityTie
                         ? $"Priority tie ({list.Count} mods modify {Path.GetFileName(gamePath)})"
                         : $"Multiple mods overwrite {Path.GetFileName(gamePath)} ({list.Count} mods)",
-                    $"Overlapping mods in '{activeCollName}': {modSummary}. Mixing custom skeletons/animations between mods frequently breaks pose playback or causes out-of-bounds Havok crashes.",
+                    $"Overlapping mods in '{activeCollName}': {modSummary}. Mixing custom skeletons/models/animations between mods frequently breaks pose playback or causes out-of-bounds Havok crashes.",
                     samePriorityTie
-                        ? "Adjust mod priorities in Penumbra or disable the conflicting animation/skeleton option."
+                        ? "Adjust mod priorities in Penumbra or disable the conflicting option."
                         : $"Active winner is '{winner.ModName}' (P{winner.Priority}); verify lower-priority mods don't depend on their own copy of this asset."));
             }
 
-            // 2. Inspect effective winner file (or each mod file if it has structural errors)
+            // 2. Inspect effective winner file (or each mod file for structural errors)
             foreach (var c in list)
             {
                 if (!c.IsFileSwap)
@@ -396,7 +420,7 @@ public sealed class PenumbraAnimationDiagnostics
                             c.Priority,
                             activeCollName,
                             gamePath,
-                            "Missing modded animation/skeleton file on disk",
+                            $"Missing modded {ext} file on disk",
                             $"Mod option '{c.SourceLabel}' maps '{gamePath}' to '{c.TargetPath}', which does not exist.",
                             "Reinstall or repair the mod in Penumbra."));
                         continue;
@@ -410,35 +434,58 @@ public sealed class PenumbraAnimationDiagnostics
 
                 try
                 {
+                    var isWinner = ReferenceEquals(c, winner);
                     if (ext == ".sklb")
                     {
                         var bytes = File.ReadAllBytes(c.TargetPath);
-                        AnalyzeSklbMod(c, bytes, activeCollName, items, includeCleanInfoEntries && ReferenceEquals(c, winner));
+                        AnalyzeSklbMod(c, bytes, activeCollName, items, includeCleanInfoEntries && isWinner);
                     }
                     else if (ext == ".pap")
                     {
                         var bytes = File.ReadAllBytes(c.TargetPath);
-                        AnalyzePapMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && ReferenceEquals(c, winner));
+                        AnalyzePapMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && isWinner);
                     }
-                    else if (ext is ".tmb" or ".phyb" or ".eid" or ".avfx" or ".skp")
+                    else if (ext == ".mdl")
                     {
                         var bytes = File.ReadAllBytes(c.TargetPath);
-                        var structuralError = ValidateAuxiliaryAnimAsset(ext, bytes);
-                        if (!string.IsNullOrEmpty(structuralError))
+                        AnalyzeMdlMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && isWinner);
+                    }
+                    else if (ext == ".phyb")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        AnalyzePhybMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && isWinner);
+                    }
+                    else if (ext == ".kdb")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        AnalyzeKdbMod(c, bytes, activeCollName, ResolveEffectiveSklb, items, includeCleanInfoEntries && isWinner);
+                    }
+                    else if (ext == ".tmb")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        AnalyzeTmbMod(c, bytes, activeCollName, byGamePath, items, includeCleanInfoEntries && isWinner && list.Count == 1);
+                    }
+                    else if (ext is ".pbd" or ".bnmb" or ".skp" or ".eid" or ".avfx" or ".mtrl" or ".tex" or ".shpk" or ".scd")
+                    {
+                        var bytes = File.ReadAllBytes(c.TargetPath);
+                        var (sev, structuralIssue) = ValidateAuxiliaryModAsset(ext, bytes);
+                        if (!string.IsNullOrEmpty(structuralIssue))
                         {
                             items.Add(new PenumbraAnimDiagnosticItem(
-                                DiagnosticSeverity.Error,
-                                $"Corrupt {ext.TrimStart('.').ToUpperInvariant()}",
+                                sev,
+                                $"{(sev == DiagnosticSeverity.Error ? "Corrupt" : "Legacy")} {ext.TrimStart('.').ToUpperInvariant()}",
                                 c.ModName,
                                 c.ModDirectory,
                                 c.Priority,
                                 activeCollName,
                                 gamePath,
-                                $"Invalid or truncated {ext} asset ({c.SourceLabel})",
-                                $"{structuralError} File: '{c.TargetPath}' ({bytes.Length:N0} bytes).",
-                                "Disable or re-export this mod file in Penumbra."));
+                                sev == DiagnosticSeverity.Error
+                                    ? $"Invalid or truncated {ext} asset ({c.SourceLabel})"
+                                    : $"Pre-Dawntrail or questionable {ext} asset ({c.SourceLabel})",
+                                $"{structuralIssue} File: '{c.TargetPath}' ({bytes.Length:N0} bytes).",
+                                "Update, re-export for Dawntrail, or disable this mod file in Penumbra."));
                         }
-                        else if (includeCleanInfoEntries && ReferenceEquals(c, winner) && list.Count == 1)
+                        else if (includeCleanInfoEntries && isWinner && list.Count == 1 && IsCoreAnimationExtension(ext))
                         {
                             items.Add(new PenumbraAnimDiagnosticItem(
                                 DiagnosticSeverity.Info,
@@ -448,7 +495,7 @@ public sealed class PenumbraAnimationDiagnostics
                                 c.Priority,
                                 activeCollName,
                                 gamePath,
-                                $"Active {ext} animation/physics mod ({c.SourceLabel})",
+                                $"Active {ext} asset mod ({c.SourceLabel})",
                                 $"Mod '{c.ModName}' replaces '{gamePath}' (file size {bytes.Length:N0} bytes).",
                                 "Active override (header valid)."));
                         }
@@ -470,6 +517,9 @@ public sealed class PenumbraAnimationDiagnostics
                 }
             }
         }
+
+        // 3. Analyze Penumbra Manipulations (Est, Atch, Rsp, Imc, Eqp, Eqdp, Gmp)
+        AnalyzeManipulations(manipulations, activeCollName, ResolveEffectiveSklb, byGamePath, items, includeCleanInfoEntries);
 
         // Order Errors first, then Warnings, then Info
         items = items
@@ -592,6 +642,21 @@ public sealed class PenumbraAnimationDiagnostics
                 $"32-bit Havok SKLB packfile (pointer size {parsed.HavokPointerSize}B) — CRASH RISK",
                 $"'{c.TargetPath}' uses a legacy {parsed.HavokPointerSize * 8}-bit Havok layout instead of Dawntrail 64-bit Havok. Loading this skeleton crashes the game.",
                 "Update or disable this pre-Dawntrail skeleton mod in Penumbra."));
+        }
+
+        foreach (var warn in parsed.StructuralWarnings)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Warning,
+                "Legacy SKLB SDK",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "Non-Dawntrail Havok SDK in SKLB",
+                $"{warn} (Mod: '{c.ModName}', Option: '{c.SourceLabel}').",
+                "Verify this skeleton works cleanly under Dawntrail."));
         }
 
         foreach (var err in parsed.StructuralErrors)
@@ -763,7 +828,7 @@ public sealed class PenumbraAnimationDiagnostics
         List<PenumbraAnimDiagnosticItem> items,
         bool emitCleanInfo)
     {
-        var pap = HavokBinaryReader.ParsePap(bytes, decodeAnimations: false);
+        var pap = HavokBinaryReader.ParsePap(bytes, decodeAnimations: true);
         if (pap is null)
         {
             items.Add(new PenumbraAnimDiagnosticItem(
@@ -793,6 +858,36 @@ public sealed class PenumbraAnimationDiagnostics
                 $"32-bit Havok PAP packfile (pointer size {pap.HavokPointerSize}B) — CRASH RISK",
                 $"'{c.TargetPath}' uses legacy {pap.HavokPointerSize * 8}-bit Havok encoding instead of Dawntrail 64-bit Havok.",
                 "Disable or re-pack this animation mod for Dawntrail."));
+        }
+        else if (!string.IsNullOrWhiteSpace(pap.HavokSdkVersion) &&
+                 !pap.HavokSdkVersion.Contains("2014", StringComparison.OrdinalIgnoreCase))
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Warning,
+                "Legacy PAP SDK",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Non-Dawntrail Havok SDK '{pap.HavokSdkVersion}' in PAP",
+                $"'{c.TargetPath}' declares Havok SDK '{pap.HavokSdkVersion}' instead of 'hk_2014.1.0-r1'. Spline decompression or bindings may crash during playback.",
+                "Re-export or update this animation mod for Dawntrail."));
+        }
+
+        if (pap.Animations.Count == 0 && pap.ParseErrors.Count == 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Empty PAP",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                "PAP packfile contains 0 animation bindings",
+                $"'{c.TargetPath}' contains no hkaAnimationBinding records and will T-pose or crash when triggered.",
+                "Disable or re-export this .pap mod."));
         }
 
         foreach (var err in pap.ParseErrors)
@@ -834,6 +929,12 @@ public sealed class PenumbraAnimationDiagnostics
         var pathCodeMatch = CodeFromPathRegex.Match(c.GamePath);
         var pathRaceCode = pathCodeMatch.Success ? pathCodeMatch.Groups[2].Value.ToLowerInvariant() : string.Empty;
 
+        var corruptBlockCount = 0;
+        var corruptBlockDetail = string.Empty;
+        var negBoneCount = 0;
+        var negBoneDetail = string.Empty;
+        var floatOobCount = 0;
+        var floatOobDetail = string.Empty;
         var embeddedOobCount = 0;
         var embeddedOobDetail = string.Empty;
         var oobCount = 0;
@@ -842,12 +943,50 @@ public sealed class PenumbraAnimationDiagnostics
         var vanillaExceedDetail = string.Empty;
         var mismatchCount = 0;
         var mismatchDetail = string.Empty;
-        var hasEmbeddedSkel = pap.EmbeddedSkeletons.Count > 0 && pap.EmbeddedSkeletons[0].BoneNames.Length > 0;
-        var embeddedCount = hasEmbeddedSkel ? pap.EmbeddedSkeletons[0].BoneNames.Length : 0;
+        var hasEmbeddedSkel = pap.EmbeddedSkeletons.Count > 0 && pap.EmbeddedSkeletons.Any(s => s.BoneNames.Length > 0);
 
         foreach (var anim in pap.Animations)
         {
-            if (hasEmbeddedSkel && anim.MaxBoneIndex >= embeddedCount)
+            if (anim.HasNullAnimation || anim.DecodeFailed)
+            {
+                corruptBlockCount++;
+                if (string.IsNullOrEmpty(corruptBlockDetail))
+                {
+                    corruptBlockDetail = anim.HasNullAnimation
+                        ? $"Animation '{anim.Name}' has a null Havok animation pointer (crashes immediately when played)."
+                        : $"Animation '{anim.Name}' (type {anim.AnimationType}, tracks={anim.TransformTrackCount}) failed compressed spline/frame decoding — truncated or corrupt keyframes crash on playback.";
+                }
+            }
+
+            foreach (var idx in anim.TransformTrackToBoneIndices)
+            {
+                if (idx < -1)
+                {
+                    negBoneCount++;
+                    if (string.IsNullOrEmpty(negBoneDetail))
+                        negBoneDetail = $"Animation '{anim.Name}' contains invalid negative bone index {idx} (< -1).";
+                    break;
+                }
+            }
+
+            if (targetSklb is not null && anim.FloatTrackToFloatSlotIndices is { Length: > 0 } floatIndices)
+            {
+                var maxFloat = floatIndices.Max();
+                var minFloat = floatIndices.Min();
+                if (minFloat < -1 || maxFloat >= targetSklb.FloatSlotCount)
+                {
+                    floatOobCount++;
+                    if (string.IsNullOrEmpty(floatOobDetail))
+                    {
+                        floatOobDetail =
+                            $"Animation '{anim.Name}' maps float track slot [{minFloat}..{maxFloat}] while active skeleton '{effectivePathForCompare}' has {targetSklb.FloatSlotCount} float slots.";
+                    }
+                }
+            }
+
+            var matchedEmbedded = FindMatchingEmbeddedSkeleton(pap.EmbeddedSkeletons, anim);
+            var embeddedCount = matchedEmbedded?.BoneNames.Length ?? 0;
+            if (matchedEmbedded is not null && anim.MaxBoneIndex >= embeddedCount)
             {
                 embeddedOobCount++;
                 if (string.IsNullOrEmpty(embeddedOobDetail))
@@ -912,6 +1051,51 @@ public sealed class PenumbraAnimationDiagnostics
                             : " without an embedded mapper skeleton — bone indices will map to wrong bones or crash!");
                 }
             }
+        }
+
+        if (corruptBlockCount > 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Corrupt PAP Animation Data",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Unreadable/corrupt Havok animation track ({corruptBlockCount} anims) — CRASH RISK",
+                corruptBlockDetail,
+                "Disable or re-export this .pap mod; playing this animation triggers an immediate crash."));
+        }
+
+        if (negBoneCount > 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Invalid Negative Bone Index",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"PAP contains invalid bone indices < -1 ({negBoneCount} anims) — CRASH RISK",
+                negBoneDetail,
+                "Disable this broken animation mod or keep BoneForge active to sanitize track indices."));
+        }
+
+        if (floatOobCount > 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Float Track Out-of-Bounds",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Float track index exceeds skeleton FloatSlots ({floatOobCount} anims) — CRASH RISK",
+                floatOobDetail,
+                "Enable matching skeleton mod or keep BoneForge active to clamp out-of-bounds float slots."));
         }
 
         if (embeddedOobCount > 0)
@@ -981,6 +1165,9 @@ public sealed class PenumbraAnimationDiagnostics
         if (emitCleanInfo &&
             pap.HavokPointerSize == 8 &&
             pap.ParseErrors.Count == 0 &&
+            corruptBlockCount == 0 &&
+            negBoneCount == 0 &&
+            floatOobCount == 0 &&
             embeddedOobCount == 0 &&
             oobCount == 0 &&
             vanillaExceedCount == 0 &&
@@ -998,8 +1185,46 @@ public sealed class PenumbraAnimationDiagnostics
                 c.GamePath,
                 $"Modifies {pap.Animations.Count} animations (max bone #{maxBoneIdx}{tgtCountText})",
                 $"Mod '{c.ModName}' overrides '{c.GamePath}' ({c.SourceLabel}).",
-                "Track indices are within target skeleton bounds."));
+                "Track indices and decoded spline blocks are valid."));
         }
+    }
+
+    private static HavokBinaryReader.ParsedSklbData? FindMatchingEmbeddedSkeleton(
+        List<HavokBinaryReader.ParsedSklbData> embedded,
+        HavokBinaryReader.ParsedPapAnimationEntry anim)
+    {
+        if (embedded.Count == 0)
+            return null;
+        if (embedded.Count == 1)
+            return embedded[0];
+
+        HavokBinaryReader.ParsedSklbData? best = null;
+        var bestScore = int.MinValue;
+        for (var i = 0; i < embedded.Count; i++)
+        {
+            var sk = embedded[i];
+            if (sk.BoneNames.Length == 0)
+                continue;
+            var score = 0;
+            if (!string.IsNullOrEmpty(anim.OriginalSkeletonName) &&
+                !string.Equals(anim.OriginalSkeletonName, "n_root", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(sk.SkeletonName, anim.OriginalSkeletonName, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 1000;
+            }
+            if (anim.MaxBoneIndex >= 0)
+            {
+                score += anim.MaxBoneIndex < sk.BoneNames.Length
+                    ? 200 - Math.Abs(sk.BoneNames.Length - (anim.MaxBoneIndex + 1)) / 4
+                    : -400;
+            }
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = sk;
+            }
+        }
+        return best ?? embedded[0];
     }
 
     private void AnalyzeFileSwap(
@@ -1089,33 +1314,696 @@ public sealed class PenumbraAnimationDiagnostics
         }
     }
 
-    private static string? ValidateAuxiliaryAnimAsset(string ext, byte[] bytes)
+    private void AnalyzeMdlMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
     {
-        if (bytes.Length < 16)
-            return $"File is only {bytes.Length} bytes long (expected valid {ext} header).";
-
-        if (ext == ".tmb")
+        var summary = HavokBinaryReader.ParseMdlSummary(bytes);
+        foreach (var err in summary.Errors)
         {
-            if (bytes[0] != (byte)'T' || bytes[1] != (byte)'M' || bytes[2] != (byte)'L' || bytes[3] != (byte)'B')
-                return "Missing 'TMLB' magic signature in timeline (.tmb) file.";
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Corrupt MDL",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Invalid or truncated 3D model ({c.SourceLabel}) — CRASH RISK",
+                $"{err} File: '{c.TargetPath}' ({bytes.Length:N0} bytes).",
+                "Update, re-export for Dawntrail, or disable this model mod in Penumbra."));
         }
-        else if (ext == ".phyb")
+
+        foreach (var warn in summary.Warnings)
         {
-            var hasHavokMagic = false;
-            var scanEnd = Math.Min(bytes.Length - 4, 256);
-            for (var i = 0; i <= scanEnd; i++)
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Warning,
+                "Legacy MDL Version",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Pre-Dawntrail .mdl version ({c.SourceLabel})",
+                $"{warn} Mod: '{c.ModName}', File: '{c.GamePath}'.",
+                "Run Penumbra's Dawntrail migration/update or update the mod if skinning or shaders fail."));
+        }
+
+        if (summary.Errors.Count > 0 || summary.BoneNames.Length == 0)
+            return;
+
+        var sklbCandidates = InferSklbPathsForModelPath(c.GamePath);
+        if (sklbCandidates.Count == 0)
+            return;
+
+        var knownBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resolvedAnySklb = false;
+        foreach (var sklbPath in sklbCandidates)
+        {
+            var sk = resolveSklb(sklbPath);
+            if (sk is not null && sk.BoneNames.Length > 0)
             {
-                if (bytes[i] == 0x57 && bytes[i + 1] == 0xE0 && bytes[i + 2] == 0xE0 && bytes[i + 3] == 0x57)
+                resolvedAnySklb = true;
+                foreach (var bn in sk.BoneNames)
                 {
-                    hasHavokMagic = true;
-                    break;
+                    if (!string.IsNullOrWhiteSpace(bn))
+                        knownBones.Add(bn);
                 }
             }
-            if (!hasHavokMagic)
-                return "Missing Havok physics packfile signature inside .phyb file.";
         }
 
-        return null;
+        if (!resolvedAnySklb)
+            return;
+
+        var missingCritical = new List<string>();
+        var missingExtra = new List<string>();
+        foreach (var mdlBone in summary.BoneNames)
+        {
+            if (string.IsNullOrWhiteSpace(mdlBone) || knownBones.Contains(mdlBone))
+                continue;
+
+            if (mdlBone.StartsWith("ivcs_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.StartsWith("j_sebo_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.StartsWith("j_ude_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.StartsWith("j_asi_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.StartsWith("j_te_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.StartsWith("j_sako_", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.Equals("j_kosi", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.Equals("j_kubi", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.Equals("j_kao", StringComparison.OrdinalIgnoreCase) ||
+                mdlBone.Equals("n_hara", StringComparison.OrdinalIgnoreCase))
+            {
+                missingCritical.Add(mdlBone);
+            }
+            else if (!mdlBone.StartsWith("n_throw", StringComparison.OrdinalIgnoreCase))
+            {
+                missingExtra.Add(mdlBone);
+            }
+        }
+
+        if (missingCritical.Count > 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "MDL / Skeleton Bone Mismatch",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Model references {missingCritical.Count} core/IVCS bones missing from active skeleton — CRASH RISK",
+                $"Model '{c.GamePath}' in '{c.ModName}' ({c.SourceLabel}) uses bones not present in collection skeleton '{sklbCandidates[0]}': {string.Join(", ", missingCritical.Take(10))}{(missingCritical.Count > 10 ? "..." : "")}. Playing custom animations or skinning this model crashes or violently distorts meshes.",
+                "Enable the required IVCS / custom skeleton mod in this Penumbra collection."));
+        }
+        else if (missingExtra.Count > 0 &&
+                 (c.GamePath.Contains("/obj/body/", StringComparison.OrdinalIgnoreCase) ||
+                  c.GamePath.Contains("/obj/hair/", StringComparison.OrdinalIgnoreCase) ||
+                  c.GamePath.Contains("/equipment/", StringComparison.OrdinalIgnoreCase)))
+        {
+            var isCustomPhys = missingExtra.Any(b =>
+                b.StartsWith("j_mune_", StringComparison.OrdinalIgnoreCase) ||
+                b.StartsWith("j_siri_", StringComparison.OrdinalIgnoreCase) ||
+                b.StartsWith("j_ex_", StringComparison.OrdinalIgnoreCase) ||
+                b.StartsWith("n_", StringComparison.OrdinalIgnoreCase));
+            if (isCustomPhys)
+            {
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    DiagnosticSeverity.Warning,
+                    "MDL Extra Bone Dependency",
+                    c.ModName,
+                    c.ModDirectory,
+                    c.Priority,
+                    collName,
+                    c.GamePath,
+                    $"Model binds {missingExtra.Count} extra bones not in '{Path.GetFileName(sklbCandidates[0])}'",
+                    $"Missing bones in active skeleton(s) [{string.Join(", ", sklbCandidates.Select(Path.GetFileName))}]: {string.Join(", ", missingExtra.Take(10))}{(missingExtra.Count > 10 ? "..." : "")}. Check if this item requires an IVCS, Bibo+, TBSE, or Est extra skeleton mod.",
+                    "Verify matching custom skeleton or Est manipulation is enabled in this collection."));
+            }
+        }
+        else if (emitCleanInfo && summary.Warnings.Count == 0 && missingCritical.Count == 0 &&
+                 c.GamePath.Contains("/obj/body/", StringComparison.OrdinalIgnoreCase))
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "MDL Body Model",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Valid body MDL override ({summary.BoneNames.Length} bones, v0x{summary.Version:X})",
+                $"Mod '{c.ModName}' replaces '{c.GamePath}' ({c.SourceLabel}); all model bones match active skeletons.",
+                "Model bone table compatible with active collection skeletons."));
+        }
+    }
+
+    private void AnalyzePhybMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
+    {
+        var summary = HavokBinaryReader.ParsePhybSummary(bytes);
+        foreach (var err in summary.Errors)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Invalid PHYB Physics",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Corrupt or 32-bit physics packfile ({c.SourceLabel}) — CRASH RISK",
+                $"{err} File: '{c.TargetPath}'.",
+                "Update to a Dawntrail 64-bit .phyb mod or disable this option in Penumbra."));
+        }
+
+        foreach (var warn in summary.Warnings)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Warning,
+                "Legacy PHYB SDK",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Non-Dawntrail Havok physics SDK ({c.SourceLabel})",
+                $"{warn} File: '{c.GamePath}'.",
+                "Verify physics stability during movement/emotes."));
+        }
+
+        if (summary.Errors.Count > 0)
+            return;
+
+        var sklbCandidates = InferSklbPathsForModelPath(c.GamePath);
+        if (sklbCandidates.Count > 0 && summary.ReferencedBoneNames.Length > 0)
+        {
+            var knownBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var anySklb = false;
+            foreach (var sp in sklbCandidates)
+            {
+                var sk = resolveSklb(sp);
+                if (sk is not null && sk.BoneNames.Length > 0)
+                {
+                    anySklb = true;
+                    foreach (var bn in sk.BoneNames)
+                        knownBones.Add(bn);
+                }
+            }
+
+            if (anySklb)
+            {
+                var missing = summary.ReferencedBoneNames
+                    .Where(b => !knownBones.Contains(b) &&
+                                (b.StartsWith("ivcs_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_ex_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_mune_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_siri_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_sk_", StringComparison.OrdinalIgnoreCase)))
+                    .ToArray();
+
+                if (missing.Length > 0)
+                {
+                    items.Add(new PenumbraAnimDiagnosticItem(
+                        DiagnosticSeverity.Warning,
+                        "PHYB / Skeleton Mismatch",
+                        c.ModName,
+                        c.ModDirectory,
+                        c.Priority,
+                        collName,
+                        c.GamePath,
+                        $"Physics mod references {missing.Length} bones absent from '{Path.GetFileName(sklbCandidates[0])}'",
+                        $"'{c.GamePath}' in '{c.ModName}' references physics bones missing from active skeleton: {string.Join(", ", missing.Take(10))}{(missing.Length > 10 ? "..." : "")}. Physics simulation on missing bones can jitter or crash.",
+                        "Enable matching skeleton mod or Est entry in this Penumbra collection."));
+                }
+            }
+        }
+
+        if (emitCleanInfo && summary.Warnings.Count == 0)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "PHYB Physics",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Active .phyb ({summary.PackfileCount} Havok packfiles, {summary.ReferencedBoneNames.Length} physics bones)",
+                $"Mod '{c.ModName}' replaces '{c.GamePath}' ({c.SourceLabel}).",
+                "64-bit Havok physics packfile valid."));
+        }
+    }
+
+    private void AnalyzeKdbMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
+    {
+        if (bytes.Length < 16)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Error,
+                "Corrupt KDB",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Truncated KineDriver (.kdb) constraint file ({c.SourceLabel}) — CRASH RISK",
+                $"'{c.TargetPath}' is only {bytes.Length} bytes long.",
+                "Disable or replace this .kdb bone constraint mod in Penumbra."));
+            return;
+        }
+
+        var sklbCandidates = InferSklbPathsForModelPath(c.GamePath);
+        if (sklbCandidates.Count > 0)
+        {
+            var knownBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var anySklb = false;
+            foreach (var sp in sklbCandidates)
+            {
+                var sk = resolveSklb(sp);
+                if (sk is not null && sk.BoneNames.Length > 0)
+                {
+                    anySklb = true;
+                    foreach (var bn in sk.BoneNames)
+                        knownBones.Add(bn);
+                }
+            }
+
+            if (anySklb)
+            {
+                var refBones = ScanAsciiBoneTokens(bytes);
+                var missing = refBones
+                    .Where(b => !knownBones.Contains(b) &&
+                                (b.StartsWith("ivcs_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_sebo_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_ude_", StringComparison.OrdinalIgnoreCase) ||
+                                 b.StartsWith("j_asi_", StringComparison.OrdinalIgnoreCase)))
+                    .ToArray();
+                if (missing.Length > 0)
+                {
+                    items.Add(new PenumbraAnimDiagnosticItem(
+                        DiagnosticSeverity.Error,
+                        "KDB / Skeleton Mismatch",
+                        c.ModName,
+                        c.ModDirectory,
+                        c.Priority,
+                        collName,
+                        c.GamePath,
+                        $"KDB constraint targets {missing.Length} missing skeleton bones — CRASH RISK",
+                        $"'{c.GamePath}' in '{c.ModName}' references missing bones in '{sklbCandidates[0]}': {string.Join(", ", missing.Take(8))}.",
+                        "Enable the matching custom skeleton mod in this collection."));
+                    return;
+                }
+            }
+        }
+
+        if (emitCleanInfo)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "KDB Override",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Active .kdb deformation constraint ({c.SourceLabel})",
+                $"Mod '{c.ModName}' replaces '{c.GamePath}' ({bytes.Length:N0} bytes).",
+                "KineDriver file structure valid."));
+        }
+    }
+
+    private static void AnalyzeTmbMod(
+        ModAssetContribution c,
+        byte[] bytes,
+        string collName,
+        Dictionary<string, List<ModAssetContribution>> byGamePath,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool emitCleanInfo)
+    {
+        var (sev, issue) = ValidateAuxiliaryModAsset(".tmb", bytes);
+        if (!string.IsNullOrEmpty(issue))
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                sev,
+                "Corrupt TMB",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Invalid or truncated timeline (.tmb) ({c.SourceLabel}) — CRASH RISK",
+                $"{issue} File: '{c.TargetPath}' ({bytes.Length:N0} bytes).",
+                "Disable or re-export this timeline/VFX/custom emote mod."));
+            return;
+        }
+
+        // Check embedded asset paths inside TMB that reference other modded files which might have broken paths
+        var textAscii = System.Text.Encoding.ASCII.GetString(bytes);
+        var referencedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in EmbeddedAssetPathRegex.Matches(textAscii))
+            referencedPaths.Add(NormalizeGamePath(m.Groups[1].Value));
+
+        if (emitCleanInfo)
+        {
+            items.Add(new PenumbraAnimDiagnosticItem(
+                DiagnosticSeverity.Info,
+                "TMB Timeline Override",
+                c.ModName,
+                c.ModDirectory,
+                c.Priority,
+                collName,
+                c.GamePath,
+                $"Active .tmb timeline ({referencedPaths.Count} asset refs, {c.SourceLabel})",
+                $"Mod '{c.ModName}' replaces '{c.GamePath}' ({bytes.Length:N0} bytes).",
+                "Timeline header and size valid."));
+        }
+        _ = byGamePath;
+    }
+
+    private void AnalyzeManipulations(
+        List<ModManipulationEntry> manips,
+        string collName,
+        Func<string, HavokBinaryReader.ParsedSklbData?> resolveSklb,
+        Dictionary<string, List<ModAssetContribution>> byGamePath,
+        List<PenumbraAnimDiagnosticItem> items,
+        bool includeCleanInfo)
+    {
+        if (manips.Count == 0)
+            return;
+
+        // Detect conflicts across mods on the same Manipulation target key (Est, Atch, Rsp, Eqp, Eqdp, Gmp, Imc)
+        foreach (var grp in manips.GroupBy(m => m.ConflictKey, StringComparer.OrdinalIgnoreCase))
+        {
+            var ordered = grp.OrderByDescending(x => x.Priority).ThenBy(x => x.ModName, StringComparer.OrdinalIgnoreCase).ToList();
+            if (ordered.Count > 1)
+            {
+                var winner = ordered[0];
+                var sameTie = ordered.Count(x => x.Priority == winner.Priority) > 1;
+                var affectsBones = winner.Type is "Est" or "Atch" or "Rsp";
+                var sev = sameTie && affectsBones ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning;
+                var summary = string.Join(" > ", ordered.Select(x => $"{x.ModName} (P{x.Priority})"));
+                items.Add(new PenumbraAnimDiagnosticItem(
+                    sev,
+                    $"Manipulation Conflict ({winner.Type})",
+                    winner.ModName,
+                    winner.ModDirectory,
+                    winner.Priority,
+                    collName,
+                    winner.ConflictKey,
+                    sameTie
+                        ? $"Priority tie on {winner.Type} metadata ({ordered.Count} mods)"
+                        : $"Multiple mods alter {winner.Type} ({ordered.Count} mods)",
+                    $"Overlapping {winner.Type} entries ({winner.Summary}): {summary}.",
+                    sameTie
+                        ? "Adjust mod priorities or disable duplicate skeleton/attachment metadata mods."
+                        : $"Winner is '{winner.ModName}' (P{winner.Priority})."));
+            }
+        }
+
+        // Inspect Est / Atch entries specifically for crash risks
+        foreach (var m in manips)
+        {
+            if (string.Equals(m.Type, "Est", StringComparison.OrdinalIgnoreCase))
+            {
+                var manipObj = m.Payload["Manipulation"] as JObject ?? m.Payload;
+                var skelId = manipObj["Entry"]?.Value<int>() ?? 0;
+                var raceCodeNum = manipObj["Gender"] is not null && manipObj["Race"] is not null
+                    ? InferCodeFromEstManip(manipObj)
+                    : string.Empty;
+                var slot = manipObj["Slot"]?.ToString() ?? string.Empty;
+                if (skelId > 0 && !string.IsNullOrEmpty(raceCodeNum))
+                {
+                    var slotPrefix = slot.ToLowerInvariant() switch
+                    {
+                        "met" or "head" => $"e{skelId:D4}",
+                        "top" or "body" => $"e{skelId:D4}",
+                        "hair" => $"h{skelId:D4}",
+                        "face" => $"f{skelId:D4}",
+                        _ => $"e{skelId:D4}",
+                    };
+                    var skelCat = slot.ToLowerInvariant() switch
+                    {
+                        "hair" => "hair",
+                        "face" => "face",
+                        "met" or "head" => "met",
+                        _ => "top",
+                    };
+                    var estSklbPath = $"chara/human/{raceCodeNum}/skeleton/{skelCat}/{slotPrefix}/skl_{raceCodeNum}{slotPrefix}.sklb";
+                    var existsInMod = byGamePath.ContainsKey(estSklbPath);
+                    var resolved = resolveSklb(estSklbPath);
+                    if (!existsInMod && resolved is null)
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Warning,
+                            "Missing Est Skeleton",
+                            m.ModName,
+                            m.ModDirectory,
+                            m.Priority,
+                            collName,
+                            estSklbPath,
+                            $"Est points to missing extra skeleton #{skelId} ({raceCodeNum})",
+                            $"Mod '{m.ModName}' ({m.SourceLabel}) sets Est extra skeleton {estSklbPath}, which is missing from both this mod and SqPack.",
+                            "Ensure extra skeleton/physics .sklb/.phyb files are enabled for this option."));
+                    }
+                    else if (includeCleanInfo)
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Info,
+                            "Est Extra Skeleton",
+                            m.ModName,
+                            m.ModDirectory,
+                            m.Priority,
+                            collName,
+                            estSklbPath,
+                            $"Active Est extra skeleton ({m.Summary})",
+                            $"Mod '{m.ModName}' binds extra skeleton metadata ({m.SourceLabel}).",
+                            "Extra skeleton target exists."));
+                    }
+                }
+            }
+            else if (string.Equals(m.Type, "Atch", StringComparison.OrdinalIgnoreCase))
+            {
+                var manipObj = m.Payload["Manipulation"] as JObject ?? m.Payload;
+                var boneName = manipObj["Entry"]?["Bone"]?.ToString() ?? manipObj["Bone"]?.ToString() ?? string.Empty;
+                var raceCode = InferCodeFromEstManip(manipObj);
+                if (!string.IsNullOrWhiteSpace(boneName) && !string.IsNullOrWhiteSpace(raceCode))
+                {
+                    var sklbPath = $"chara/human/{raceCode}/skeleton/base/b0001/skl_{raceCode}b0001.sklb";
+                    var sk = resolveSklb(sklbPath);
+                    if (sk is not null && !sk.IndexByName.ContainsKey(boneName))
+                    {
+                        items.Add(new PenumbraAnimDiagnosticItem(
+                            DiagnosticSeverity.Warning,
+                            "Atch Missing Bone",
+                            m.ModName,
+                            m.ModDirectory,
+                            m.Priority,
+                            collName,
+                            m.ConflictKey,
+                            $"Atch targets bone '{boneName}' missing from {raceCode}",
+                            $"Attachment manipulation in '{m.ModName}' ({m.SourceLabel}) references bone '{boneName}', which is not in '{sklbPath}'.",
+                            "Check whether custom skeleton mod is required."));
+                    }
+                }
+            }
+        }
+    }
+
+    private static (DiagnosticSeverity Severity, string? Issue) ValidateAuxiliaryModAsset(string ext, byte[] bytes)
+    {
+        if (bytes.Length < 12)
+            return (DiagnosticSeverity.Error, $"File is only {bytes.Length} bytes long (expected valid {ext} header).");
+
+        switch (ext)
+        {
+            case ".tmb":
+            {
+                if (bytes[0] != (byte)'T' || bytes[1] != (byte)'M' || bytes[2] != (byte)'L' || bytes[3] != (byte)'B')
+                    return (DiagnosticSeverity.Error, "Missing 'TMLB' magic signature in timeline (.tmb) file.");
+                var declaredSize = BitConverter.ToUInt32(bytes, 4);
+                if (declaredSize < 12 || declaredSize > bytes.Length + 64)
+                    return (DiagnosticSeverity.Error, $"Truncated TMLB size (header declares {declaredSize:N0} bytes, file has {bytes.Length:N0}).");
+                break;
+            }
+            case ".skp":
+            {
+                if (bytes[0] != (byte)'s' || bytes[1] != (byte)'k' || bytes[2] != (byte)'l' || bytes[3] != (byte)'p')
+                    return (DiagnosticSeverity.Error, "Missing 'sklp' signature in skeleton parameter (.skp) file.");
+                break;
+            }
+            case ".avfx":
+            {
+                var isXfva = bytes[0] == (byte)'X' && bytes[1] == (byte)'F' && bytes[2] == (byte)'V' && bytes[3] == (byte)'A';
+                var isAvfx = bytes[0] == (byte)'A' && bytes[1] == (byte)'V' && bytes[2] == (byte)'F' && bytes[3] == (byte)'X';
+                if (!isXfva && !isAvfx)
+                    return (DiagnosticSeverity.Error, "Missing 'XFVA'/'AVFX' magic signature in VFX (.avfx) file.");
+                var size = BitConverter.ToUInt32(bytes, 4);
+                if (size + 8 > bytes.Length + 64)
+                    return (DiagnosticSeverity.Error, $"Truncated AVFX payload (header declares {size:N0} bytes, file has {bytes.Length:N0}).");
+                break;
+            }
+            case ".pbd":
+            {
+                var count = BitConverter.ToInt32(bytes, 0);
+                if (count < 0 || count > 4096 || bytes.Length < 4 + count * 4)
+                    return (DiagnosticSeverity.Error, $"Corrupt or truncated PBD deformer table (count={count}, len={bytes.Length}).");
+                break;
+            }
+            case ".eid":
+            {
+                if (bytes.Length < 16)
+                    return (DiagnosticSeverity.Error, "EID file too small (< 16 bytes).");
+                break;
+            }
+            case ".mtrl":
+            {
+                if (bytes.Length < 16)
+                    return (DiagnosticSeverity.Error, "MTRL file too small (< 16 bytes).");
+                var fileSize = BitConverter.ToUInt16(bytes, 4);
+                var strSize = BitConverter.ToUInt16(bytes, 8);
+                if (fileSize > bytes.Length + 16 || strSize > bytes.Length)
+                    return (DiagnosticSeverity.Error, $"Truncated MTRL header (declared size={fileSize}, strSize={strSize}, len={bytes.Length}).");
+                break;
+            }
+            case ".tex":
+            {
+                if (bytes.Length < 80)
+                    return (DiagnosticSeverity.Error, $"TEX file too small ({bytes.Length} bytes; expected >= 80-byte TexHeader).");
+                var w = BitConverter.ToUInt16(bytes, 8);
+                var h = BitConverter.ToUInt16(bytes, 10);
+                if (w == 0 || h == 0 || w > 16384 || h > 16384)
+                    return (DiagnosticSeverity.Error, $"Invalid TEX dimensions ({w}x{h}).");
+                break;
+            }
+            case ".shpk":
+            {
+                if (bytes.Length < 24 || bytes[0] != (byte)'S' || bytes[1] != (byte)'h' || bytes[2] != (byte)'P' || bytes[3] != (byte)'k')
+                    return (DiagnosticSeverity.Error, "Missing 'ShPk' magic signature in shader package.");
+                var dxTag = System.Text.Encoding.ASCII.GetString(bytes, 8, 4);
+                if (dxTag.StartsWith("DX9", StringComparison.OrdinalIgnoreCase))
+                    return (DiagnosticSeverity.Warning, "Legacy DX9 shader package (.shpk); incompatible with modern FFXIV DX11/Dawntrail.");
+                var declaredLen = BitConverter.ToUInt32(bytes, 12);
+                if (declaredLen > bytes.Length + 64)
+                    return (DiagnosticSeverity.Error, $"Truncated ShPk file (declares {declaredLen:N0} bytes, len={bytes.Length:N0}).");
+                break;
+            }
+            case ".scd":
+            {
+                if (bytes.Length < 0x30)
+                    return (DiagnosticSeverity.Error, $"SCD audio file too small ({bytes.Length} bytes).");
+                var sig = System.Text.Encoding.ASCII.GetString(bytes, 0, 8);
+                if (!string.Equals(sig, "SEDBSSCF", StringComparison.Ordinal))
+                    return (DiagnosticSeverity.Error, $"Missing 'SEDBSSCF' magic signature in sound (.scd) file (got '{sig}').");
+                break;
+            }
+        }
+
+        return (DiagnosticSeverity.Info, null);
+    }
+
+    private static List<string> InferSklbPathsForModelPath(string gamePath)
+    {
+        var list = new List<string>();
+        var norm = NormalizeGamePath(gamePath);
+        var m = CodeFromPathRegex.Match(norm);
+        if (m.Success)
+        {
+            var folder = m.Groups[1].Value.ToLowerInvariant();
+            var code = m.Groups[2].Value.ToLowerInvariant();
+            list.Add($"chara/{folder}/{code}/skeleton/base/b0001/skl_{code}b0001.sklb");
+
+            var sub = SklbFileCodeRegex.Match(Path.GetFileName(norm));
+            if (sub.Success)
+            {
+                var subCode = sub.Groups[2].Value.ToLowerInvariant();
+                var cat = subCode[0] switch
+                {
+                    'f' => "face",
+                    'h' => "hair",
+                    't' => "tail",
+                    _ => "base",
+                };
+                var subSklb = $"chara/{folder}/{code}/skeleton/{cat}/{subCode}/skl_{code}{subCode}.sklb";
+                if (!list.Contains(subSklb, StringComparer.OrdinalIgnoreCase))
+                    list.Add(subSklb);
+            }
+            return list;
+        }
+
+        var fnMatch = RaceCodeFromFilenameRegex.Match(Path.GetFileName(norm));
+        if (fnMatch.Success)
+        {
+            var code = fnMatch.Groups[1].Value.ToLowerInvariant();
+            var folder = code[0] switch
+            {
+                'd' => "demihuman",
+                'm' => "monster",
+                _ => "human",
+            };
+            list.Add($"chara/{folder}/{code}/skeleton/base/b0001/skl_{code}b0001.sklb");
+        }
+
+        return list;
+    }
+
+    private static List<string> ScanAsciiBoneTokens(byte[] bytes)
+    {
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var i = 0;
+        while (i < bytes.Length)
+        {
+            if (bytes[i] is (byte)'j' or (byte)'n' or (byte)'i')
+            {
+                var start = i;
+                while (i < bytes.Length && ((bytes[i] >= (byte)'a' && bytes[i] <= (byte)'z') || (bytes[i] >= (byte)'0' && bytes[i] <= (byte)'9') || bytes[i] == (byte)'_'))
+                    i++;
+                var len = i - start;
+                if (len is >= 4 and <= 48 && (i >= bytes.Length || bytes[i] == 0))
+                {
+                    var s = System.Text.Encoding.ASCII.GetString(bytes, start, len);
+                    if (s.StartsWith("j_", StringComparison.Ordinal) ||
+                        s.StartsWith("n_", StringComparison.Ordinal) ||
+                        s.StartsWith("ivcs_", StringComparison.Ordinal))
+                    {
+                        found.Add(s);
+                    }
+                }
+            }
+            i++;
+        }
+        return [.. found];
+    }
+
+    private static string InferCodeFromEstManip(JObject manipObj)
+    {
+        var race = manipObj["Race"]?.ToString()?.ToLowerInvariant() ?? string.Empty;
+        var gender = manipObj["Gender"]?.ToString()?.ToLowerInvariant() ?? string.Empty;
+        var isMale = gender.Contains("male") && !gender.Contains("female");
+        if (race.Contains("midlander")) return isMale ? "c0101" : "c0201";
+        if (race.Contains("highlander")) return isMale ? "c0301" : "c0401";
+        if (race.Contains("elezen")) return isMale ? "c0501" : "c0601";
+        if (race.Contains("miqo")) return isMale ? "c0701" : "c0801";
+        if (race.Contains("roegadyn")) return isMale ? "c0901" : "c1001";
+        if (race.Contains("lalafell")) return isMale ? "c1101" : "c1201";
+        if (race.Contains("aura") || race.Contains("au_ra")) return isMale ? "c1301" : "c1401";
+        if (race.Contains("hrothgar")) return isMale ? "c1501" : "c1601";
+        if (race.Contains("viera")) return isMale ? "c1701" : "c1801";
+        return string.Empty;
     }
 
     private static string? InferSklbPathFromGamePath(string gamePath)
@@ -1212,7 +2100,11 @@ public sealed class PenumbraAnimationDiagnostics
                 {
                     foreach (var tok in inhArr)
                     {
-                        if (Guid.TryParse(tok.ToString(), out var parentId))
+                        var rawInh = tok.ToString().Trim();
+                        if (string.IsNullOrEmpty(rawInh))
+                            continue;
+                        def.RawInheritance.Add(rawInh);
+                        if (Guid.TryParse(rawInh, out var parentId))
                             def.Inheritance.Add(parentId);
                     }
                 }
@@ -1265,6 +2157,22 @@ public sealed class PenumbraAnimationDiagnostics
             }
         }
 
+        // Resolve name-based Inheritance references after all collections are loaded
+        var byName = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+        foreach (var col in map.Values)
+        {
+            if (!string.IsNullOrWhiteSpace(col.Name))
+                byName.TryAdd(col.Name.Trim(), col.Id);
+        }
+        foreach (var col in map.Values)
+        {
+            foreach (var raw in col.RawInheritance)
+            {
+                if (!Guid.TryParse(raw, out _) && byName.TryGetValue(raw, out var resolvedId) && !col.Inheritance.Contains(resolvedId))
+                    col.Inheritance.Add(resolvedId);
+            }
+        }
+
         return map;
     }
 
@@ -1298,9 +2206,16 @@ public sealed class PenumbraAnimationDiagnostics
                 var obj = JObject.Parse(File.ReadAllText(file));
                 foreach (var key in new[] { "Current", "Default", "CurrentCollection" })
                 {
-                    var idStr = obj[key]?.ToString();
-                    if (Guid.TryParse(idStr, out var id) && collections.ContainsKey(id))
+                    var val = obj[key]?.ToString()?.Trim();
+                    if (string.IsNullOrEmpty(val))
+                        continue;
+
+                    if (Guid.TryParse(val, out var id) && collections.ContainsKey(id))
                         return id;
+
+                    var byName = collections.Values.FirstOrDefault(c => string.Equals(c.Name, val, StringComparison.OrdinalIgnoreCase));
+                    if (byName is not null)
+                        return byName.Id;
                 }
             }
             catch
@@ -1355,13 +2270,14 @@ public sealed class PenumbraAnimationDiagnostics
         return fallbackDir;
     }
 
-    private static List<ModAssetContribution> ExtractModAnimContributions(
+    private static (List<ModAssetContribution> Assets, List<ModManipulationEntry> Manipulations) ExtractModContributions(
         string modFolder,
         string modDir,
         string modName,
         ResolvedModSetting setting)
     {
         var results = new List<ModAssetContribution>();
+        var manips = new List<ModManipulationEntry>();
 
         void CollectFromOptionObj(JObject obj, string sourceLabel)
         {
@@ -1370,7 +2286,7 @@ public sealed class PenumbraAnimationDiagnostics
                 foreach (var prop in filesObj.Properties())
                 {
                     var gPath = NormalizeGamePath(prop.Name);
-                    if (!IsAnimationAssetPath(gPath))
+                    if (!IsScannedAssetPath(gPath))
                         continue;
 
                     var relLocal = prop.Value?.ToString() ?? string.Empty;
@@ -1397,7 +2313,7 @@ public sealed class PenumbraAnimationDiagnostics
                 {
                     var gPath = NormalizeGamePath(prop.Name);
                     var targetGPath = NormalizeGamePath(prop.Value?.ToString() ?? string.Empty);
-                    if (!IsAnimationAssetPath(gPath) && !IsAnimationAssetPath(targetGPath))
+                    if (!IsScannedAssetPath(gPath) && !IsScannedAssetPath(targetGPath))
                         continue;
 
                     results.Add(new ModAssetContribution
@@ -1409,6 +2325,33 @@ public sealed class PenumbraAnimationDiagnostics
                         GamePath = gPath,
                         TargetPath = targetGPath,
                         IsFileSwap = true,
+                    });
+                }
+            }
+
+            if (obj["Manipulations"] is JArray manipArr)
+            {
+                foreach (var mTok in manipArr)
+                {
+                    if (mTok is not JObject mObj)
+                        continue;
+                    var mType = mObj["Type"]?.ToString() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(mType))
+                        continue;
+
+                    var inner = mObj["Manipulation"] as JObject ?? mObj;
+                    var key = BuildManipulationConflictKey(mType, inner);
+                    var summary = $"{mType}: {key}";
+                    manips.Add(new ModManipulationEntry
+                    {
+                        ModName = modName,
+                        ModDirectory = modDir,
+                        Priority = setting.Priority,
+                        SourceLabel = sourceLabel,
+                        Type = mType,
+                        ConflictKey = key,
+                        Summary = summary,
+                        Payload = mObj,
                     });
                 }
             }
@@ -1429,6 +2372,25 @@ public sealed class PenumbraAnimationDiagnostics
                     var grpName = grp["Name"]?.ToString() ?? string.Empty;
                     var grpType = grp["Type"]?.ToString() ?? "Single";
                     var defaultSettings = grp["DefaultSettings"]?.Value<long>() ?? 0L;
+
+                    if (string.Equals(grpType, "Imc", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (grp["Identifier"] is JObject || grp["DefaultEntry"] is not null)
+                        {
+                            manips.Add(new ModManipulationEntry
+                            {
+                                ModName = modName,
+                                ModDirectory = modDir,
+                                Priority = setting.Priority,
+                                SourceLabel = $"{grpName} [Imc]",
+                                Type = "Imc",
+                                ConflictKey = $"Imc|{grp["Identifier"]?.ToString(Newtonsoft.Json.Formatting.None) ?? grpName}",
+                                Summary = $"Imc group: {grpName}",
+                                Payload = grp,
+                            });
+                        }
+                        continue;
+                    }
 
                     if (grp["Options"] is not JArray opts || opts.Count == 0)
                         continue;
@@ -1529,21 +2491,42 @@ public sealed class PenumbraAnimationDiagnostics
             // Ignore malformed mod files
         }
 
-        return results;
+        return (results, manips);
     }
 
-    private static bool IsAnimationAssetPath(string path)
+    private static string BuildManipulationConflictKey(string mType, JObject inner)
+    {
+        return mType switch
+        {
+            "Est" => $"Est|{inner["Race"]}|{inner["Gender"]}|{inner["Slot"]}|{inner["SetId"]}",
+            "Atch" => $"Atch|{inner["Type"]}|{inner["Race"]}|{inner["Gender"]}|{inner["Slot"]}",
+            "Rsp" => $"Rsp|{inner["SubRace"]}|{inner["Attribute"]}",
+            "Eqp" => $"Eqp|{inner["SetId"]}|{inner["Slot"]}",
+            "Eqdp" => $"Eqdp|{inner["Race"]}|{inner["Gender"]}|{inner["Slot"]}|{inner["SetId"]}",
+            "Gmp" => $"Gmp|{inner["SetId"]}",
+            "Imc" => $"Imc|{inner["ObjectType"]}|{inner["PrimaryId"]}|{inner["SecondaryId"]}|{inner["EquipSlot"]}|{inner["Variant"]}",
+            _ => $"{mType}|{inner.ToString(Newtonsoft.Json.Formatting.None)}",
+        };
+    }
+
+    private static bool IsScannedAssetPath(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
             return false;
 
-        foreach (var ext in AnimationExtensions)
+        foreach (var ext in ScannedExtensions)
         {
             if (path.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;
     }
+
+    private static bool IsCoreAnimationExtension(string ext) =>
+        CoreAnimationExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsConflictSensitiveExtension(string ext) =>
+        ext is ".pap" or ".sklb" or ".skp" or ".mdl" or ".phyb" or ".kdb" or ".pbd" or ".bnmb" or ".tmb" or ".eid" or ".avfx" or ".shpk";
 
     private static string NormalizeGamePath(string path) =>
         path.Trim().Replace('\\', '/').TrimStart('/');

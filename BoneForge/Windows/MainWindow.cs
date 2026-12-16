@@ -1630,10 +1630,10 @@ public sealed class MainWindow : Window, IDisposable
 
         var rep = _diagReport;
 
-        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Penumbra Active Collection Animation & Skeleton Diagnostics");
+        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Penumbra Active Collection Mod & Animation Diagnostics");
         DrawHelpTooltip(
             "Mod & Animation Diagnostics",
-            "Scans all enabled mods in the active or selected Penumbra collection (including inheritance & BoneForge swaps) to catch .pap, .sklb, .tmb, .phyb, .eid, and .avfx conflicts, cross-race mismatches, shrunk skeletons, or out-of-bounds Havok bone indices that can distort or crash animations.");
+            "Scans all enabled mods in the active or selected Penumbra collection (including inheritance & BoneForge swaps) across .pap, .sklb, .skp, .mdl, .phyb, .kdb, .pbd, .bnmb, .tmb, .eid, .avfx, .mtrl, .tex, .shpk, .scd, and Penumbra manipulations (Est/Atch/Rsp/Imc/Eqp/Eqdp/Gmp) to catch missing bones, corrupt Havok/MDL/Phyb data, cross-race mismatches, or mod conflicts that can distort or crash custom animations.");
 
         if (ImGui.Button("Scan Collection##diag_scan"))
             _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
@@ -1667,7 +1667,7 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         ImGui.SameLine();
-        ImGui.TextDisabled($"Scanned {rep.ScannedAt.LocalDateTime:HH:mm:ss}  |  Penumbra: {(rep.IsPenumbraRunning ? rep.PenumbraVersionText : "Offline")}  |  Enabled Mods: {rep.TotalEnabledMods}  |  Anim-Affecting Mods: {rep.AnimAffectingModCount}");
+        ImGui.TextDisabled($"Scanned {rep.ScannedAt.LocalDateTime:HH:mm:ss}  |  Penumbra: {(rep.IsPenumbraRunning ? rep.PenumbraVersionText : "Offline")}  |  Enabled Mods: {rep.TotalEnabledMods}  |  Mods Scanned: {rep.AnimAffectingModCount}");
 
         if (!string.IsNullOrWhiteSpace(rep.PenumbraModRoot))
             ImGui.TextDisabled($"Mod Root: {rep.PenumbraModRoot}");
@@ -1708,7 +1708,7 @@ public sealed class MainWindow : Window, IDisposable
 
         ImGui.SameLine();
         ImGui.SetNextItemWidth(260f);
-        ImGui.InputTextWithHint("##diag_search", "Filter by mod name, .pap/.sklb path, or issue...", ref _diagSearch, 96);
+        ImGui.InputTextWithHint("##diag_search", "Filter by mod name, .pap/.sklb/.mdl/.phyb path, or issue...", ref _diagSearch, 96);
 
         ImGui.Separator();
 
@@ -1737,7 +1737,7 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.TextColored(
                 new Vector4(0.45f, 0.90f, 0.55f, 1f),
                 rep.Items.Count == 0
-                    ? $"No animation-affecting or conflicting mods detected in collection '{rep.ActiveCollectionName}'."
+                    ? $"No animation, skeleton, model, or mod issues detected in collection '{rep.ActiveCollectionName}'."
                     : "No diagnostic entries match your current severity/search filters.");
             return;
         }

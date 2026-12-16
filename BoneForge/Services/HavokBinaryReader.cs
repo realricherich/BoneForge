@@ -20,7 +20,11 @@ public static class HavokBinaryReader
         Dictionary<string, int> IndexByName,
         List<string> StructuralErrors,
         List<string> StructuralWarnings,
-        int HavokPointerSize = 8);
+        int HavokPointerSize = 8,
+        string HavokSdkVersion = "",
+        string SkeletonName = "",
+        int FloatSlotCount = 0,
+        string[]? FloatSlotNames = null);
 
     public readonly record struct PapHeaderInfo(
         bool IsPap,
@@ -43,7 +47,11 @@ public static class HavokBinaryReader
         short[] TransformTrackToBoneIndices,
         short MaxBoneIndex,
         int AnimationType,
-        DecodedAnimationTrack? DecodedTrack);
+        DecodedAnimationTrack? DecodedTrack,
+        bool HasNullAnimation = false,
+        bool DecodeFailed = false,
+        short[]? FloatTrackToFloatSlotIndices = null,
+        short[]? PartitionIndices = null);
 
     public sealed record ParsedPapData(
         int HavokPointerSize,
@@ -52,7 +60,27 @@ public static class HavokBinaryReader
         List<string> ParseErrors,
         byte PapModelType = 0,
         short PapModelId = 0,
-        byte PapVariant = 0);
+        byte PapVariant = 0,
+        string HavokSdkVersion = "");
+
+    public sealed record ParsedMdlSummary(
+        uint Version,
+        ushort MeshCount,
+        ushort BoneCount,
+        ushort MaterialCount,
+        ushort ShapeCount,
+        string[] BoneNames,
+        string[] MaterialNames,
+        List<string> Errors,
+        List<string> Warnings);
+
+    public sealed record ParsedPhybSummary(
+        int PackfileCount,
+        int[] PointerSizes,
+        string[] SdkVersions,
+        string[] ReferencedBoneNames,
+        List<string> Errors,
+        List<string> Warnings);
 
     public sealed class DecodedTransformTrack
     {
@@ -269,6 +297,7 @@ public static class HavokBinaryReader
     {
         public required byte[] Data { get; init; }
         public required int PointerSize { get; init; }
+        public string SdkVersion { get; init; } = string.Empty;
         public required int ClassSectionStart { get; init; }
         public required int DataSectionStart { get; init; }
         public required int DataSectionEnd { get; init; }
@@ -298,7 +327,8 @@ public static class HavokBinaryReader
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             ["Havok packfile contains no hkaSkeleton object."],
             [],
-            ctx.PointerSize);
+            ctx.PointerSize,
+            ctx.SdkVersion);
     }
 
     public static PapHeaderInfo ReadPapHeader(byte[] bytes)
@@ -387,7 +417,7 @@ public static class HavokBinaryReader
 
         var skeletons = ExtractSkeletons(ctx, validate: false);
         var entries = ExtractPapBindingsAndAnimations(ctx, animNames, decodeAnimations, parseErrors);
-        return new ParsedPapData(ctx.PointerSize, skeletons, entries, parseErrors, header.ModelType, header.ModelId, header.Variant);
+        return new ParsedPapData(ctx.PointerSize, skeletons, entries, parseErrors, header.ModelType, header.ModelId, header.Variant, ctx.SdkVersion);
     }
 
     private static int FindHavokMagicOffset(byte[] bytes, int startOffset = 0, int maxScan = int.MaxValue)
@@ -413,6 +443,10 @@ public static class HavokBinaryReader
         var littleEndian = bytes[hkxOff + 0x11];
         if ((ptrSize != 4 && ptrSize != 8) || littleEndian != 1)
             return null;
+
+        var sdkVersion = hkxOff + 0x38 <= bytes.Length
+            ? ReadNullTerminatedAscii(bytes, hkxOff + 0x28, 16)
+            : string.Empty;
 
         var numSections = BitConverter.ToInt32(bytes, hkxOff + 0x14);
         if (numSections <= 0 || numSections > 16)
@@ -535,6 +569,7 @@ public static class HavokBinaryReader
         {
             Data = bytes,
             PointerSize = ptrSize,
+            SdkVersion = sdkVersion,
             ClassSectionStart = cs,
             DataSectionStart = ds,
             DataSectionEnd = Math.Min(bytes.Length, ds + Math.Max(dataLocalRel, dataEndRel)),
@@ -563,19 +598,24 @@ public static class HavokBinaryReader
             // +3*pSize + hkArraySize: m_bones (hkArray<hkaBone>)
             // +3*pSize + 2*hkArraySize: m_referencePose (hkArray<hkQsTransformf>)
             var hkArrSize = pSize + 8;
+            var skelName = ReadStringPtr(ctx, objRel + 2 * pSize);
             var parentsArrRel = objRel + 3 * pSize;
             var bonesArrRel = parentsArrRel + hkArrSize;
             var refPoseArrRel = bonesArrRel + hkArrSize;
+            var floatSlotsArrRel = refPoseArrRel + 2 * hkArrSize;
 
             var (parentsDataRel, parentsLen) = ReadArray(ctx, parentsArrRel);
             var (bonesDataRel, bonesLen) = ReadArray(ctx, bonesArrRel);
             var (refPoseDataRel, refPoseLen) = ReadArray(ctx, refPoseArrRel);
+            var (floatSlotsDataRel, floatSlotsLen) = ReadArray(ctx, floatSlotsArrRel);
 
             var boneCount = Math.Clamp(bonesLen, 0, 2048);
             if (bonesLen < 0 || bonesLen > 2048)
                 errors.Add($"Invalid hkaSkeleton bone count: {bonesLen}.");
             if (boneCount == 0)
                 errors.Add("hkaSkeleton contains zero bones.");
+            if (validate && !string.IsNullOrEmpty(ctx.SdkVersion) && !ctx.SdkVersion.Contains("2014", StringComparison.OrdinalIgnoreCase))
+                warnings.Add($"Non-Dawntrail Havok SDK header '{ctx.SdkVersion}' (Dawntrail uses hk_2014.1.0-r1).");
 
             var names = new string[boneCount];
             var parents = new short[boneCount];
@@ -667,6 +707,15 @@ public static class HavokBinaryReader
             for (var i = 0; i < boneCount; i++)
                 EvalModelRot(i);
 
+            var safeFloatSlots = Math.Clamp(floatSlotsLen, 0, 1024);
+            var floatSlotNames = safeFloatSlots > 0 ? new string[safeFloatSlots] : Array.Empty<string>();
+            for (var f = 0; f < safeFloatSlots; f++)
+            {
+                floatSlotNames[f] = floatSlotsDataRel >= 0
+                    ? ReadStringPtr(ctx, floatSlotsDataRel + f * pSize)
+                    : string.Empty;
+            }
+
             results.Add(new ParsedSklbData(
                 names,
                 parents,
@@ -677,7 +726,11 @@ public static class HavokBinaryReader
                 indexByName,
                 errors,
                 warnings,
-                ctx.PointerSize));
+                ctx.PointerSize,
+                ctx.SdkVersion,
+                skelName,
+                Math.Max(0, floatSlotsLen),
+                floatSlotNames));
         }
 
         return results;
@@ -746,7 +799,11 @@ public static class HavokBinaryReader
             var animRel = ctx.PointerTargets.TryGetValue(animPtrRel, out var ar) ? ar : -1;
 
             var tracksArrRel = bRel + 4 * pSize;
+            var floatTracksArrRel = tracksArrRel + hkArrSize;
+            var partitionsArrRel = floatTracksArrRel + hkArrSize;
             var (tracksDataRel, tracksLen) = ReadArray(ctx, tracksArrRel);
+            var (floatDataRel, floatLen) = ReadArray(ctx, floatTracksArrRel);
+            var (partDataRel, partLen) = ReadArray(ctx, partitionsArrRel);
 
             var safeTrackLen = Math.Clamp(tracksLen, 0, 4096);
             if (tracksLen < 0 || tracksLen > 4096)
@@ -769,11 +826,37 @@ public static class HavokBinaryReader
                 }
             }
 
+            var safeFloatLen = Math.Clamp(floatLen, 0, 1024);
+            var floatMap = safeFloatLen > 0 ? new short[safeFloatLen] : Array.Empty<short>();
+            for (var f = 0; f < safeFloatLen; f++)
+            {
+                if (floatDataRel >= 0)
+                {
+                    var absF = ctx.DataSectionStart + floatDataRel + f * 2;
+                    if (absF + 2 <= ctx.Data.Length)
+                        floatMap[f] = BitConverter.ToInt16(ctx.Data, absF);
+                }
+            }
+
+            var safePartLen = Math.Clamp(partLen, 0, 256);
+            var partMap = safePartLen > 0 ? new short[safePartLen] : Array.Empty<short>();
+            for (var p = 0; p < safePartLen; p++)
+            {
+                if (partDataRel >= 0)
+                {
+                    var absP = ctx.DataSectionStart + partDataRel + p * 2;
+                    if (absP + 2 <= ctx.Data.Length)
+                        partMap[p] = BitConverter.ToInt16(ctx.Data, absP);
+                }
+            }
+
             var animType = 0;
             var duration = 0f;
             var numTransformTracks = safeTrackLen;
             var numFloatTracks = 0;
             DecodedAnimationTrack? decodedTrack = null;
+            var hasNullAnim = animRel < 0;
+            var decodeFailed = false;
 
             if (animRel >= 0)
             {
@@ -794,6 +877,9 @@ public static class HavokBinaryReader
                         decodedTrack = DecodeAnimationObject(ctx, animRel, animCls, animType, duration, numTransformTracks, numFloatTracks);
                         decodedAnimCache[animRel] = decodedTrack;
                     }
+
+                    if (decodedTrack is null && numTransformTracks > 0)
+                        decodeFailed = true;
                 }
             }
 
@@ -811,7 +897,11 @@ public static class HavokBinaryReader
                 trackMap,
                 maxBoneIdx,
                 animType,
-                decodedTrack));
+                decodedTrack,
+                hasNullAnim,
+                decodeFailed,
+                floatMap,
+                partMap));
         }
 
         return results;
@@ -1310,6 +1400,226 @@ public static class HavokBinaryReader
 
     private static Vector3 SanitizeVec(Vector3 v, Vector3 fallback) =>
         float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) ? v : fallback;
+
+    public static ParsedMdlSummary ParseMdlSummary(byte[] bytes)
+    {
+        var errors = new List<string>();
+        var warnings = new List<string>();
+        if (bytes.Length < 0x44)
+        {
+            errors.Add($"MDL buffer too small ({bytes.Length} bytes, expected >= 68-byte ModelFileHeader).");
+            return new ParsedMdlSummary(0, 0, 0, 0, 0, [], [], errors, warnings);
+        }
+
+        var pos = 0;
+        uint ReadU32() { var v = BitConverter.ToUInt32(bytes, pos); pos += 4; return v; }
+        ushort ReadU16() { var v = BitConverter.ToUInt16(bytes, pos); pos += 2; return v; }
+        byte ReadU8() => bytes[pos++];
+
+        var version = ReadU32();
+        var stackSize = ReadU32();
+        var runtimeSize = ReadU32();
+        var vtxDeclCount = ReadU16();
+        _ = ReadU16(); // MaterialCount in FileHeader
+        var vtxOffsets = new[] { ReadU32(), ReadU32(), ReadU32() };
+        var idxOffsets = new[] { ReadU32(), ReadU32(), ReadU32() };
+        var vtxSizes = new[] { ReadU32(), ReadU32(), ReadU32() };
+        var idxSizes = new[] { ReadU32(), ReadU32(), ReadU32() };
+        pos += 4; // StackStart / LodCount / flags padding to 0x44
+
+        if (version < 0x01000005 || version > 0x02000000)
+            errors.Add($"Unrecognized MDL version 0x{version:X8}.");
+        else if (version < 0x01000006)
+            warnings.Add($"Pre-Dawntrail MDL format (0x{version:X8} vs Dawntrail 0x01000006); skinning/shader layout may misbehave.");
+
+        var declBytesNeeded = 0x44 + vtxDeclCount * 136;
+        if (vtxDeclCount > 256 || declBytesNeeded > bytes.Length)
+        {
+            errors.Add($"MDL vertex declaration table out of bounds (count={vtxDeclCount}, len={bytes.Length}).");
+            return new ParsedMdlSummary(version, 0, 0, 0, 0, [], [], errors, warnings);
+        }
+
+        pos = declBytesNeeded;
+        if (pos + 8 > bytes.Length)
+        {
+            errors.Add("MDL truncated before string table.");
+            return new ParsedMdlSummary(version, 0, 0, 0, 0, [], [], errors, warnings);
+        }
+
+        _ = ReadU16(); // stringCount
+        pos += 2;
+        var stringSize = (int)ReadU32();
+        if (stringSize < 0 || pos + stringSize + 56 > bytes.Length)
+        {
+            errors.Add($"MDL string table invalid or truncated (stringSize={stringSize}, fileLen={bytes.Length}).");
+            return new ParsedMdlSummary(version, 0, 0, 0, 0, [], [], errors, warnings);
+        }
+
+        var strStart = pos;
+        pos += stringSize;
+
+        pos += 4; // Radius float
+        var meshCount = ReadU16();
+        var attrCount = ReadU16();
+        var submeshCount = ReadU16();
+        var materialCount = ReadU16();
+        var boneCount = ReadU16();
+        var boneTableCount = ReadU16();
+        var shapeCount = ReadU16();
+        pos += 4; // ShapeMeshCount + ShapeValueCount
+        _ = ReadU16(); // LodCount + Flags1
+        var elementIdCount = ReadU16();
+        var terrainShadowMeshCount = ReadU8();
+        var flags2 = ReadU8();
+        pos += 10;
+        var terrainShadowSubmeshCount = ReadU16();
+        pos += 16;
+
+        pos += elementIdCount * 32;
+        pos += 3 * 60; // Lods[3]
+        if ((flags2 & 0x10) != 0)
+            pos += 3 * 40; // ExtraLods[3]
+
+        pos += meshCount * 36;
+        pos += attrCount * 4;
+        pos += terrainShadowMeshCount * 20;
+        pos += submeshCount * 16;
+        pos += terrainShadowSubmeshCount * 8;
+
+        for (var l = 0; l < 3; l++)
+        {
+            if (vtxSizes[l] > 0 && (long)vtxOffsets[l] + vtxSizes[l] > bytes.Length)
+                errors.Add($"MDL LOD{l} vertex buffer ({vtxOffsets[l]}+{vtxSizes[l]}) exceeds file length ({bytes.Length}).");
+            if (idxSizes[l] > 0 && (long)idxOffsets[l] + idxSizes[l] > bytes.Length)
+                errors.Add($"MDL LOD{l} index buffer ({idxOffsets[l]}+{idxSizes[l]}) exceeds file length ({bytes.Length}).");
+        }
+
+        _ = stackSize;
+        _ = runtimeSize;
+        _ = boneTableCount;
+
+        if (pos + (materialCount + boneCount) * 4 > bytes.Length)
+        {
+            errors.Add($"MDL material/bone name offset table extends past EOF (pos={pos}, mats={materialCount}, bones={boneCount}, len={bytes.Length}).");
+            return new ParsedMdlSummary(version, meshCount, boneCount, materialCount, shapeCount, [], [], errors, warnings);
+        }
+
+        var matNames = new string[materialCount];
+        for (var i = 0; i < materialCount; i++)
+        {
+            var rel = (int)BitConverter.ToUInt32(bytes, pos);
+            pos += 4;
+            matNames[i] = rel >= 0 && rel < stringSize
+                ? ReadNullTerminatedAscii(bytes, strStart + rel, 256)
+                : string.Empty;
+        }
+
+        var boneNames = new string[boneCount];
+        for (var i = 0; i < boneCount; i++)
+        {
+            var rel = (int)BitConverter.ToUInt32(bytes, pos);
+            pos += 4;
+            boneNames[i] = rel >= 0 && rel < stringSize
+                ? ReadNullTerminatedAscii(bytes, strStart + rel, 128)
+                : string.Empty;
+        }
+
+        return new ParsedMdlSummary(version, meshCount, boneCount, materialCount, shapeCount, boneNames, matNames, errors, warnings);
+    }
+
+    public static ParsedPhybSummary ParsePhybSummary(byte[] bytes)
+    {
+        var errors = new List<string>();
+        var warnings = new List<string>();
+        if (bytes.Length < 16)
+        {
+            errors.Add($"PHYB file is only {bytes.Length} bytes long.");
+            return new ParsedPhybSummary(0, [], [], [], errors, warnings);
+        }
+
+        var ptrSizes = new List<int>();
+        var sdkVersions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var referencedBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var scanPos = 0;
+        var packCount = 0;
+        while (scanPos <= bytes.Length - 16)
+        {
+            var hkxOff = FindHavokMagicOffset(bytes, scanPos, bytes.Length - 16);
+            if (hkxOff < 0)
+                break;
+
+            packCount++;
+            var ctx = ParsePackfile(bytes, hkxOff);
+            if (ctx is null)
+            {
+                errors.Add($"Embedded Havok physics packfile at +0x{hkxOff:X} failed to parse.");
+                scanPos = hkxOff + 8;
+                continue;
+            }
+
+            ptrSizes.Add(ctx.PointerSize);
+            if (!string.IsNullOrWhiteSpace(ctx.SdkVersion))
+                sdkVersions.Add(ctx.SdkVersion);
+
+            if (ctx.PointerSize != 8)
+                errors.Add($"32-bit Havok PHYB packfile at +0x{hkxOff:X} (pointer size {ctx.PointerSize}B) — CRASH RISK.");
+            else if (!string.IsNullOrWhiteSpace(ctx.SdkVersion) && !ctx.SdkVersion.Contains("2014", StringComparison.OrdinalIgnoreCase))
+                warnings.Add($"PHYB packfile uses non-Dawntrail Havok SDK '{ctx.SdkVersion}'.");
+
+            foreach (var skel in ExtractSkeletons(ctx, validate: false))
+            {
+                foreach (var bn in skel.BoneNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(bn))
+                        referencedBones.Add(bn);
+                }
+            }
+
+            // Also scan null-terminated ASCII bone names pointed into __data__
+            foreach (var targetRel in ctx.PointerTargets.Values)
+            {
+                var abs = ctx.DataSectionStart + targetRel;
+                if (abs < ctx.DataSectionStart || abs >= ctx.DataSectionEnd)
+                    continue;
+                var s = ReadNullTerminatedAscii(bytes, abs, 64);
+                if (LooksLikeFfxivBoneName(s))
+                    referencedBones.Add(s);
+            }
+
+            scanPos = Math.Max(hkxOff + 64, ctx.DataSectionEnd);
+        }
+
+        if (packCount == 0)
+            errors.Add("Missing Havok physics packfile signature inside .phyb file.");
+
+        return new ParsedPhybSummary(
+            packCount,
+            [.. ptrSizes],
+            [.. sdkVersions],
+            [.. referencedBones],
+            errors,
+            warnings);
+    }
+
+    private static bool LooksLikeFfxivBoneName(string s)
+    {
+        if (s.Length < 4 || s.Length > 48)
+            return false;
+        if (!s.StartsWith("j_", StringComparison.Ordinal) &&
+            !s.StartsWith("n_", StringComparison.Ordinal) &&
+            !s.StartsWith("ivcs_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        for (var i = 0; i < s.Length; i++)
+        {
+            var ch = s[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'))
+                return false;
+        }
+        return true;
+    }
 
     private static Quaternion NormalizeSafe(Quaternion q)
     {
