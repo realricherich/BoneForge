@@ -2,7 +2,7 @@
   "Author": "richerich",
   "Name": "BoneForge",
   "InternalName": "BoneForge",
-  "AssemblyVersion": "1.1.3.13",
+  "AssemblyVersion": "1.1.3.1",
   "Description": "Interactive FFXIV Model Viewer with expansion-filtered NPC & Demi-Human browsing, live Body Mod smallclothes/skin injection, auto-populated Glamourer NPC profiles with native/human animation support, and Penumbra/Glamourer IPC. Author: richerich.",
   "Punchline": "Model Viewer, Body Mod smallclothes injection & Glamourer NPC profiles.",
   "ApplicableVersion": "any",

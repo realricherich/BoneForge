@@ -122,7 +122,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             slot.SelectedSubmeshIdx = submeshIndex;
     }
 
-    private static readonly string[] BodyModNames =
+    public static readonly string[] BodyModNames =
     [
         "Native / Vanilla",
         "Bibo+ (Curvy)",
@@ -168,43 +168,33 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             _slots[id] = slot;
         }
 
-        // Top Viewer Toolbar
-        ImGui.SetNextItemWidth(145);
-        var presetIdx = (int)BodyModPreset;
-        if (ImGui.Combo($"Body Mod##{id}", ref presetIdx, BodyModNames, BodyModNames.Length))
-        {
-            BodyModPreset = (BodyModProportionPreset)presetIdx;
-            BodyModChangedThisFrame = true;
-        }
-        HoverTooltip("Applies your selected Body Mod live onto the model—replacing skin textures, chest/torso/limb sections, and proportions—and converts Demi-Humans to Human automatically.");
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(125);
+        // Top 3D Viewport Toolbar (shading, skeleton overlay, camera presets, asset reload)
+        ImGui.SetNextItemWidth(140);
         var modeIdx = (int)RenderMode;
         if (ImGui.Combo($"View##{id}", ref modeIdx, RenderModeNames, RenderModeNames.Length))
             RenderMode = (ViewerRenderMode)modeIdx;
-        HoverTooltip("Switch between shaded in-game textures, bone skin-weight heatmap, wireframe, or clay matcap shading.");
+        HoverTooltip("Switch between textured model, bone skin-weight heatmap, wireframe, or clay matcap.");
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 12f);
         ImGui.Checkbox($"Bones##{id}", ref _showBones);
-        HoverTooltip("Toggle the interactive skeleton bone overlay on top of the 3D model.");
+        HoverTooltip("Show interactive skeleton bones over the 3D model.");
         if (_showBones)
         {
-            ImGui.SameLine();
+            ImGui.SameLine(0, 8f);
             ImGui.Checkbox($"Native##{id}", ref _showNativeBones);
-            ImGui.SameLine();
+            ImGui.SameLine(0, 8f);
             ImGui.Checkbox($"Labels##{id}", ref _showLabels);
         }
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 14f);
         if (ImGui.SmallButton($"3/4##{id}")) { _yawDeg = 22f; _pitchDeg = 8f; _zoom = 1.0f; _panOffset = Vector2.Zero; }
-        ImGui.SameLine();
+        ImGui.SameLine(0, 4f);
         if (ImGui.SmallButton($"Front##{id}")) { _yawDeg = 0f; _pitchDeg = 6f; _zoom = 1.0f; _panOffset = Vector2.Zero; }
-        ImGui.SameLine();
+        ImGui.SameLine(0, 4f);
         if (ImGui.SmallButton($"Side##{id}")) { _yawDeg = 90f; _pitchDeg = 6f; _zoom = 1.0f; _panOffset = Vector2.Zero; }
-        ImGui.SameLine();
+        ImGui.SameLine(0, 4f);
         if (ImGui.SmallButton($"Back##{id}")) { _yawDeg = 180f; _pitchDeg = 8f; _zoom = 1.0f; _panOffset = Vector2.Zero; }
-        ImGui.SameLine();
+        ImGui.SameLine(0, 10f);
         if (ImGui.SmallButton($"Reload##{id}"))
         {
             assetLoader.InvalidateCache();
@@ -240,45 +230,38 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             : string.Empty;
         var modelHash = $"{resolvedKey}|{resolvedName}|{resolvedAsset}|{snapshot.ModelId}|{enpcRowId}{mergedSig}|{liveAddr}|{overrideTag}{glamSig}";
 
-        // Reflect active Body Mod & Demi-Human Human Mode status right inside the viewer
-        var isDemiSubject = (bodyModStatus?.IsDemiHuman ?? false)
-            || resolvedAsset.StartsWith("d", StringComparison.OrdinalIgnoreCase);
-        if (bodyModStatus is not null)
+        // Show a single compact status line only when a Body Mod swap or Glamourer design is active
+        if (bodyModStatus is not null || BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones || activeGlamourerProfile is not null)
         {
-            var badgeColor = bodyModStatus.PenumbraRecognizedAsHuman
-                ? new Vector4(0.38f, 0.92f, 0.56f, 1f)
-                : bodyModStatus.GlamourerHumanActive
-                    ? new Vector4(0.42f, 0.84f, 1.0f, 1f)
-                    : new Vector4(0.98f, 0.78f, 0.34f, 1f);
+            var parts = new List<string>(3);
+            var badgeColor = new Vector4(0.55f, 0.85f, 1.0f, 1f);
 
-            var statusLine = bodyModStatus.IsDemiHuman
-                ? bodyModStatus.PenumbraRecognizedAsHuman
-                    ? $"Body Mod: {bodyModStatus.BodyModName} ({bodyModStatus.ImportedBoneCount} bones)  |  Penumbra: Human ({bodyModStatus.HumanBaseCode}) in '{bodyModStatus.CollectionName}'  [Skin & Smallclothes Live]"
+            if (bodyModStatus is not null)
+            {
+                badgeColor = bodyModStatus.PenumbraRecognizedAsHuman
+                    ? new Vector4(0.38f, 0.92f, 0.56f, 1f)
                     : bodyModStatus.GlamourerHumanActive
-                        ? $"Body Mod: {bodyModStatus.BodyModName} ({bodyModStatus.ImportedBoneCount} bones)  |  Glamourer Human ({bodyModStatus.HumanBaseCode}) + Skin & Smallclothes Active"
-                        : $"Body Mod: {bodyModStatus.BodyModName} ({bodyModStatus.ImportedBoneCount} bones)  |  Human Base ({bodyModStatus.HumanBaseCode}) + Skin & Smallclothes Live in Viewer"
-                : $"Body Mod: {bodyModStatus.BodyModName} ({bodyModStatus.ImportedBoneCount} bones)  |  Skin & Smallclothes Live on {bodyModStatus.SubjectName}";
+                        ? new Vector4(0.42f, 0.84f, 1.0f, 1f)
+                        : new Vector4(0.98f, 0.78f, 0.34f, 1f);
 
-            ImGui.TextColored(badgeColor, statusLine);
-        }
-        else if (isDemiSubject || BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones)
-        {
-            var previewColor = BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones
-                ? new Vector4(0.55f, 0.85f, 1.0f, 1f)
-                : new Vector4(0.76f, 0.82f, 0.90f, 1f);
-            var previewLine = isDemiSubject
-                ? BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones
-                    ? $"Demi-Human Subject ({resolvedAsset})  |  Converted Human Base ({liveOverride?.HumanBaseCode ?? "c0201"}) + Skin Textures & Smallclothes"
-                    : $"Demi-Human Subject ({resolvedAsset})  |  Select a Body Mod above or Inject Bones to apply Skin & Smallclothes"
-                : $"Live Body Mod: {liveOverride?.BodyModName ?? BodyModNames[(int)BodyModPreset]} skin textures & smallclothes reflected on model";
-            ImGui.TextColored(previewColor, previewLine);
-        }
+                var stateTag = bodyModStatus.PenumbraRecognizedAsHuman
+                    ? $"Penumbra Human ({bodyModStatus.HumanBaseCode} · {bodyModStatus.CollectionName})"
+                    : bodyModStatus.GlamourerHumanActive
+                        ? $"Glamourer Human ({bodyModStatus.HumanBaseCode})"
+                        : bodyModStatus.IsDemiHuman
+                            ? $"Viewer Human ({bodyModStatus.HumanBaseCode})"
+                            : "Live in Viewer";
+                parts.Add($"{bodyModStatus.BodyModName} · {stateTag}");
+            }
+            else if (BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones)
+            {
+                parts.Add($"{liveOverride?.BodyModName ?? BodyModNames[(int)BodyModPreset]} ({liveOverride?.HumanBaseCode ?? "c0201"})");
+            }
 
-        if (activeGlamourerProfile is not null)
-        {
-            ImGui.TextColored(
-                new Vector4(0.86f, 0.68f, 1.0f, 1f),
-                $"Glamourer Design Active: {activeGlamourerProfile.ProfileName}  |  {(activeGlamourerProfile.PreserveBonesAndAnimations ? "Bones Safe" : "Full Params")}  |  Mods & Gear Reflected Live");
+            if (activeGlamourerProfile is not null)
+                parts.Add($"Glamourer: {activeGlamourerProfile.ProfileName}");
+
+            ImGui.TextColored(badgeColor, string.Join("   |   ", parts));
         }
 
         if (slot.LastModelHash != modelHash)
@@ -588,8 +571,6 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             return;
         }
 
-        ImGui.TextWrapped("Choose a part here or click it on the model. Toggle groups or boxes to inspect body, hair, face, clothes, and accessories.");
-
         var anyClothHidden = false;
         for (var i = 0; i < model.Submeshes.Count; i++)
         {
@@ -602,9 +583,15 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             }
         }
 
-        if (ImGui.SmallButton(anyClothHidden || _slotVisibility.Values.Any(v => !v)
-                ? $"Show All ({model.Submeshes.Count})##show_{id}"
-                : $"Hide Clothes##hide_{id}"))
+        var toggleBtnText = anyClothHidden || _slotVisibility.Values.Any(v => !v)
+            ? $"Show All ({model.Submeshes.Count})"
+            : "Hide Clothes";
+        ImGui.TextColored(new Vector4(0.68f, 0.84f, 1f, 1f), $"Parts ({model.Submeshes.Count})");
+        var btnWidth = ImGui.CalcTextSize(toggleBtnText).X + ImGui.GetStyle().FramePadding.X * 2f;
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(MathF.Max(ImGui.GetCursorPosX() + 6f, paneSize.X - btnWidth - 10f));
+
+        if (ImGui.SmallButton($"{toggleBtnText}##toggle_{id}"))
         {
             if (anyClothHidden || _slotVisibility.Values.Any(v => !v))
             {
@@ -682,13 +669,13 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             if (isBodySection && !drawnBodyHeader)
             {
                 drawnBodyHeader = true;
-                ImGui.TextColored(new Vector4(0.55f, 0.85f, 1f, 1f), "BODY ANATOMY (Skin / Face / Hair)");
+                ImGui.TextColored(new Vector4(0.55f, 0.85f, 1f, 1f), "BODY");
             }
             else if (!isBodySection && !drawnClothesHeader)
             {
                 drawnClothesHeader = true;
                 if (drawnBodyHeader) ImGui.Separator();
-                ImGui.TextColored(new Vector4(0.98f, 0.78f, 0.38f, 1f), "CLOTHES & GEAR (Removable Meshes)");
+                ImGui.TextColored(new Vector4(0.98f, 0.78f, 0.38f, 1f), "GEAR & CLOTHES");
             }
 
             if (!groupMap.TryGetValue(sub.ClothSlot, out var gNum))
@@ -720,7 +707,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
 
             ImGui.SameLine(0, 6f);
             var swatchPos = ImGui.GetCursorScreenPos();
-            var radius = 6.5f;
+            var radius = 6.0f;
             var center = swatchPos + new Vector2(radius, ImGui.GetFrameHeight() * 0.5f);
             var abgr = SkinnedPreviewMesh.SampleSwatchAbgr(sub.Texture);
             drawList.AddCircleFilled(center, radius, abgr, 16);
@@ -736,19 +723,22 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                               !string.Equals(sub.DisplayPartTag, matShort, StringComparison.OrdinalIgnoreCase)
                 ? $"{sub.DisplayPartTag} · {matShort}"
                 : matShort;
-            var linkTag = isBoneLinked ? " [Linked]" : string.Empty;
-            var triText = $"{code} [{slotTag}] {displayName} · {sub.Indices.Length / 3:N0} tris{linkTag}";
+            var linkTag = isBoneLinked ? " *" : string.Empty;
+            var rowLabel = $"{code} [{slotTag}] {displayName}{linkTag}";
 
             if (!visible)
                 ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.52f, 0.56f, 0.64f, 1f));
             else if (isBoneLinked)
                 ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1.0f, 0.80f, 0.34f, 1f));
 
-            if (ImGui.Selectable($"{triText}##sel_{id}_{origIdx}", isSelected))
+            if (ImGui.Selectable($"{rowLabel}##sel_{id}_{origIdx}", isSelected))
                 slot.SelectedSubmeshIdx = origIdx;
 
             if (!visible || isBoneLinked)
                 ImGui.PopStyleColor();
+
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"{displayName}\nSlot: {slotTag}  |  Triangles: {sub.Indices.Length / 3:N0}{(isBoneLinked ? "\nLinked to selected bone" : string.Empty)}");
         }
 
         ImGui.EndChild();

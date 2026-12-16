@@ -118,26 +118,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         int Priority,
         Dictionary<string, string> Swaps);
 
-    private sealed class OriginalFacialMeta
-    {
-        public string OriginalCode = string.Empty;
-        public string OriginalFaceSlot = "f0001";
-        public string OriginalFacePapPath = string.Empty;
-        public string OriginalFaceSklbPath = string.Empty;
-        public string ActiveTargetCode = string.Empty;
-        public bool ForceAdditiveBlink;
-    }
-
-    private sealed class CachedFaceAsset
-    {
-        public required HavokBinaryReader.ParsedPapData Pap;
-        public required HavokBinaryReader.ParsedSklbData Sklb;
-        public Dictionary<string, HavokBinaryReader.ParsedPapAnimationEntry> AnimsByName =
-            new(StringComparer.OrdinalIgnoreCase);
-        public HavokBinaryReader.ParsedPapAnimationEntry? BlinkAnim;
-        public HavokBinaryReader.ParsedPapAnimationEntry? IdleAnim;
-    }
-
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private unsafe delegate byte* ResolvePapPathDelegate(
         CharacterBase* charaBase,
@@ -266,9 +246,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly Dictionary<nint, Guid> _lastCollectionIdByAddress = [];
     private readonly Dictionary<nint, nint> _lastDrawObjByAddress = [];
     private readonly Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled)> _manualOverridesByAddress = [];
-    private readonly Dictionary<nint, (nint ActorAddress, CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta, OriginalFacialMeta? FacialMeta)> _pendingCreatedActors = [];
+    private readonly Dictionary<nint, (nint ActorAddress, CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta)> _pendingCreatedActors = [];
     private readonly Dictionary<nint, ConvertedActorMeta> _convertedActorsByDrawObj = [];
-    private readonly Dictionary<nint, OriginalFacialMeta> _facialLayerByDrawObj = [];
     private readonly Dictionary<nint, (nint CbPtr, int PartialIdx)> _listenerToActorPartial = [];
     private readonly Dictionary<nint, List<nint>> _listenersByDrawObj = [];
     private readonly Dictionary<string, CompiledGlamourerOverride> _compiledDesignCache = new(StringComparer.Ordinal);
@@ -276,9 +255,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     private readonly HashSet<Guid> _pendingTempModCleanupCollections = [];
     private readonly Dictionary<nint, long> _lastRedrawTickByAddress = [];
     private readonly HashSet<nint> _suppressedActorAddresses = [];
-
-    // Original datapath facial animation cache (loaded strictly on main thread via IDataManager + Penumbra)
-    private readonly Dictionary<string, CachedFaceAsset?> _faceAssetCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Glamourer designs live watcher & mtime cache
     private FileSystemWatcher? _glamourerDesignWatcher;
@@ -1662,16 +1638,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             var (actorName, mc1, mc2) = ExtractActorIdentity(chara);
 
             var compiled = FindActiveOverrideForCharacter(chara, incomingModelId, mc1, mc2, actorName, out var matchedProfileModelId);
-
-            // Capture original actor datapath identity BEFORE any BoneForge / Glamourer overwrite happens
-            var facialMeta = ResolveOriginalFacialMeta(chara, incomingModelId, customizePtr, mc1, mc2, compiled);
-
             if (compiled is null)
-            {
-                if (facialMeta is not null)
-                    _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, null!, null, facialMeta);
                 return;
-            }
 
             var nativeMeta = ResolveNativeActorMeta(chara, incomingModelId, mc1, mc2, matchedProfileModelId);
             var isNativeNonHuman = incomingModelId != 0 || mc1 != 0 || mc2 != 0 || nativeMeta is not null;
@@ -1740,7 +1708,7 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 }
             }
 
-            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled, nativeMeta, facialMeta);
+            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled, nativeMeta);
             _log.Debug($"BoneForge transformed CreatingCharacterBase for '{actorName}' (Model {incomingModelId} -> {compiled.TargetModelId}, Native={nativeMeta?.NativeCode ?? "Human"}).");
         }
         catch (Exception ex)
@@ -1771,26 +1739,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             {
                 var chara = (Character*)gameObjectPtr;
                 var cb = (CharacterBase*)drawObjectPtr;
-
-                if (cb->GetModelType() == CharacterBase.ModelType.Human)
-                {
-                    var human = (Human*)cb;
-                    var curCode = ComputeHumanBaseCode(human->Customize.Race, human->Customize.Sex, human->Customize.BodyType);
-                    var curFaceSlot = $"f{Math.Clamp((int)human->Customize.Face, 1, 9999):D4}";
-                    var targetKey = $"{curCode}{curFaceSlot}";
-
-                    if (pending.FacialMeta is { } fm &&
-                        (!string.Equals($"{fm.OriginalCode}{fm.OriginalFaceSlot}", targetKey, StringComparison.OrdinalIgnoreCase) ||
-                         pending.NativeMeta is not null))
-                    {
-                        fm.ActiveTargetCode = targetKey;
-                        fm.ForceAdditiveBlink = pending.NativeMeta is not null || !string.Equals(fm.OriginalCode, curCode, StringComparison.OrdinalIgnoreCase);
-                        lock (_animSyncLock)
-                            _facialLayerByDrawObj[drawObjectPtr] = fm;
-
-                        PreloadCachedFaceAsset(fm);
-                    }
-                }
 
                 if (pending.Compiled is not { } c)
                     return;
@@ -1973,7 +1921,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         lock (_animSyncLock)
         {
             _convertedActorsByDrawObj.Remove(drawObjPtr);
-            _facialLayerByDrawObj.Remove(drawObjPtr);
 
             if (_listenersByDrawObj.Remove(drawObjPtr, out var listenerPtrs))
             {
@@ -3439,13 +3386,10 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             {
                 var ownerPtr = (nint)skel->Owner;
                 ConvertedActorMeta? meta = null;
-                OriginalFacialMeta? facialMeta = null;
                 lock (_animSyncLock)
                 {
                     if (_convertedActorsByDrawObj.Count > 0)
                         _convertedActorsByDrawObj.TryGetValue(ownerPtr, out meta);
-                    if (_facialLayerByDrawObj.Count > 0)
-                        _facialLayerByDrawObj.TryGetValue(ownerPtr, out facialMeta);
                 }
 
                 if (meta is not null)
@@ -3454,9 +3398,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     SyncConvertedActorAnimationBindings(cb, meta);
                     StabilizeConvertedBodyPose(skel, meta);
                 }
-
-                if (facialMeta is not null)
-                    LayerOriginalFacialAnimationAdditive(skel, ownerPtr, facialMeta);
             }
         }
         catch
@@ -3497,8 +3438,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         SklbSkeletonSnapshot? dominantSnap = null;
         var dominantWeight = -1f;
         var dominantHasMapper = false;
-        var dominantHumanCode = string.Empty;
-        var maxHumanCodeWeight = -1f;
 
         var animSkelCount = partial->HavokAnimatedSkeletons.Length;
         for (var a = 0; a < animSkelCount; a++)
@@ -3576,11 +3515,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 {
                     if (w > maxHumanWeight)
                         maxHumanWeight = w;
-                    if (!string.IsNullOrEmpty(srcCode) && w > maxHumanCodeWeight)
-                    {
-                        maxHumanCodeWeight = w;
-                        dominantHumanCode = srcCode;
-                    }
                     continue;
                 }
 
@@ -3609,180 +3543,69 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             }
         }
 
+        if (maxNonHumanWeight <= 0.25f || maxHumanWeight > maxNonHumanWeight)
+            return;
+
         var tgtSnap = GetOrBuildTargetSnapshot(targetSkel, targetCode ?? string.Empty);
 
-        // Case 1: Non-human (dXXXX/mXXXX) animation dominates the body
-        if (maxNonHumanWeight > 0.25f && maxNonHumanWeight >= maxHumanWeight)
+        // Only apply manual rotation retargeting if Havok's own hkaSkeletonMapper wasn't active on the control
+        if (!dominantHasMapper && dominantSnap is not null && NeedsRotationRetarget(dominantSnap, tgtSnap, (nint)targetSkel))
+            RetargetCrossSkeletonRotations(pose, scratch, tgtSnap, dominantSnap, boneCount, maxNonHumanWeight);
+
+        for (var b = 0; b < boneCount; b++)
         {
-            // Only apply manual rotation retargeting if Havok's own hkaSkeletonMapper wasn't active on the control
-            if (!dominantHasMapper && dominantSnap is not null && NeedsRotationRetarget(dominantSnap, tgtSnap, (nint)targetSkel))
-                RetargetCrossSkeletonRotations(pose, scratch, tgtSnap, dominantSnap, boneCount, maxNonHumanWeight);
+            var local = pose->LocalPose[b];
+            var refPose = targetSkel->ReferencePose[b];
+            var boneName = tgtSnap.BoneNames[b];
 
-            for (var b = 0; b < boneCount; b++)
+            local.Scale = refPose.Scale;
+
+            if (string.Equals(boneName, "n_root", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(boneName, "n_throw", StringComparison.OrdinalIgnoreCase))
             {
-                var local = pose->LocalPose[b];
-                var refPose = targetSkel->ReferencePose[b];
-                var boneName = tgtSnap.BoneNames[b];
+                pose->LocalPose[b] = local;
+                continue;
+            }
 
-                local.Scale = refPose.Scale;
-
-                if (string.Equals(boneName, "n_root", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(boneName, "n_throw", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(boneName, "n_hara", StringComparison.OrdinalIgnoreCase))
+            {
+                if (dominantSnap is not null && dominantSnap.HaraIndex >= 0)
                 {
-                    pose->LocalPose[b] = local;
-                    continue;
+                    var srcHaraRef = dominantSnap.RefTranslations[dominantSnap.HaraIndex];
+                    var ratio = srcHaraRef.Y > 0.1f && refPose.Translation.Y > 0.1f
+                        ? Math.Clamp(refPose.Translation.Y / srcHaraRef.Y, 0.5f, 2.5f)
+                        : 1f;
+                    local.Translation = new hkVector4f
+                    {
+                        X = refPose.Translation.X + (local.Translation.X - srcHaraRef.X) * ratio,
+                        Y = refPose.Translation.Y + (local.Translation.Y - srcHaraRef.Y) * ratio,
+                        Z = refPose.Translation.Z + (local.Translation.Z - srcHaraRef.Z) * ratio,
+                        W = refPose.Translation.W,
+                    };
                 }
-
-                if (string.Equals(boneName, "n_hara", StringComparison.OrdinalIgnoreCase))
+                else if (refPose.Translation.Y > 0.1f && local.Translation.Y < refPose.Translation.Y * 0.65f)
                 {
-                    if (dominantSnap is not null && dominantSnap.HaraIndex >= 0)
+                    local.Translation = new hkVector4f
                     {
-                        var srcHaraRef = dominantSnap.RefTranslations[dominantSnap.HaraIndex];
-                        var ratio = srcHaraRef.Y > 0.1f && refPose.Translation.Y > 0.1f
-                            ? Math.Clamp(refPose.Translation.Y / srcHaraRef.Y, 0.5f, 2.5f)
-                            : 1f;
-                        local.Translation = new hkVector4f
-                        {
-                            X = refPose.Translation.X + (local.Translation.X - srcHaraRef.X) * ratio,
-                            Y = refPose.Translation.Y + (local.Translation.Y - srcHaraRef.Y) * ratio,
-                            Z = refPose.Translation.Z + (local.Translation.Z - srcHaraRef.Z) * ratio,
-                            W = refPose.Translation.W,
-                        };
-                    }
-                    else if (refPose.Translation.Y > 0.1f && local.Translation.Y < refPose.Translation.Y * 0.65f)
-                    {
-                        local.Translation = new hkVector4f
-                        {
-                            X = local.Translation.X,
-                            Y = refPose.Translation.Y * 0.85f,
-                            Z = local.Translation.Z,
-                            W = refPose.Translation.W,
-                        };
-                    }
-
-                    pose->LocalPose[b] = local;
-                    continue;
+                        X = local.Translation.X,
+                        Y = refPose.Translation.Y * 0.85f,
+                        Z = local.Translation.Z,
+                        W = refPose.Translation.W,
+                    };
                 }
-
-                if (!boneName.StartsWith("j_f_", StringComparison.OrdinalIgnoreCase))
-                    local.Translation = refPose.Translation;
 
                 pose->LocalPose[b] = local;
+                continue;
             }
 
-            pose->LocalInSync = 1;
-            pose->ModelInSync = 0;
-            return;
+            if (!boneName.StartsWith("j_f_", StringComparison.OrdinalIgnoreCase))
+                local.Translation = refPose.Translation;
+
+            pose->LocalPose[b] = local;
         }
 
-        // Case 2: Human/custom animation on a converted Demi-Human (e.g. c0201 custom animation on c0204 child):
-        // protect rigid limb/spine chain lengths & extreme scales so mismatched translations never skew the body,
-        // while leaving n_root, n_hara, n_throw, j_f_*, j_ex_*, j_mimi_*, j_mune_*, j_siri_*, j_sk_*, j_buki_* free.
-        if (maxHumanWeight > 0.25f)
-        {
-            var isCrossCodeHuman = !string.IsNullOrEmpty(dominantHumanCode) &&
-                                   !string.IsNullOrEmpty(targetCode) &&
-                                   !string.Equals(dominantHumanCode, targetCode, StringComparison.OrdinalIgnoreCase);
-
-            SklbSkeletonSnapshot? dominantHumanSnap = null;
-            if (isCrossCodeHuman && dominantHumanCode.Length >= 5 && dominantHumanCode[0] == 'c')
-            {
-                var hRoot = dominantHumanCode[..5];
-                dominantHumanSnap = GetSklbSnapshot($"chara/human/{hRoot}/skeleton/base/b0001/skl_{hRoot}b0001.sklb");
-            }
-
-            var modified = false;
-            for (var b = 0; b < boneCount; b++)
-            {
-                var boneName = tgtSnap.BoneNames[b];
-                var isRigid = IsRigidStructuralChainBone(boneName);
-                if (!isRigid && !string.Equals(boneName, "n_hara", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var local = pose->LocalPose[b];
-                var refPose = targetSkel->ReferencePose[b];
-                var boneChanged = false;
-
-                var scBad = !float.IsFinite(local.Scale.X) || !float.IsFinite(local.Scale.Y) || !float.IsFinite(local.Scale.Z) ||
-                            local.Scale.X < 0.92f || local.Scale.X > 1.08f ||
-                            local.Scale.Y < 0.92f || local.Scale.Y > 1.08f ||
-                            local.Scale.Z < 0.92f || local.Scale.Z > 1.08f;
-                if (scBad)
-                {
-                    local.Scale = refPose.Scale;
-                    boneChanged = true;
-                }
-
-                if (string.Equals(boneName, "n_hara", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (isCrossCodeHuman && dominantHumanSnap is { HaraIndex: >= 0 } && refPose.Translation.Y > 0.1f)
-                    {
-                        var srcHaraRef = dominantHumanSnap.RefTranslations[dominantHumanSnap.HaraIndex];
-                        if (srcHaraRef.Y > 0.1f)
-                        {
-                            var ratio = Math.Clamp(refPose.Translation.Y / srcHaraRef.Y, 0.55f, 1.85f);
-                            local.Translation = new hkVector4f
-                            {
-                                X = refPose.Translation.X + (local.Translation.X - srcHaraRef.X) * ratio,
-                                Y = refPose.Translation.Y + (local.Translation.Y - srcHaraRef.Y) * ratio,
-                                Z = refPose.Translation.Z + (local.Translation.Z - srcHaraRef.Z) * ratio,
-                                W = local.Translation.W,
-                            };
-                            boneChanged = true;
-                        }
-                    }
-                }
-                else
-                {
-                    var lVec = new Vector3(local.Translation.X, local.Translation.Y, local.Translation.Z);
-                    var rVec = new Vector3(refPose.Translation.X, refPose.Translation.Y, refPose.Translation.Z);
-                    var deltaSq = Vector3.DistanceSquared(lVec, rVec);
-                    var refLen = rVec.Length();
-                    var maxAllowedDelta = MathF.Max(0.008f, refLen * 0.08f);
-
-                    if (isCrossCodeHuman ||
-                        !float.IsFinite(lVec.X) || !float.IsFinite(lVec.Y) || !float.IsFinite(lVec.Z) ||
-                        deltaSq > maxAllowedDelta * maxAllowedDelta)
-                    {
-                        local.Translation = refPose.Translation;
-                        boneChanged = true;
-                    }
-                }
-
-                if (boneChanged)
-                {
-                    pose->LocalPose[b] = local;
-                    modified = true;
-                }
-            }
-
-            if (modified)
-            {
-                pose->LocalInSync = 1;
-                pose->ModelInSync = 0;
-            }
-        }
-    }
-
-    private static bool IsRigidStructuralChainBone(string boneName)
-    {
-        if (string.IsNullOrEmpty(boneName))
-            return false;
-
-        return boneName.Equals("j_kosi", StringComparison.OrdinalIgnoreCase) ||
-               boneName.Equals("j_kubi", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_sebo_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_sako_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_ude_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_te_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_asi_a", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_asi_b", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_asi_c", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_asi_d", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("j_asi_e", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("n_hte_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("n_hhiji_", StringComparison.OrdinalIgnoreCase) ||
-               boneName.StartsWith("n_hhiza_", StringComparison.OrdinalIgnoreCase);
+        pose->LocalInSync = 1;
+        pose->ModelInSync = 0;
     }
 
     private static unsafe void RetargetCrossSkeletonRotations(
@@ -4282,20 +4105,7 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 if (!string.IsNullOrEmpty(srcName))
                 {
                     if (targetIndexByName.TryGetValue(srcName, out var targetIdx))
-                    {
                         mapped = targetIdx;
-                    }
-                    else if (BodyModPacks.FacialBoneAliases.TryGetValue(srcName, out var aliases))
-                    {
-                        foreach (var alias in aliases)
-                        {
-                            if (targetIndexByName.TryGetValue(alias, out var aliasIdx))
-                            {
-                                mapped = aliasIdx;
-                                break;
-                            }
-                        }
-                    }
                 }
             }
             else if (isHumanSource && origIdx >= sourceBoneNames.Length && origIdx < targetBones.Length)
@@ -5092,459 +4902,6 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         return true;
     }
 
-    // =========================================================================
-    // Additive Original-Datapath Facial Animation Layering (All Races & Demi-Humans)
-    // =========================================================================
-
-    private unsafe OriginalFacialMeta? ResolveOriginalFacialMeta(
-        Character* chara,
-        uint incomingModelId,
-        nint customizePtr,
-        uint mc1,
-        uint mc2,
-        CompiledGlamourerOverride? compiled)
-    {
-        try
-        {
-            var enpcSheet = _dataManager.GetExcelSheet<ENpcBase>();
-            if (enpcSheet is not null && chara->GameObject.BaseId > 0 && enpcSheet.TryGetRow(chara->GameObject.BaseId, out var enpc))
-            {
-                if (enpc.ModelChara.RowId == 0)
-                {
-                    var code = ComputeHumanBaseCode((byte)enpc.Race.RowId, enpc.Gender, enpc.BodyType);
-                    var faceSlot = $"f{Math.Clamp((int)enpc.Face, 1, 9999):D4}";
-                    return new OriginalFacialMeta
-                    {
-                        OriginalCode = code,
-                        OriginalFaceSlot = faceSlot,
-                        OriginalFacePapPath = $"chara/human/{code}/animation/{faceSlot}/resident/face.pap",
-                        OriginalFaceSklbPath = $"chara/human/{code}/skeleton/face/{faceSlot}/skl_{code}{faceSlot}.sklb",
-                    };
-                }
-            }
-
-            if (incomingModelId == 0 && customizePtr != nint.Zero)
-            {
-                var dst = (byte*)customizePtr;
-                var code = ComputeHumanBaseCode(dst[0], dst[1], dst[2]);
-                var faceSlot = $"f{Math.Clamp((int)dst[5], 1, 9999):D4}";
-                return new OriginalFacialMeta
-                {
-                    OriginalCode = code,
-                    OriginalFaceSlot = faceSlot,
-                    OriginalFacePapPath = $"chara/human/{code}/animation/{faceSlot}/resident/face.pap",
-                    OriginalFaceSklbPath = $"chara/human/{code}/skeleton/face/{faceSlot}/skl_{code}{faceSlot}.sklb",
-                };
-            }
-
-            var effMc = incomingModelId > 0 ? incomingModelId : (mc2 > 0 ? mc2 : mc1);
-            if (effMc > 0)
-            {
-                var mcSheet = _dataManager.GetExcelSheet<ModelChara>();
-                if (mcSheet is not null && mcSheet.TryGetRow(effMc, out var mcRow) && mcRow.Model > 0)
-                {
-                    var folder = mcRow.Type == 2 ? "demihuman" : mcRow.Type == 3 ? "monster" : null;
-                    if (folder is not null)
-                    {
-                        var prefix = folder[0];
-                        var code = $"{prefix}{mcRow.Model:D4}";
-                        var facePap = FindFirstExistingPath(
-                            $"chara/{folder}/{code}/animation/f0001/resident/face.pap",
-                            $"chara/{folder}/{code}/animation/a0001/face.pap",
-                            $"chara/{folder}/{code}/animation/a0001/resident/face.pap");
-                        var faceSklb = FindFirstExistingPath(
-                            $"chara/{folder}/{code}/skeleton/face/f0001/skl_{code}f0001.sklb",
-                            $"chara/{folder}/{code}/skeleton/base/b0001/skl_{code}b0001.sklb");
-
-                        if (!string.IsNullOrEmpty(facePap) && !string.IsNullOrEmpty(faceSklb))
-                        {
-                            return new OriginalFacialMeta
-                            {
-                                OriginalCode = code,
-                                OriginalFaceSlot = "f0001",
-                                OriginalFacePapPath = facePap,
-                                OriginalFaceSklbPath = faceSklb,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Ignore metadata lookup fallback failures
-        }
-
-        _ = compiled;
-        return null;
-    }
-
-    private string? FindFirstExistingPath(params string[] candidates)
-    {
-        foreach (var path in candidates)
-        {
-            var resolved = ResolvePenumbraPath(path);
-            if (!string.IsNullOrEmpty(resolved) && !string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
-                return path;
-            if (_dataManager.FileExists(path))
-                return path;
-        }
-        return null;
-    }
-
-    private static string ComputeHumanBaseCode(byte race, byte gender, byte bodyType)
-    {
-        var isFemale = gender == 1;
-        var baseId = race switch
-        {
-            1 => bodyType >= 4
-                ? (isFemale ? 204 : 104)
-                : (bodyType == 2 ? (isFemale ? 401 : 301) : (isFemale ? 201 : 101)), // Hyur (Mid/High/Child)
-            2 => bodyType >= 4 ? (isFemale ? 604 : 504) : (isFemale ? 601 : 501),    // Elezen
-            3 => isFemale ? 1201 : 1101,                                              // Lalafell
-            4 => bodyType >= 4 ? (isFemale ? 804 : 704) : (isFemale ? 801 : 701),    // Miqo'te
-            5 => isFemale ? 1001 : 901,                                               // Roegadyn
-            6 => bodyType >= 4 ? (isFemale ? 1404 : 1304) : (isFemale ? 1401 : 1301), // Au Ra
-            7 => isFemale ? 1601 : 1501,                                              // Hrothgar
-            8 => isFemale ? 1801 : 1701,                                              // Viera
-            _ => isFemale ? 201 : 101,
-        };
-        return $"c{baseId:D4}";
-    }
-
-    private CachedFaceAsset? PreloadCachedFaceAsset(OriginalFacialMeta meta)
-    {
-        if (string.IsNullOrWhiteSpace(meta.OriginalFacePapPath) || string.IsNullOrWhiteSpace(meta.OriginalFaceSklbPath))
-            return null;
-
-        var cacheKey = $"{meta.OriginalFacePapPath}|{meta.OriginalFaceSklbPath}";
-        lock (_animSyncLock)
-        {
-            if (_faceAssetCache.TryGetValue(cacheKey, out var cached))
-                return cached;
-        }
-
-        if (Environment.CurrentManagedThreadId != _mainThreadId)
-            return null;
-
-        CachedFaceAsset? loaded = null;
-        try
-        {
-            var papBytes = ReadGameOrPenumbraBytes(meta.OriginalFacePapPath);
-            var sklbBytes = ReadGameOrPenumbraBytes(meta.OriginalFaceSklbPath);
-
-            if (papBytes is { Length: > 0 } && sklbBytes is { Length: > 0 })
-            {
-                var parsedPap = HavokBinaryReader.ParsePap(papBytes, decodeAnimations: true);
-                var parsedSklb = HavokBinaryReader.ParseSklb(sklbBytes);
-                if (parsedPap is not null && parsedSklb is not null && parsedPap.Animations.Count > 0 && parsedSklb.BoneNames.Length > 0)
-                {
-                    var asset = new CachedFaceAsset
-                    {
-                        Pap = parsedPap,
-                        Sklb = parsedSklb,
-                    };
-
-                    foreach (var anim in parsedPap.Animations)
-                    {
-                        if (!string.IsNullOrWhiteSpace(anim.Name))
-                            asset.AnimsByName.TryAdd(anim.Name, anim);
-
-                        if (asset.BlinkAnim is null &&
-                            (string.Equals(anim.Name, "blnk", StringComparison.OrdinalIgnoreCase) ||
-                             anim.Name.Contains("blnk", StringComparison.OrdinalIgnoreCase) ||
-                             anim.Name.Contains("blink", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            asset.BlinkAnim = anim;
-                        }
-
-                        if (asset.IdleAnim is null &&
-                            (string.Equals(anim.Name, "idle", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(anim.Name, "normal", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            asset.IdleAnim = anim;
-                        }
-                    }
-
-                    loaded = asset;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Debug($"Failed caching original face assets for '{meta.OriginalFacePapPath}': {ex.Message}");
-        }
-
-        lock (_animSyncLock)
-        {
-            if (_faceAssetCache.Count > 64)
-                _faceAssetCache.Clear();
-            _faceAssetCache[cacheKey] = loaded;
-        }
-
-        return loaded;
-    }
-
-    private byte[]? ReadGameOrPenumbraBytes(string gamePath)
-    {
-        var resolved = ResolvePenumbraPath(gamePath);
-        if (!string.IsNullOrWhiteSpace(resolved) &&
-            !string.Equals(resolved, gamePath, StringComparison.OrdinalIgnoreCase) &&
-            File.Exists(resolved))
-        {
-            return File.ReadAllBytes(resolved);
-        }
-
-        if (_dataManager.FileExists(gamePath))
-            return _dataManager.GetFile(gamePath)?.Data;
-
-        return null;
-    }
-
-    private unsafe void LayerOriginalFacialAnimationAdditive(
-        Skeleton* skel,
-        nint ownerCbPtr,
-        OriginalFacialMeta meta)
-    {
-        if (skel == null || skel->PartialSkeletons == null || skel->PartialSkeletonCount <= 0)
-            return;
-
-        CachedFaceAsset? asset;
-        var cacheKey = $"{meta.OriginalFacePapPath}|{meta.OriginalFaceSklbPath}";
-        lock (_animSyncLock)
-        {
-            if (!_faceAssetCache.TryGetValue(cacheKey, out asset))
-                return;
-        }
-
-        if (asset is null)
-            return;
-
-        // Apply onto face partial skeleton (index 1 if present, else 0)
-        var partialIdx = skel->PartialSkeletonCount > 1 ? 1 : 0;
-        var partial = &skel->PartialSkeletons[partialIdx];
-        var pose = partial->GetHavokPose(0);
-        if (pose == null || pose->Skeleton == null || pose->LocalPose.Length <= 0)
-            return;
-
-        var targetSkel = pose->Skeleton;
-        var targetCount = Math.Min(pose->LocalPose.Length, targetSkel->Bones.Length);
-        var tgtByName = new Dictionary<string, int>(targetCount, StringComparer.OrdinalIgnoreCase);
-        for (var i = 0; i < targetCount; i++)
-        {
-            var bn = targetSkel->Bones[i].Name.String;
-            if (!string.IsNullOrWhiteSpace(bn))
-                tgtByName.TryAdd(bn, i);
-        }
-
-        // Determine if an active facial clip (or idle/blink) should be layered additively
-        var appliedAny = false;
-        var nowSec = Environment.TickCount64 * 0.001;
-
-        // 1. Check active facial controllers on PartialSkeleton[1] to layer missing/aliased facial bones
-        //    from original face.pap without fighting Human facial expressions that already match by name.
-        foreach (var acPtr in partial->AnimationControllers)
-        {
-            var ac = acPtr.Value;
-            if (ac == null || ac->HavokAnimationControl == null || ac->PapResourceHandle == null)
-                continue;
-
-            var ctrl = ac->HavokAnimationControl;
-            var w = Math.Clamp(ctrl->Weight, 0f, 1f);
-            if (w <= 0.01f)
-                continue;
-
-            var papHandle = ac->PapResourceHandle;
-            var origSkelName = ctrl->Binding.ptr != null ? ctrl->Binding.ptr->OriginalSkeletonName.String : null;
-            var animIdx = ac->HavokAnimatedSkeletonIndex;
-            string? clipName = null;
-            if (papHandle->Animations.Length == 1)
-            {
-                clipName = papHandle->Animations[0].Name.ToString();
-            }
-            else if (!string.IsNullOrEmpty(origSkelName))
-            {
-                foreach (var pa in papHandle->Animations)
-                {
-                    var n = pa.Name.ToString();
-                    if (!string.IsNullOrEmpty(n) && asset.AnimsByName.ContainsKey(n))
-                    {
-                        clipName = n;
-                        break;
-                    }
-                }
-            }
-            if (string.IsNullOrEmpty(clipName) && animIdx < papHandle->Animations.Length)
-                clipName = papHandle->Animations[animIdx].Name.ToString();
-
-            HavokBinaryReader.ParsedPapAnimationEntry? matchedAnim = null;
-            if (!string.IsNullOrWhiteSpace(clipName))
-                asset.AnimsByName.TryGetValue(clipName, out matchedAnim);
-
-            matchedAnim ??= asset.IdleAnim;
-            if (matchedAnim is null || matchedAnim.DecodedTrack is null)
-                continue;
-
-            var clipTime = matchedAnim.Duration > 0.001f
-                ? ctrl->LocalTime % matchedAnim.Duration
-                : 0f;
-            if (clipTime < 0f) clipTime = 0f;
-
-            // Only inject missing/aliased bones or ear bones when layering on top of existing Human expressions
-            if (ApplyAdditiveClipDeltaToPose(pose, tgtByName, asset.Sklb, matchedAnim, clipTime, w * 0.85f, onlyEyelidsAndAliases: false, skipDirectNameMatches: true))
-                appliedAny = true;
-        }
-
-        // 2. Natural periodic blinking ("blnk") from original face.pap overlaid cleanly on eyelids (additively, never overwriting expressions)
-        if (meta.ForceAdditiveBlink && asset.BlinkAnim is { DecodedTrack: not null } blinkAnim && blinkAnim.Duration > 0.05f)
-        {
-            var phase = (Math.Abs(ownerCbPtr.ToInt64() % 97) * 0.043);
-            var cycleLen = Math.Max(3.6, blinkAnim.Duration + 3.2);
-            var tInCycle = (nowSec + phase) % cycleLen;
-            if (tInCycle < blinkAnim.Duration)
-            {
-                if (ApplyAdditiveClipDeltaToPose(pose, tgtByName, asset.Sklb, blinkAnim, (float)tInCycle, 1.0f, onlyEyelidsAndAliases: true, skipDirectNameMatches: false))
-                    appliedAny = true;
-            }
-        }
-
-        if (appliedAny)
-        {
-            pose->LocalInSync = 1;
-            pose->ModelInSync = 0;
-        }
-    }
-
-    private static unsafe bool ApplyAdditiveClipDeltaToPose(
-        hkaPose* pose,
-        Dictionary<string, int> tgtByName,
-        HavokBinaryReader.ParsedSklbData origSklb,
-        HavokBinaryReader.ParsedPapAnimationEntry anim,
-        float timeSeconds,
-        float weight,
-        bool onlyEyelidsAndAliases,
-        bool skipDirectNameMatches)
-    {
-        if (anim.DecodedTrack is null || weight <= 0.001f)
-            return false;
-
-        var anyApplied = false;
-        var tracks = anim.TransformTrackToBoneIndices;
-        var refTrans = origSklb.RefTranslations;
-        var refRots = origSklb.RefRotations;
-
-        for (var t = 0; t < tracks.Length; t++)
-        {
-            var origBoneIdx = tracks[t];
-            if (origBoneIdx < 0 || origBoneIdx >= origSklb.BoneNames.Length)
-                continue;
-
-            var origBoneName = origSklb.BoneNames[origBoneIdx];
-            if (string.IsNullOrWhiteSpace(origBoneName))
-                continue;
-
-            if (onlyEyelidsAndAliases &&
-                !origBoneName.Contains("mab", StringComparison.OrdinalIgnoreCase) &&
-                !origBoneName.Contains("eye", StringComparison.OrdinalIgnoreCase) &&
-                !origBoneName.Contains("hitomi", StringComparison.OrdinalIgnoreCase) &&
-                !origBoneName.Contains("mimi", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (!origBoneName.StartsWith("j_f_", StringComparison.OrdinalIgnoreCase) &&
-                !origBoneName.StartsWith("j_mimi", StringComparison.OrdinalIgnoreCase) &&
-                !origBoneName.StartsWith("j_ex_mimi", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var tgtBoneIdx = -1;
-            var directMatch = tgtByName.TryGetValue(origBoneName, out tgtBoneIdx);
-            if (directMatch && skipDirectNameMatches &&
-                !origBoneName.Contains("mimi", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (!directMatch)
-            {
-                if (BodyModPacks.FacialBoneAliases.TryGetValue(origBoneName, out var aliases))
-                {
-                    foreach (var alias in aliases)
-                    {
-                        if (tgtByName.TryGetValue(alias, out tgtBoneIdx))
-                            break;
-                    }
-                }
-            }
-
-            if (tgtBoneIdx < 0 || tgtBoneIdx >= pose->LocalPose.Length)
-                continue;
-
-            var (sampleTrans, sampleRot, _) = anim.DecodedTrack.SampleTrack(t, timeSeconds);
-            var origRefTr = origBoneIdx < refTrans.Length ? refTrans[origBoneIdx] : Vector3.Zero;
-            var origRefRot = origBoneIdx < refRots.Length ? refRots[origBoneIdx] : Quaternion.Identity;
-
-            var deltaTrans = sampleTrans - origRefTr;
-            var deltaRot = Quaternion.Normalize(Quaternion.Conjugate(origRefRot) * sampleRot);
-            if (deltaRot.W < 0f)
-                deltaRot = -deltaRot;
-
-            // Clamp abnormal deltas so malformed custom PAP tracks never distort faces
-            if (!float.IsFinite(deltaTrans.X) || !float.IsFinite(deltaTrans.Y) || !float.IsFinite(deltaTrans.Z) ||
-                deltaTrans.LengthSquared() > 0.04f)
-            {
-                deltaTrans = Vector3.Zero;
-            }
-
-            var rotSmall = MathF.Abs(deltaRot.W) > 0.99999f;
-            if (deltaTrans.LengthSquared() < 1e-8f && rotSmall)
-                continue;
-
-            var local = pose->LocalPose[tgtBoneIdx];
-            if (deltaTrans.LengthSquared() >= 1e-8f)
-            {
-                local.Translation = new hkVector4f
-                {
-                    X = local.Translation.X + deltaTrans.X * weight,
-                    Y = local.Translation.Y + deltaTrans.Y * weight,
-                    Z = local.Translation.Z + deltaTrans.Z * weight,
-                    W = local.Translation.W,
-                };
-            }
-
-            if (!rotSmall && IsFiniteQuat(deltaRot))
-            {
-                var qCur = new Quaternion(local.Rotation.X, local.Rotation.Y, local.Rotation.Z, local.Rotation.W);
-                qCur = qCur.LengthSquared() < 0.0001f || !IsFiniteQuat(qCur)
-                    ? Quaternion.Identity
-                    : Quaternion.Normalize(qCur);
-
-                var qDeltaWeighted = weight < 0.999f
-                    ? Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, deltaRot, weight))
-                    : deltaRot;
-
-                var qOut = Quaternion.Normalize(qCur * qDeltaWeighted);
-                if (IsFiniteQuat(qOut))
-                {
-                    local.Rotation = new hkQuaternionf
-                    {
-                        X = qOut.X,
-                        Y = qOut.Y,
-                        Z = qOut.Z,
-                        W = qOut.W,
-                    };
-                }
-            }
-
-            pose->LocalPose[tgtBoneIdx] = local;
-            anyApplied = true;
-        }
-
-        return anyApplied;
-    }
-
     public void Dispose()
     {
         _glamourerDesignWatcher?.Dispose();
@@ -5599,10 +4956,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         lock (_animSyncLock)
         {
             _convertedActorsByDrawObj.Clear();
-            _facialLayerByDrawObj.Clear();
             _listenerToActorPartial.Clear();
             _listenersByDrawObj.Clear();
-            _faceAssetCache.Clear();
             _papRouteCache.Clear();
             _tmbRouteCache.Clear();
             _sklbSnapshotCache.Clear();

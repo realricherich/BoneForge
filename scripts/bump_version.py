@@ -2,10 +2,10 @@
 """
 BoneForge automatic semantic-commit versioner & release packer.
 
-Format: MAJOR.PART2.PART3.COMMITS (starting at 1.0.0.0)
-- 4th part (back): total non-release commit count on the branch.
-- 2nd part: +1 for medium changes taking 10-15 minutes.
-- 3rd part: +1 for larger changes taking 15-20+ minutes.
+Format: MAJOR.PART2.PART3.PART4 (starting at 1.0.0.0)
+- 4th part (back): +1 per non-release commit since the last release/reset.
+- 2nd part: +1 for medium changes taking 10-15 minutes (resets 3rd & 4th parts to 0).
+- 3rd part: +1 for larger changes taking 15-20+ minutes (resets 4th part to 0).
 """
 
 from __future__ import annotations
@@ -120,16 +120,28 @@ def detect_effort_bump() -> tuple[int, int]:
 
 def compute_next_version() -> tuple[str, bool]:
     major, part2, part3, current_rev = read_current_version()
-    commit_count_str = run_git(
-        ["rev-list", "--count", "--grep=^chore(release):", "--invert-grep", "HEAD"]
-    )
-    commit_count = int(commit_count_str)
 
-    if commit_count <= current_rev:
+    try:
+        last_rel_sha = run_git(["log", "--grep=^chore(release):", "-n", "1", "--format=%H"])
+    except subprocess.CalledProcessError:
+        last_rel_sha = ""
+
+    rev_range = f"{last_rel_sha}..HEAD" if last_rel_sha else "HEAD"
+    commit_count_str = run_git(
+        ["rev-list", "--count", "--grep=^chore(release):", "--invert-grep", rev_range]
+    )
+    new_commits = int(commit_count_str)
+
+    if new_commits <= 0:
         return (f"{major}.{part2}.{part3}.{current_rev}", False)
 
     add2, add3 = detect_effort_bump()
-    new_ver = f"{major}.{part2 + add2}.{part3 + add3}.{commit_count}"
+    if add2 > 0:
+        new_ver = f"{major}.{part2 + add2}.0.0"
+    elif add3 > 0:
+        new_ver = f"{major}.{part2}.{part3 + add3}.0"
+    else:
+        new_ver = f"{major}.{part2}.{part3}.{current_rev + new_commits}"
     return (new_ver, True)
 
 
