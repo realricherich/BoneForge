@@ -19,7 +19,19 @@ public static class HavokBinaryReader
         Quaternion[] RefModelRotations,
         Dictionary<string, int> IndexByName,
         List<string> StructuralErrors,
-        List<string> StructuralWarnings);
+        List<string> StructuralWarnings,
+        int HavokPointerSize = 8);
+
+    public readonly record struct PapHeaderInfo(
+        bool IsPap,
+        int Version,
+        short AnimationCount,
+        short ModelId,
+        byte ModelType,
+        byte Variant,
+        uint InfoOffset,
+        uint HavokPosition,
+        uint FooterPosition);
 
     public sealed record ParsedPapAnimationEntry(
         string Name,
@@ -37,7 +49,10 @@ public static class HavokBinaryReader
         int HavokPointerSize,
         List<ParsedSklbData> EmbeddedSkeletons,
         List<ParsedPapAnimationEntry> Animations,
-        List<string> ParseErrors);
+        List<string> ParseErrors,
+        byte PapModelType = 0,
+        short PapModelId = 0,
+        byte PapVariant = 0);
 
     public sealed class DecodedTransformTrack
     {
@@ -282,7 +297,36 @@ public static class HavokBinaryReader
             [], [], [], [], [], [],
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             ["Havok packfile contains no hkaSkeleton object."],
-            []);
+            [],
+            ctx.PointerSize);
+    }
+
+    public static PapHeaderInfo ReadPapHeader(byte[] bytes)
+    {
+        if (bytes.Length < 0x1A ||
+            bytes[0] != (byte)'p' ||
+            bytes[1] != (byte)'a' ||
+            bytes[2] != (byte)'p' ||
+            bytes[3] != (byte)' ')
+        {
+            return default;
+        }
+
+        // Standard FFXIV PAP header:
+        // +0x00 magic ("pap "), +0x04 version (int32),
+        // +0x08 numAnimations (int16), +0x0A modelId (int16),
+        // +0x0C modelType (byte: 0=Human,1=Monster,2=DemiHuman,3=Weapon), +0x0D variant (byte),
+        // +0x0E infoOffset (uint32), +0x12 havokPosition (uint32), +0x16 footerPosition (uint32)
+        return new PapHeaderInfo(
+            IsPap: true,
+            Version: BitConverter.ToInt32(bytes, 0x04),
+            AnimationCount: BitConverter.ToInt16(bytes, 0x08),
+            ModelId: BitConverter.ToInt16(bytes, 0x0A),
+            ModelType: bytes[0x0C],
+            Variant: bytes[0x0D],
+            InfoOffset: BitConverter.ToUInt32(bytes, 0x0E),
+            HavokPosition: BitConverter.ToUInt32(bytes, 0x12),
+            FooterPosition: BitConverter.ToUInt32(bytes, 0x16));
     }
 
     public static ParsedPapData? ParsePap(byte[] bytes, bool decodeAnimations = false)
@@ -295,22 +339,18 @@ public static class HavokBinaryReader
         }
 
         var animNames = new List<(string Name, ushort HavokIdx)>();
+        var header = ReadPapHeader(bytes);
         int hkxOff;
 
-        // Check standard FFXIV PAP header: "pap " (0x20706170)
-        if (bytes[0] == (byte)'p' && bytes[1] == (byte)'a' && bytes[2] == (byte)'p' && bytes[3] == (byte)' ')
+        if (header.IsPap)
         {
-            var animCount = BitConverter.ToInt16(bytes, 0x06);
-            var infoOffset = BitConverter.ToUInt32(bytes, 0x0A);
-            var havokPosition = BitConverter.ToUInt32(bytes, 0x0E);
+            if (header.AnimationCount <= 0 || header.AnimationCount > 4096)
+                parseErrors.Add($"Suspicious animation entry count in PAP header: {header.AnimationCount}.");
 
-            if (animCount < 0 || animCount > 4096)
-                parseErrors.Add($"Suspicious animation entry count in PAP header: {animCount}.");
-
-            for (var i = 0; i < Math.Clamp((int)animCount, 0, 2048); i++)
+            for (var i = 0; i < Math.Clamp((int)header.AnimationCount, 0, 2048); i++)
             {
-                var entryOff = (int)infoOffset + i * 40;
-                if (entryOff + 40 > bytes.Length)
+                var entryOff = (int)header.InfoOffset + i * 40;
+                if (entryOff < 0 || entryOff + 40 > bytes.Length)
                 {
                     parseErrors.Add($"PAP animation header entry {i} extends beyond file length.");
                     break;
@@ -321,8 +361,8 @@ public static class HavokBinaryReader
                 animNames.Add((rawName, havokIdx));
             }
 
-            hkxOff = havokPosition < bytes.Length
-                ? FindHavokMagicOffset(bytes, startOffset: (int)havokPosition, maxScan: Math.Min(bytes.Length, (int)havokPosition + 64))
+            hkxOff = header.HavokPosition < bytes.Length
+                ? FindHavokMagicOffset(bytes, startOffset: (int)header.HavokPosition, maxScan: Math.Min(bytes.Length, (int)header.HavokPosition + 64))
                 : -1;
             if (hkxOff < 0)
                 hkxOff = FindHavokMagicOffset(bytes, maxScan: Math.Min(bytes.Length - 64, 0x20000));
@@ -335,19 +375,19 @@ public static class HavokBinaryReader
         if (hkxOff < 0)
         {
             parseErrors.Add("No Havok packfile signature (0x57E0E057 0x10C0C010) found in PAP.");
-            return new ParsedPapData(8, [], [], parseErrors);
+            return new ParsedPapData(8, [], [], parseErrors, header.ModelType, header.ModelId, header.Variant);
         }
 
         var ctx = ParsePackfile(bytes, hkxOff);
         if (ctx is null)
         {
             parseErrors.Add("Failed to parse Havok packfile sections/fixups.");
-            return new ParsedPapData(8, [], [], parseErrors);
+            return new ParsedPapData(8, [], [], parseErrors, header.ModelType, header.ModelId, header.Variant);
         }
 
         var skeletons = ExtractSkeletons(ctx, validate: false);
         var entries = ExtractPapBindingsAndAnimations(ctx, animNames, decodeAnimations, parseErrors);
-        return new ParsedPapData(ctx.PointerSize, skeletons, entries, parseErrors);
+        return new ParsedPapData(ctx.PointerSize, skeletons, entries, parseErrors, header.ModelType, header.ModelId, header.Variant);
     }
 
     private static int FindHavokMagicOffset(byte[] bytes, int startOffset = 0, int maxScan = int.MaxValue)
@@ -586,6 +626,12 @@ public static class HavokBinaryReader
                             BitConverter.ToSingle(ctx.Data, absRp + 32),
                             BitConverter.ToSingle(ctx.Data, absRp + 36),
                             BitConverter.ToSingle(ctx.Data, absRp + 40));
+
+                        if (validate && (!float.IsFinite(tr.X) || !float.IsFinite(tr.Y) || !float.IsFinite(tr.Z) ||
+                                         !float.IsFinite(sc.X) || !float.IsFinite(sc.Y) || !float.IsFinite(sc.Z)))
+                        {
+                            errors.Add($"Bone '{names[i]}' [{i}] has non-finite ReferencePose values.");
+                        }
                     }
                 }
                 refTrans[i] = tr;
@@ -595,6 +641,8 @@ public static class HavokBinaryReader
 
             if (validate && parentsLen != boneCount)
                 warnings.Add($"ParentIndices length ({parentsLen}) differs from Bones length ({boneCount}).");
+            if (validate && refPoseLen != boneCount)
+                errors.Add($"ReferencePose length ({refPoseLen}) differs from Bones length ({boneCount}).");
 
             var state = new byte[boneCount];
             Quaternion EvalModelRot(int idx)
@@ -628,7 +676,8 @@ public static class HavokBinaryReader
                 refModelRots,
                 indexByName,
                 errors,
-                warnings));
+                warnings,
+                ctx.PointerSize));
         }
 
         return results;
