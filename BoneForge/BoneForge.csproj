@@ -13,7 +13,7 @@
     <Author>richerich</Author>
     <Name>BoneForge</Name>
     <InternalName>BoneForge</InternalName>
-    <Version>1.1.3.1</Version>
+    <Version>1.1.4.0</Version>
     <Punchline>Model Viewer, Body Mod Smallclothes Injection &amp; Glamourer NPC Overrides for Dalamud.</Punchline>
     <Description>Interactive FFXIV Model Viewer and runtime Body Mod / Human skeleton injector for bosses, Demi-Humans, and story NPCs across all expansions, with auto-populated Glamourer NPC profiles, native/human animation datapath preservation, smallclothes gear/skin previews, and Penumbra/Glamourer IPC. Author: richerich.</Description>
     <DalamudApiLevel>15</DalamudApiLevel>
