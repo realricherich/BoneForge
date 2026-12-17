@@ -464,6 +464,7 @@ public static class SkinnedPreviewMesh
             ? MathF.Max(0.4f, model.BoundsMax.Y - model.BoundsMin.Y)
             : 1.72f;
         var heightRatio = modelHeight / 1.72f;
+        var relOffsetScale = model is not null ? Math.Clamp(heightRatio, 0.72f, 1.25f) : 1f;
         var visitingSnap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         Vector3 ResolveSnapshotWorld(string name, int depth = 0)
@@ -483,8 +484,18 @@ public static class SkinnedPreviewMesh
                         : b.ParentName;
                     if (!parentByName.ContainsKey(name))
                         parentByName[name] = pName;
+
+                    if (b.ModelPosition.HasValue)
+                    {
+                        restWorld[name] = b.ModelPosition.Value;
+                        return b.ModelPosition.Value;
+                    }
+
                     var pw = !string.IsNullOrEmpty(pName) ? ResolveSnapshotWorld(pName, depth + 1) : Vector3.Zero;
-                    var pos = pw + b.LocalTranslation * (model is not null && !b.IsInjected ? heightRatio : 1f);
+                    var offsetScale = model is null
+                        ? 1f
+                        : (b.IsInjected ? relOffsetScale : heightRatio);
+                    var pos = pw + b.LocalTranslation * offsetScale;
                     restWorld[name] = pos;
                     return pos;
                 }
@@ -529,7 +540,7 @@ public static class SkinnedPreviewMesh
                     pName = "n_root";
                 parentByName[r.BoneName] = pName;
                 var pPos = ResolveSnapshotWorld(pName);
-                restWorld[r.BoneName] = pPos + r.ReferenceTranslation * heightRatio;
+                restWorld[r.BoneName] = pPos + r.ReferenceTranslation * relOffsetScale;
             }
         }
 

@@ -18,7 +18,8 @@ public sealed record NativeBoneInfo(
     short ParentIndex,
     string ParentName,
     Vector3 LocalTranslation,
-    bool IsInjected);
+    bool IsInjected,
+    Vector3? ModelPosition = null);
 
 public sealed record ActorSkeletonSnapshot(
     uint ObjectIndex,
@@ -136,7 +137,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             short parentIdx = -1;
             if (!string.IsNullOrEmpty(parentName) && indexByName.TryGetValue(parentName, out var resolvedIdx))
                 parentIdx = (short)resolvedIdx;
-            else if (i > 0)
+            else if (i > 0 && string.IsNullOrEmpty(parentName))
             {
                 parentName = "n_root";
                 parentIdx = indexByName.TryGetValue("n_root", out var rootIdx) ? (short)rootIdx : (short)0;
@@ -224,6 +225,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         var bones = new List<NativeBoneInfo>();
         var partialCount = skeleton->PartialSkeletonCount;
+        var worldMatricesByName = new Dictionary<string, Matrix4x4>(StringComparer.OrdinalIgnoreCase);
 
         for (var p = 0; p < partialCount; p++)
         {
@@ -235,6 +237,86 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             var hkaSkel = pose->Skeleton;
             var boneCount = hkaSkel->Bones.Length;
             var localPose = pose->LocalPose;
+            var modelPose = pose->ModelPose;
+            var refPose = hkaSkel->ReferencePose;
+            var useRefPose = refPose.Length >= boneCount && boneCount > 0;
+
+            var worldMats = new Matrix4x4[boneCount];
+            var computed = new byte[boneCount]; // 0 = unvisited, 1 = visiting, 2 = done
+
+            Matrix4x4 EvalBindWorld(int idx)
+            {
+                if (idx < 0 || idx >= boneCount)
+                    return Matrix4x4.Identity;
+                if (computed[idx] == 2)
+                    return worldMats[idx];
+                if (computed[idx] == 1)
+                    return Matrix4x4.Identity;
+                computed[idx] = 1;
+
+                var bn = hkaSkel->Bones[idx].Name.String;
+                var pIdx = idx < hkaSkel->ParentIndices.Length ? hkaSkel->ParentIndices[idx] : (short)-1;
+
+                // Shared partial-skeleton root (e.g. j_kao on Face/Hair PartialSkeleton[1]/[2])
+                // inherits the full parent skeleton matrix (both position & orientation) cleanly.
+                if ((pIdx < 0 || pIdx >= boneCount || pIdx == idx) &&
+                    !string.IsNullOrEmpty(bn) &&
+                    worldMatricesByName.TryGetValue(bn, out var sharedRootMat))
+                {
+                    worldMats[idx] = sharedRootMat;
+                    computed[idx] = 2;
+                    return sharedRootMat;
+                }
+
+                if (!useRefPose && idx < modelPose.Length)
+                {
+                    var mp = modelPose[idx];
+                    var matMp = QsTransformToMatrix(mp);
+                    if (p > 0 && pIdx < 0 && !string.IsNullOrEmpty(bn))
+                    {
+                        var canonParent = SkinnedPreviewMesh.InferCanonicalParent(bn);
+                        if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
+                            matMp *= anchor;
+                    }
+                    worldMats[idx] = matMp;
+                    computed[idx] = 2;
+                    return matMp;
+                }
+
+                var parentMat = Matrix4x4.Identity;
+                if (pIdx >= 0 && pIdx < boneCount && pIdx != idx)
+                {
+                    parentMat = EvalBindWorld(pIdx);
+                }
+                else if (p > 0 && !string.IsNullOrEmpty(bn))
+                {
+                    var canonParent = SkinnedPreviewMesh.InferCanonicalParent(bn);
+                    if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
+                        parentMat = anchor;
+                }
+
+                var src = useRefPose
+                    ? refPose[idx]
+                    : (idx < localPose.Length ? localPose[idx] : default);
+                var q = new Quaternion(src.Rotation.X, src.Rotation.Y, src.Rotation.Z, src.Rotation.W);
+                q = q.LengthSquared() < 0.0001f || !IsFinite(q) ? Quaternion.Identity : Quaternion.Normalize(q);
+                var sx = float.IsFinite(src.Scale.X) && MathF.Abs(src.Scale.X) > 0.0001f ? src.Scale.X : 1f;
+                var sy = float.IsFinite(src.Scale.Y) && MathF.Abs(src.Scale.Y) > 0.0001f ? src.Scale.Y : 1f;
+                var sz = float.IsFinite(src.Scale.Z) && MathF.Abs(src.Scale.Z) > 0.0001f ? src.Scale.Z : 1f;
+                var tx = float.IsFinite(src.Translation.X) ? src.Translation.X : 0f;
+                var ty = float.IsFinite(src.Translation.Y) ? src.Translation.Y : 0f;
+                var tz = float.IsFinite(src.Translation.Z) ? src.Translation.Z : 0f;
+
+                var localMat =
+                    Matrix4x4.CreateScale(sx, sy, sz) *
+                    Matrix4x4.CreateFromQuaternion(q) *
+                    Matrix4x4.CreateTranslation(tx, ty, tz);
+
+                var res = localMat * parentMat;
+                worldMats[idx] = res;
+                computed[idx] = 2;
+                return res;
+            }
 
             for (var i = 0; i < boneCount; i++)
             {
@@ -251,7 +333,12 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     localPos = new Vector3(t.X, t.Y, t.Z);
                 }
 
-                bones.Add(new NativeBoneInfo(p, i, name, parentIdx, parentName, localPos, false));
+                var modelMat = EvalBindWorld(i);
+                if (!string.IsNullOrWhiteSpace(name))
+                    worldMatricesByName.TryAdd(name, modelMat);
+
+                var modelPos = IsFinite(modelMat.Translation) ? modelMat.Translation : (Vector3?)null;
+                bones.Add(new NativeBoneInfo(p, i, name, parentIdx, parentName, localPos, false, modelPos));
             }
         }
 

@@ -435,11 +435,15 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
             var projectedBones = new List<(NativeBoneInfo Bone, Vector2 Screen, float Depth, bool IsSelected)>();
+            var seenProjected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var bone in snapshot.Bones)
             {
                 if (!bone.IsInjected && !_showNativeBones)
                     continue;
                 if (!slot.WorldBones.TryGetValue(bone.Name, out var wp))
+                    continue;
+                if (!seenProjected.Add(bone.Name))
                     continue;
 
                 var proj = ProjectToCanvas(wp, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
@@ -448,10 +452,66 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                 projectedBones.Add((bone, proj.Screen, proj.Depth, isSel));
             }
 
+            // Also project full native skeletal joints loaded from .sklb / .mdl that catalog summaries omit (e.g. arms, hands, legs, feet)
+            if (_showNativeBones && activeModel is not null)
+            {
+                foreach (var bn in activeModel.RestBoneWorldPositions.Keys)
+                {
+                    if (seenProjected.Contains(bn))
+                        continue;
+                    if (bn.Equals("n_throw", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Equals("b_throw", StringComparison.OrdinalIgnoreCase) ||
+                        bn.Equals("n_offset", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!slot.WorldBones.TryGetValue(bn, out var wp))
+                        continue;
+                    if (!seenProjected.Add(bn))
+                        continue;
+
+                    var modelParent = activeModel.BoneParents.TryGetValue(bn, out var mp) && !string.IsNullOrWhiteSpace(mp)
+                        ? mp
+                        : SkinnedPreviewMesh.InferCanonicalParent(bn) ?? string.Empty;
+                    var synthBone = new NativeBoneInfo(0, -1, bn, -1, modelParent, Vector3.Zero, false, wp);
+                    var proj = ProjectToCanvas(wp, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
+                    var isSel = !string.IsNullOrEmpty(selectedBoneName) &&
+                                string.Equals(bn, selectedBoneName, StringComparison.OrdinalIgnoreCase);
+                    projectedBones.Add((synthBone, proj.Screen, proj.Depth, isSel));
+                }
+            }
+
             foreach (var item in projectedBones)
             {
-                if (string.IsNullOrEmpty(item.Bone.ParentName) || !slot.WorldBones.TryGetValue(item.Bone.ParentName, out var pw))
+                var parentName = item.Bone.ParentName;
+                if ((string.IsNullOrEmpty(parentName) ||
+                     string.Equals(parentName, "n_root", StringComparison.OrdinalIgnoreCase)) &&
+                    !string.Equals(item.Bone.Name, "n_hara", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(item.Bone.Name, "n_throw", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (activeModel is not null &&
+                        activeModel.BoneParents.TryGetValue(item.Bone.Name, out var modelParent) &&
+                        !string.IsNullOrWhiteSpace(modelParent) &&
+                        !string.Equals(modelParent, item.Bone.Name, StringComparison.OrdinalIgnoreCase) &&
+                        slot.WorldBones.ContainsKey(modelParent))
+                    {
+                        parentName = modelParent;
+                    }
+                    else
+                    {
+                        var inferredParent = SkinnedPreviewMesh.InferCanonicalParent(item.Bone.Name);
+                        if (!string.IsNullOrWhiteSpace(inferredParent) &&
+                            !string.Equals(inferredParent, item.Bone.Name, StringComparison.OrdinalIgnoreCase) &&
+                            slot.WorldBones.ContainsKey(inferredParent))
+                        {
+                            parentName = inferredParent;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(parentName) ||
+                    string.Equals(parentName, item.Bone.Name, StringComparison.OrdinalIgnoreCase) ||
+                    !slot.WorldBones.TryGetValue(parentName, out var pw))
                     continue;
+
                 var pp = ProjectToCanvas(pw, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
                 var isSyncedLink = syncedChildBones.Contains(item.Bone.Name) ||
                                    (item.IsSelected && syncedChildBones.Count > 0);
