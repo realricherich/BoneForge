@@ -405,7 +405,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var glamBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : "c0201");
-            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restBoneWorld), glamBase, objectIdx, EnsureBone))
+            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restBoneWorld), glamBase, objectIdx, EnsureBone, restBoneWorld, boneParents))
                 bodyModAppliedLabel += $" + Glamourer: {glamourerProfile.ProfileName}";
         }
 
@@ -916,7 +916,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var glamBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : "c0201");
-            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restWorld), glamBase, -1, EnsureBone))
+            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restWorld), glamBase, -1, EnsureBone, restWorld, boneParents))
                 bodyModAppliedLabel += $" + Glamourer: {glamourerProfile.ProfileName}";
         }
 
@@ -1214,11 +1214,11 @@ public sealed unsafe partial class GameModelAssetLoader(
 
         var (skinR, skinG, skinB) = SampleExistingSkinToneRgb(submeshes);
         var skinTex = GenerateBodyModSkinTexture(skinR, skinG, skinB, BodyModProportionPreset.Gen3);
-        RetargetSubmeshesToSubjectLandmarks(added, lm);
+        var xform = RetargetSubmeshesToSubjectLandmarks(added, lm);
 
         if (restBoneWorld is not null && boneParents is not null)
         {
-            PopulateSklbRestBonesForPaths([], null, raceCode, restBoneWorld, boneParents, objectIdx, lm, overwriteExisting: false);
+            PopulateSklbRestBonesForPaths([], null, raceCode, restBoneWorld, boneParents, objectIdx, lm, overwriteExisting: true, exactTransform: xform);
         }
 
         foreach (var sec in added)
@@ -2978,6 +2978,26 @@ public sealed unsafe partial class GameModelAssetLoader(
         Vector3 TargetNeckCenter,
         float TargetShoulderHalfX);
 
+    private readonly record struct RetargetTransform(
+        float SrcGroundY,
+        float SrcSpanY,
+        float TargetGroundY,
+        float ScaleX,
+        float ScaleY,
+        float ScaleZ,
+        float NeckShiftX,
+        float NeckShiftZ)
+    {
+        public Vector3 Apply(Vector3 p)
+        {
+            var t = Math.Clamp((p.Y - SrcGroundY) / SrcSpanY, 0f, 1.15f);
+            return new Vector3(
+                p.X * ScaleX + NeckShiftX * t,
+                TargetGroundY + (p.Y - SrcGroundY) * ScaleY,
+                p.Z * ScaleZ + NeckShiftZ * t);
+        }
+    }
+
     private static bool IsAppendageOrWingMesh(SkinnedSubmesh sub)
     {
         var n = $"{sub.Name} {sub.MaterialName} {sub.DisplayPartTag}".ToLowerInvariant();
@@ -2994,6 +3014,9 @@ public sealed unsafe partial class GameModelAssetLoader(
         var faceMaxX = float.MinValue;
         var neckSum = Vector3.Zero;
         var neckCount = 0;
+
+        var headMinY = float.MaxValue;
+        var headMaxY = float.MinValue;
 
         var groundMinY = float.MaxValue;
         var hasShoeOrLower = false;
@@ -3012,6 +3035,14 @@ public sealed unsafe partial class GameModelAssetLoader(
                     if (v.Position.Y > faceMaxY) faceMaxY = v.Position.Y;
                     if (v.Position.X < faceMinX) faceMinX = v.Position.X;
                     if (v.Position.X > faceMaxX) faceMaxX = v.Position.X;
+                }
+            }
+            else if (sub.ClothSlot == ClothSlotKind.Head)
+            {
+                foreach (ref readonly var v in sub.Vertices.AsSpan())
+                {
+                    if (v.Position.Y < headMinY) headMinY = v.Position.Y;
+                    if (v.Position.Y > headMaxY) headMaxY = v.Position.Y;
                 }
             }
 
@@ -3060,10 +3091,16 @@ public sealed unsafe partial class GameModelAssetLoader(
             targetNeckCenter = neckCount > 0 ? neckSum / neckCount : new Vector3(0f, targetNeckY, 0f);
             targetNeckCenter.Y = targetNeckY;
         }
-        else if (restBoneWorld is not null && restBoneWorld.TryGetValue("j_kubi", out var kubiBone))
+        else if (restBoneWorld is not null && restBoneWorld.TryGetValue("j_kubi", out var kubiBone) && kubiBone.Y > targetGroundY + 0.35f)
         {
             targetNeckY = kubiBone.Y;
             targetNeckCenter = kubiBone;
+        }
+        else if (headMinY < headMaxY && headMinY > targetGroundY + 0.45f)
+        {
+            // Demihumans (e.g. Meteion) store head/circlet in Head slot without a separate Face mesh
+            targetNeckY = MathF.Max(targetGroundY + 0.45f, headMinY - 0.10f);
+            targetNeckCenter = new Vector3(0f, targetNeckY, 0f);
         }
         else
         {
@@ -3091,10 +3128,10 @@ public sealed unsafe partial class GameModelAssetLoader(
         return new SubjectLandmarks(targetGroundY, targetNeckY, targetNeckCenter, shoulderHalfX);
     }
 
-    private static void RetargetSubmeshesToSubjectLandmarks(List<SkinnedSubmesh> pieces, SubjectLandmarks lm)
+    private static RetargetTransform? RetargetSubmeshesToSubjectLandmarks(List<SkinnedSubmesh> pieces, SubjectLandmarks lm)
     {
         if (pieces.Count == 0)
-            return;
+            return null;
 
         var srcMinY = float.MaxValue;
         var srcMaxY = float.MinValue;
@@ -3116,7 +3153,7 @@ public sealed unsafe partial class GameModelAssetLoader(
         }
 
         if (srcMinY >= srcMaxY)
-            return;
+            return null;
 
         // If only a top/chest/gloves were imported (not down to feet), keep source ground baseline at 0
         var effSrcMinY = srcMinY < 0.35f ? srcMinY : 0f;
@@ -3161,19 +3198,16 @@ public sealed unsafe partial class GameModelAssetLoader(
         var neckShiftX = lm.TargetNeckCenter.X - srcNeckCenter.X * scaleX;
         var neckShiftZ = lm.TargetNeckCenter.Z - srcNeckCenter.Z * scaleZ;
 
+        var xform = new RetargetTransform(effSrcMinY, srcSpanY, lm.TargetGroundY, scaleX, scaleY, scaleZ, neckShiftX, neckShiftZ);
+
         foreach (var sub in pieces)
         {
             var verts = sub.Vertices;
             for (var vi = 0; vi < verts.Length; vi++)
-            {
-                var p = verts[vi].Position;
-                var t = Math.Clamp((p.Y - effSrcMinY) / srcSpanY, 0f, 1.15f);
-                verts[vi].Position = new Vector3(
-                    p.X * scaleX + neckShiftX * t,
-                    lm.TargetGroundY + (p.Y - effSrcMinY) * scaleY,
-                    p.Z * scaleZ + neckShiftZ * t);
-            }
+                verts[vi].Position = xform.Apply(verts[vi].Position);
         }
+
+        return xform;
     }
 
     private void DecodeImportedMdlBytesInto(
@@ -3377,7 +3411,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             return;
         }
 
-        RetargetSubmeshesToSubjectLandmarks(allToRetarget, subjectLandmarks);
+        var bodyXform = RetargetSubmeshesToSubjectLandmarks(allToRetarget, subjectLandmarks);
 
         // 6. Replace/overwrite old vanilla ClothSlotKind.Body submeshes (preserving optional Tail / Racial Ears)
         submeshes.RemoveAll(s => s.ClothSlot == ClothSlotKind.Body && s.DisplayPartTag is not ("Tail" or "Racial Ears"));
@@ -3451,8 +3485,8 @@ public sealed unsafe partial class GameModelAssetLoader(
         // 7. Automatically ensure Smallclothes (e0000) outfit any unequipped Torso/Hands/Legs/Feet slots
         AppendHumanSmallclothesSlots(submeshes, subjectLandmarks, baseCode, objectIdx, ensureBone);
 
-        // Preserve existing native bind-pose skeletal joints and supplement any missing Human/Body-Mod bones
-        // (such as breast, buttock, thigh, or limb helper bones) proportionally aligned to the subject's landmarks.
+        // Overwrite core Human structural bones with the retargeted Human base .sklb using the exact same
+        // transform applied to the Human body meshes, while keeping Demihuman-only appendage bones anchored cleanly.
         if (restBoneWorld is not null)
         {
             PopulateSklbRestBonesForPaths(
@@ -3463,7 +3497,8 @@ public sealed unsafe partial class GameModelAssetLoader(
                 boneParents ?? new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
                 objectIdx,
                 subjectLandmarks,
-                overwriteExisting: false);
+                overwriteExisting: true,
+                exactTransform: bodyXform);
         }
     }
 
@@ -3514,12 +3549,16 @@ public sealed unsafe partial class GameModelAssetLoader(
         SubjectLandmarks lm,
         string defaultHumanBase,
         int objectIdx,
-        Func<string, int> ensureBone)
+        Func<string, int> ensureBone,
+        Dictionary<string, Vector3>? restBoneWorld = null,
+        Dictionary<string, string?>? boneParents = null)
     {
         if (!PenumbraGlamourerIpc.TryDecodeGlamourerDesign(profile.DesignData, out var designObj, out _) || designObj is null)
             return false;
 
         var appliedAny = false;
+        var glamLoadedPaths = new List<string>();
+        RetargetTransform? glamBodyTransform = null;
         var raceCode = string.IsNullOrWhiteSpace(defaultHumanBase) ? "c0201" : defaultHumanBase[..Math.Min(5, defaultHumanBase.Length)].ToLowerInvariant();
         if (!raceCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
             raceCode = "c0201";
@@ -3553,7 +3592,11 @@ public sealed unsafe partial class GameModelAssetLoader(
                     var p = $"chara/human/{rc}/obj/face/f{faceId:D4}/model/{rc}f{faceId:D4}_fac.mdl";
                     if (!AssetExists(p, objectIdx)) continue;
                     LoadSingleCatalogMdlInto(newFace, new CandidateMdl(p, ClothSlotKind.Face, 1, $"Glamourer Face f{faceId:D4}"), objectIdx, ensureBone);
-                    if (newFace.Count > 0) break;
+                    if (newFace.Count > 0)
+                    {
+                        glamLoadedPaths.Add(p);
+                        break;
+                    }
                 }
                 if (newFace.Count > 0)
                 {
@@ -3572,7 +3615,11 @@ public sealed unsafe partial class GameModelAssetLoader(
                     var p = $"chara/human/{rc}/obj/hair/h{hairId:D4}/model/{rc}h{hairId:D4}_hir.mdl";
                     if (!AssetExists(p, objectIdx)) continue;
                     LoadSingleCatalogMdlInto(newHair, new CandidateMdl(p, ClothSlotKind.Hair, 1, $"Glamourer Hair h{hairId:D4}"), objectIdx, ensureBone);
-                    if (newHair.Count > 0) break;
+                    if (newHair.Count > 0)
+                    {
+                        glamLoadedPaths.Add(p);
+                        break;
+                    }
                 }
                 if (newHair.Count > 0)
                 {
@@ -3689,7 +3736,7 @@ public sealed unsafe partial class GameModelAssetLoader(
 
             if (glamPieces.Count > 0)
             {
-                RetargetSubmeshesToSubjectLandmarks(glamPieces, lm);
+                glamBodyTransform = RetargetSubmeshesToSubjectLandmarks(glamPieces, lm);
                 foreach (var sl in replacedSlots)
                 {
                     if (sl != ClothSlotKind.Accessories)
@@ -3698,6 +3745,20 @@ public sealed unsafe partial class GameModelAssetLoader(
                 submeshes.AddRange(glamPieces);
                 appliedAny = true;
             }
+        }
+
+        if (appliedAny && restBoneWorld is not null && boneParents is not null)
+        {
+            PopulateSklbRestBonesForPaths(
+                glamLoadedPaths,
+                null,
+                raceCode,
+                restBoneWorld,
+                boneParents,
+                objectIdx,
+                lm,
+                overwriteExisting: true,
+                exactTransform: glamBodyTransform);
         }
 
         return appliedAny;
@@ -5045,8 +5106,15 @@ public sealed unsafe partial class GameModelAssetLoader(
         Dictionary<string, string?> boneParents,
         int objectIdx = -1,
         SubjectLandmarks? retargetTo = null,
-        bool overwriteExisting = false)
+        bool overwriteExisting = false,
+        RetargetTransform? exactTransform = null)
     {
+        var oldRestWorld = overwriteExisting && restWorld.Count > 0
+            ? new Dictionary<string, Vector3>(restWorld, StringComparer.OrdinalIgnoreCase)
+            : null;
+        var updatedBones = overwriteExisting
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : null;
         var baseCandidates = new List<string>();
         var extraCandidates = new List<string>();
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -5282,7 +5350,11 @@ public sealed unsafe partial class GameModelAssetLoader(
                     continue;
 
                 var pos = localPositions[name];
-                if (retargetTo is not null)
+                if (exactTransform.HasValue)
+                {
+                    pos = exactTransform.Value.Apply(pos);
+                }
+                else if (retargetTo is not null)
                 {
                     var t = Math.Clamp((pos.Y - srcGroundY) / srcSpanY, 0f, 1.15f);
                     pos = new Vector3(
@@ -5292,9 +5364,14 @@ public sealed unsafe partial class GameModelAssetLoader(
                 }
 
                 if (overwriteExisting)
+                {
                     restWorld[name] = pos;
+                    updatedBones?.Add(name);
+                }
                 else
+                {
                     restWorld.TryAdd(name, pos);
+                }
 
                 var pIdx = i < sklb.ParentIndices.Length ? sklb.ParentIndices[i] : (short)-1;
                 var pName = pIdx >= 0 && pIdx < boneCount && pIdx != i
@@ -5324,6 +5401,32 @@ public sealed unsafe partial class GameModelAssetLoader(
 
         foreach (var path in extraCandidates)
             ProcessSklbCandidate(path, false);
+
+        // When translating a Demihuman skeleton to a Human rig, keep Demihuman-only appendage bones
+        // (wings, feathers, ears, skirts) anchored cleanly onto their updated Human parent joints.
+        if (overwriteExisting && oldRestWorld is not null && updatedBones is { Count: > 0 })
+        {
+            foreach (var kv in oldRestWorld)
+            {
+                var bn = kv.Key;
+                if (updatedBones.Contains(bn))
+                    continue;
+
+                var cur = boneParents.TryGetValue(bn, out var p) ? p : InferBoneParentFromName(bn);
+                var guard = 0;
+                while (!string.IsNullOrWhiteSpace(cur) && guard++ < 24)
+                {
+                    if (updatedBones.Contains(cur) &&
+                        oldRestWorld.TryGetValue(cur, out var oldAnchor) &&
+                        restWorld.TryGetValue(cur, out var newAnchor))
+                    {
+                        restWorld[bn] = kv.Value + (newAnchor - oldAnchor);
+                        break;
+                    }
+                    cur = boneParents.TryGetValue(cur, out var nextP) ? nextP : InferBoneParentFromName(cur);
+                }
+            }
+        }
     }
 
     private static void AccumulateFallbackBones(

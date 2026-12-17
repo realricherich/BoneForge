@@ -583,7 +583,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         string demiCodeOrAsset,
         string skeletonPath,
         string humanBaseCode = "c0201",
-        IReadOnlyDictionary<string, string>? extraModFiles = null)
+        IReadOnlyDictionary<string, string>? extraModFiles = null,
+        bool skipNativeDemihumanSklbSwap = false)
     {
         if (!IsPenumbraAvailable)
             return (false, "None", "Penumbra IPC unavailable.");
@@ -598,22 +599,28 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             var resolvedHumanSkp = ResolvePenumbraPath(targetHumanSkp, objectIndex);
             var swaps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            if (!string.IsNullOrWhiteSpace(skeletonPath))
+            // When the actor is converted to a true Human CharacterBase (ModelId = 0 via OnCreatingCharacterBase),
+            // FFXIV natively loads skl_{skelCode}b0001.sklb directly. Do NOT overwrite skl_dXXXXb0001.sklb in Penumbra,
+            // because doing so poisons FFXIV's hkaSkeletonMapper (making SkeletonA == Human) and breaks cutscene retargeting.
+            if (!skipNativeDemihumanSklbSwap)
             {
-                swaps[skeletonPath] = !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
-                var skpPath = skeletonPath.Replace("skl_", "skp_", StringComparison.OrdinalIgnoreCase)
-                                          .Replace(".sklb", ".skp", StringComparison.OrdinalIgnoreCase);
-                swaps[skpPath] = !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
-            }
+                if (!string.IsNullOrWhiteSpace(skeletonPath))
+                {
+                    swaps[skeletonPath] = !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
+                    var skpPath = skeletonPath.Replace("skl_", "skp_", StringComparison.OrdinalIgnoreCase)
+                                              .Replace(".sklb", ".skp", StringComparison.OrdinalIgnoreCase);
+                    swaps[skpPath] = !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
+                }
 
-            var dMatch = System.Text.RegularExpressions.Regex.Match(demiCodeOrAsset ?? string.Empty, @"d\d{4}", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (dMatch.Success)
-            {
-                var d = dMatch.Value.ToLowerInvariant();
-                swaps[$"chara/demihuman/{d}/skeleton/base/b0001/skl_{d}b0001.sklb"] =
-                    !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
-                swaps[$"chara/demihuman/{d}/skeleton/base/b0001/skp_{d}b0001.skp"] =
-                    !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
+                var dMatch = System.Text.RegularExpressions.Regex.Match(demiCodeOrAsset ?? string.Empty, @"d\d{4}", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (dMatch.Success)
+                {
+                    var d = dMatch.Value.ToLowerInvariant();
+                    swaps[$"chara/demihuman/{d}/skeleton/base/b0001/skl_{d}b0001.sklb"] =
+                        !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
+                    swaps[$"chara/demihuman/{d}/skeleton/base/b0001/skp_{d}b0001.skp"] =
+                        !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
+                }
             }
 
             if (extraModFiles is not null)
@@ -652,6 +659,24 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
             const int priority = 50;
             var modTag = $"BoneForge::HumanMode_{characterName}";
+
+            if (_appliedTempMods.TryGetValue(characterName, out var prevTemp))
+            {
+                try
+                {
+                    if (prevTemp.CollectionId != Guid.Empty)
+                        _penumbraRemoveTempMod.InvokeFunc(prevTemp.Tag, prevTemp.CollectionId, prevTemp.Priority);
+                    else
+                        _penumbraRemoveTempModAll.InvokeFunc(prevTemp.Tag, prevTemp.Priority);
+                }
+                catch { /* ignore stale removal */ }
+                _appliedTempMods.Remove(characterName);
+            }
+
+            if (swaps.Count == 0 && skipNativeDemihumanSklbSwap)
+            {
+                return (true, collName, $"Penumbra synced '{characterName}' as native Human ({humanBaseCode}) in '{collName}' (native Demihuman .sklb preserved for cutscene retargeting).");
+            }
 
             int rc;
             if (collId != Guid.Empty)
@@ -755,7 +780,14 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         IReadOnlyDictionary<string, string>? extraModFiles = null)
     {
         var (gOk, gMsg) = ApplyGlamourerHumanRaceSwap(objectIndex, characterName, humanRace, gender, humanBaseCode);
-        var (pOk, collName, pMsg) = ApplyPenumbraHumanSkeletonSwap(objectIndex, characterName, demiCodeOrAsset, skeletonPath, humanBaseCode, extraModFiles);
+        var (pOk, collName, pMsg) = ApplyPenumbraHumanSkeletonSwap(
+            objectIndex,
+            characterName,
+            demiCodeOrAsset,
+            skeletonPath,
+            humanBaseCode,
+            extraModFiles,
+            skipNativeDemihumanSklbSwap: gOk);
 
         var summary = pOk && gOk
             ? $"Penumbra & Glamourer synced: '{characterName}' is now recognized as Human ({humanBaseCode}) in collection '{collName}'."
@@ -3074,6 +3106,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                             var origName = animationBinding->OriginalSkeletonName.String ?? string.Empty;
                             var targetName = preSkel->Name.String ?? string.Empty;
                             var willSkipMapper = string.IsNullOrEmpty(origName) ||
+                                                 string.Equals(origName, "n_root", StringComparison.OrdinalIgnoreCase) ||
+                                                 string.Equals(origName, "Root", StringComparison.OrdinalIgnoreCase) ||
                                                  string.Equals(origName, targetName, StringComparison.OrdinalIgnoreCase);
 
                             if (willSkipMapper)
@@ -3841,6 +3875,9 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         if (boneCount <= 0)
             return;
 
+        if (pose->LocalInSync == 0 && pose->ModelInSync != 0)
+            pose->SyncLocalSpace();
+
         var targetCode = partial->SkeletonResourceHandle != null
             ? ExtractSklbFullCode(partial->SkeletonResourceHandle->FileName.ToString())
             : null;
@@ -3857,12 +3894,16 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         var maxNonResidentNonHumanWeight = 0f;
         SklbSkeletonSnapshot? dominantSnap = null;
         var dominantWeight = -1f;
-        var dominantHasMapper = false;
+        var dominantHasValidMapper = false;
 
         Span<float> boneHumanWeight = boneCount <= 512 ? stackalloc float[boneCount] : new float[boneCount];
         Span<float> boneNonHumanWeight = boneCount <= 512 ? stackalloc float[boneCount] : new float[boneCount];
+        Span<float> boneNonResHumanWeight = boneCount <= 512 ? stackalloc float[boneCount] : new float[boneCount];
+        Span<float> boneNonResNonHumanWeight = boneCount <= 512 ? stackalloc float[boneCount] : new float[boneCount];
         boneHumanWeight.Clear();
         boneNonHumanWeight.Clear();
+        boneNonResHumanWeight.Clear();
+        boneNonResNonHumanWeight.Clear();
 
         var animSkelCount = partial->HavokAnimatedSkeletons.Length;
         for (var a = 0; a < animSkelCount; a++)
@@ -3890,14 +3931,26 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
                 var isResidentCtrl = IsResidentLocomotionPap(papPath);
                 var origSkelName = binding->OriginalSkeletonName.String ?? string.Empty;
+                string? mapperSrcName = null;
+                var mapperLooksPoisoned = false;
                 if (hasMapper && ctrl->Mapper->Mapper != null && ctrl->Mapper->Mapper->Mapping.SkeletonA.ptr != null)
                 {
-                    var mapperSrcName = ctrl->Mapper->Mapper->Mapping.SkeletonA.ptr->Name.String;
-                    if (!string.IsNullOrWhiteSpace(mapperSrcName))
+                    var skelA = ctrl->Mapper->Mapper->Mapping.SkeletonA.ptr;
+                    mapperSrcName = skelA->Name.String;
+                    var mapperCode = ExtractSklbFullCode(mapperSrcName);
+                    if ((nint)skelA == (nint)targetSkel ||
+                        (!string.IsNullOrEmpty(mapperCode) && mapperCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)) ||
+                        (skelA->Bones.Length == targetSkel->Bones.Length &&
+                         skelA->Bones.Length > 0 &&
+                         string.Equals(skelA->Bones[skelA->Bones.Length - 1].Name.String, targetSkel->Bones[targetSkel->Bones.Length - 1].Name.String, StringComparison.Ordinal)))
+                    {
+                        mapperLooksPoisoned = true;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(mapperSrcName))
+                    {
                         origSkelName = mapperSrcName;
+                    }
                 }
-
-                var srcCode = ExtractSklbFullCode(origSkelName) ?? ExtractSklbFullCodeFromPapPath(papPath);
 
                 string? remappedSrcCode = null;
                 lock (_animSyncLock)
@@ -3909,22 +3962,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     }
                 }
 
-                srcCode ??= remappedSrcCode;
-
-                if (string.IsNullOrEmpty(srcCode) && !string.IsNullOrEmpty(papPath))
-                {
-                    var h = GetPapMetadataHint(papPath);
-                    if (h is not null && h.ModelId > 0)
-                    {
-                        srcCode = h.ModelType switch
-                        {
-                            0 => $"c{h.ModelId:D4}b0001",
-                            1 => $"m{h.ModelId:D4}b0001",
-                            2 => $"d{h.ModelId:D4}b0001",
-                            _ => null,
-                        };
-                    }
-                }
+                var snap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkel);
+                var srcCode = ExtractSklbFullCode(origSkelName)
+                              ?? ExtractSklbFullCodeFromPapPath(papPath)
+                              ?? remappedSrcCode
+                              ?? snap?.Code;
 
                 var isExplicitNonHumanPath =
                     papPath.StartsWith("chara/demihuman/", StringComparison.OrdinalIgnoreCase) ||
@@ -3941,7 +3983,12 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     var hint = GetPapMetadataHint(papPath);
                     if (hint is not null && (hint.ModelType == 1 || hint.ModelType == 2))
                         isNonHumanSource = true;
+                    else if (snap is not null && !string.IsNullOrEmpty(snap.Code) && (snap.Code[0] == 'd' || snap.Code[0] == 'm'))
+                        isNonHumanSource = true;
                 }
+
+                var tracks = binding->TransformTrackToBoneIndices;
+                var weights = ctrl->TransformTrackWeights;
 
                 if (!isNonHumanSource)
                 {
@@ -3950,13 +3997,18 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     if (!isResidentCtrl && w > maxNonResidentHumanWeight)
                         maxNonResidentHumanWeight = w;
 
-                    var hTracks = binding->TransformTrackToBoneIndices;
-                    var hWeights = ctrl->TransformTrackWeights;
-                    for (var t = 0; t < hTracks.Length; t++)
+                    for (var t = 0; t < tracks.Length; t++)
                     {
-                        var boneIdx = hTracks[t];
-                        if (boneIdx >= 0 && boneIdx < boneCount && (t >= hWeights.Length || hWeights[t] > 0) && w > boneHumanWeight[boneIdx])
-                            boneHumanWeight[boneIdx] = w;
+                        var boneIdx = tracks[t];
+                        if (boneIdx < 0 || boneIdx >= boneCount)
+                            continue;
+                        var tw = t < weights.Length ? w * (weights[t] / 255f) : w;
+                        if (tw <= 0.001f)
+                            continue;
+                        if (tw > boneHumanWeight[boneIdx])
+                            boneHumanWeight[boneIdx] = tw;
+                        if (!isResidentCtrl && tw > boneNonResHumanWeight[boneIdx])
+                            boneNonResHumanWeight[boneIdx] = tw;
                     }
                     continue;
                 }
@@ -3966,48 +4018,78 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 if (!isResidentCtrl && w > maxNonResidentNonHumanWeight)
                     maxNonResidentNonHumanWeight = w;
 
-                var snap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkel);
+                var hasValidMapper = hasMapper && !mapperLooksPoisoned;
                 if (snap != null && !snap.Code.StartsWith("c", StringComparison.OrdinalIgnoreCase) && w > dominantWeight)
                 {
                     dominantWeight = w;
                     dominantSnap = snap;
-                    dominantHasMapper = hasMapper;
+                    dominantHasValidMapper = hasValidMapper;
                 }
 
-                if (!hasMapper)
+                if (!hasValidMapper)
                 {
-                    var tracks = binding->TransformTrackToBoneIndices;
-                    var weights = ctrl->TransformTrackWeights;
                     for (var t = 0; t < tracks.Length; t++)
                     {
                         var boneIdx = tracks[t];
-                        if (boneIdx >= 0 && boneIdx < boneCount && (t >= weights.Length || weights[t] > 0) && w > boneNonHumanWeight[boneIdx])
-                            boneNonHumanWeight[boneIdx] = w;
+                        if (boneIdx < 0 || boneIdx >= boneCount)
+                            continue;
+                        var tw = t < weights.Length ? w * (weights[t] / 255f) : w;
+                        if (tw <= 0.001f)
+                            continue;
+                        if (tw > boneNonHumanWeight[boneIdx])
+                            boneNonHumanWeight[boneIdx] = tw;
+                        if (!isResidentCtrl && tw > boneNonResNonHumanWeight[boneIdx])
+                            boneNonResNonHumanWeight[boneIdx] = tw;
                     }
                 }
             }
         }
 
-        // If a non-resident Human cutscene/emote/custom anim is active over only base resident Demi-Human idles,
-        // or if Human weight meets or exceeds non-human weight, keep Human rotations untouched.
+        // A non-resident cutscene/event non-human animation overrides resident Human idle layers (even when both have weight 1.0).
+        // Only abort when no non-human animation is active, or when Human layers dominate without an active non-resident non-human layer.
+        var nonResidentNonHumanDominant =
+            maxNonResidentNonHumanWeight > 0.25f &&
+            maxNonResidentNonHumanWeight >= maxNonResidentHumanWeight - 0.05f;
+
         if (maxNonHumanWeight <= 0.25f ||
-            maxHumanWeight >= maxNonHumanWeight - 0.05f ||
-            (maxNonResidentHumanWeight > 0.25f && maxNonResidentNonHumanWeight <= 0.25f))
+            (!nonResidentNonHumanDominant && (maxHumanWeight >= maxNonHumanWeight - 0.05f || maxNonResidentHumanWeight > 0.25f)))
         {
             return;
         }
 
+        var anyCrossDriven = false;
         for (var b = 0; b < boneCount; b++)
         {
-            if (boneNonHumanWeight[b] > 0.001f && boneNonHumanWeight[b] > boneHumanWeight[b] + 0.05f)
+            var drivenByNonRes = nonResidentNonHumanDominant &&
+                                 boneNonResNonHumanWeight[b] > 0.001f &&
+                                 boneNonResNonHumanWeight[b] >= boneNonResHumanWeight[b] - 0.05f;
+            var drivenByOverall = boneNonHumanWeight[b] > 0.001f &&
+                                  boneNonHumanWeight[b] > boneHumanWeight[b] + 0.05f;
+            if (drivenByNonRes || drivenByOverall)
+            {
                 scratch.CrossDriven[b] = true;
+                anyCrossDriven = true;
+            }
         }
 
         var tgtSnap = GetOrBuildTargetSnapshot(targetSkel, targetCode ?? string.Empty);
 
-        // Only apply manual rotation retargeting if Havok's own hkaSkeletonMapper wasn't active on the control
-        if (!dominantHasMapper && dominantSnap is not null && NeedsRotationRetarget(dominantSnap, tgtSnap, (nint)targetSkel))
-            RetargetCrossSkeletonRotations(pose, scratch, tgtSnap, dominantSnap, boneCount, maxNonHumanWeight);
+        // If a non-resident cutscene animation is active via a valid/untracked controller with no per-bone weights set,
+        // still mark shared bones present in dominantSnap so translations stay stabilized.
+        if (!anyCrossDriven && dominantSnap is not null)
+        {
+            for (var b = 0; b < boneCount; b++)
+            {
+                if (!string.IsNullOrEmpty(tgtSnap.BoneNames[b]) && dominantSnap.IndexByName.ContainsKey(tgtSnap.BoneNames[b]))
+                    scratch.CrossDriven[b] = true;
+            }
+        }
+
+        var effectiveCrossWeight = nonResidentNonHumanDominant ? maxNonResidentNonHumanWeight : maxNonHumanWeight;
+
+        // Apply rotation retargeting whenever Havok's own hkaSkeletonMapper isn't genuinely mapping from the Demihuman skeleton
+        if (!dominantHasValidMapper && dominantSnap is not null && NeedsRotationRetarget(dominantSnap, tgtSnap, (nint)targetSkel))
+            RetargetCrossSkeletonRotations(pose, scratch, tgtSnap, dominantSnap, boneCount, effectiveCrossWeight);
 
         for (var b = 0; b < boneCount; b++)
         {
@@ -4217,7 +4299,7 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             if (src.IndexByName.TryGetValue(name, out var s))
             {
                 var dot = MathF.Abs(Quaternion.Dot(src.RefModelRotations[s], tgt.RefModelRotations[b]));
-                if (dot < 0.996f)
+                if (dot < 0.9995f)
                 {
                     diffFound = true;
                     break;
@@ -4556,11 +4638,11 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             return;
 
         var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
-        var isHumanHint = sourceSnap.Code.StartsWith("c", StringComparison.OrdinalIgnoreCase) ||
-                          papPath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase) ||
-                          (!papPath.StartsWith("chara/demihuman/", StringComparison.OrdinalIgnoreCase) &&
-                           !papPath.StartsWith("chara/monster/", StringComparison.OrdinalIgnoreCase) &&
-                           GetPapMetadataHint(papPath) is { ModelType: 0 });
+        var isExplicitNonHumanSnap = !string.IsNullOrEmpty(sourceSnap.Code) &&
+                                     (sourceSnap.Code[0] == 'd' || sourceSnap.Code[0] == 'm');
+        var isHumanHint = !isExplicitNonHumanSnap &&
+                          (sourceSnap.Code.StartsWith("c", StringComparison.OrdinalIgnoreCase) ||
+                           papPath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase));
 
         ApplyNameRemapToBinding(ownerCbPtr, binding, sourceSnap, targetSkeleton, isHumanHint);
     }
@@ -4686,14 +4768,21 @@ public sealed class PenumbraGlamourerIpc : IDisposable
     {
         var papPath = pap != null ? pap->FileName.ToString() : null;
         var origSkelName = binding->OriginalSkeletonName.String;
+        var origCode = ExtractSklbFullCode(origSkelName);
         var papHint = !string.IsNullOrEmpty(papPath) ? GetPapMetadataHint(papPath) : null;
+        var isCutOrEventPap = !string.IsNullOrEmpty(papPath) &&
+                              (papPath.StartsWith("cut/", StringComparison.OrdinalIgnoreCase) ||
+                               papPath.StartsWith("event/", StringComparison.OrdinalIgnoreCase));
+
+        // Never assume a cut/ or event/ .pap is Human solely because its header has ModelType == 0 (often default/unset).
         var isExplicitHumanPap = (!string.IsNullOrEmpty(papPath) && papPath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase)) ||
-                                 papHint is { ModelType: 0 };
+                                 (!string.IsNullOrEmpty(origCode) && origCode.StartsWith("c", StringComparison.OrdinalIgnoreCase)) ||
+                                 (!isCutOrEventPap && meta is null && papHint is { ModelType: 0 });
 
         var embeddedSkel = FindMatchingEmbeddedSkeleton(pap, binding, isExplicitHumanPap ? null : meta?.NativeCode);
         if (embeddedSkel != null && embeddedSkel->Bones.Length > 0)
         {
-            var code = ExtractSklbFullCode(origSkelName)
+            var code = origCode
                        ?? ExtractSklbFullCode(embeddedSkel->Name.String)
                        ?? ExtractSklbFullCodeFromPapPath(papPath)
                        ?? string.Empty;
@@ -4707,6 +4796,8 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                     _ => string.Empty,
                 };
             }
+            if (string.IsNullOrEmpty(code) && meta is not null && !isExplicitHumanPap)
+                code = $"{meta.NativeCode}b0001";
 
             return BuildSnapshotFromHkaSkeleton(embeddedSkel, code);
         }
@@ -4714,40 +4805,124 @@ public sealed class PenumbraGlamourerIpc : IDisposable
         var sklbPath = InferSklbPathFromPapPath(papPath)
                        ?? InferSklbPathFromOriginalSkeletonName(origSkelName);
 
+        short maxTrackBoneIdx = -1;
+        string? cachedRemapSourceCode = null;
+        if (binding != null)
+        {
+            short[]? origIndices = null;
+            lock (_animSyncLock)
+            {
+                if (_remappedBindings.TryGetValue((nint)binding, out var existingRec))
+                {
+                    origIndices = existingRec.OriginalIndices;
+                    if (!string.Equals(existingRec.SourceCode, "__SANITIZED__", StringComparison.Ordinal))
+                        cachedRemapSourceCode = existingRec.SourceCode;
+                }
+            }
+
+            if (origIndices is not null)
+            {
+                for (var t = 0; t < origIndices.Length; t++)
+                {
+                    if (origIndices[t] > maxTrackBoneIdx)
+                        maxTrackBoneIdx = origIndices[t];
+                }
+            }
+            else
+            {
+                var tracks = binding->TransformTrackToBoneIndices;
+                for (var t = 0; t < tracks.Length; t++)
+                {
+                    if (tracks[t] > maxTrackBoneIdx)
+                        maxTrackBoneIdx = tracks[t];
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(sklbPath) && !string.IsNullOrEmpty(cachedRemapSourceCode))
+            sklbPath = InferSklbPathFromOriginalSkeletonName(cachedRemapSourceCode);
+
         // For cutscene/event/shared .pap packs without an explicit skeleton name in path or binding,
-        // inspect the FFXIV .pap header ModelType/ModelId so Human cutscenes use Human skeletons
-        // while Demi-Human/Monster cutscenes still remap cleanly even without out-of-bounds indices.
+        // disambiguate between the converted actor's native Demihuman/Monster skeleton and Human c0101
+        // using path tokens, PAP header ModelType/ModelId, animation clip names, and bone index bounds.
         if (string.IsNullOrEmpty(sklbPath) && !string.IsNullOrEmpty(papPath))
         {
-            if (papHint is not null && papHint.ModelId > 0)
+            var pathCode = ExtractSklbFullCode(papPath);
+            if (!string.IsNullOrEmpty(pathCode))
             {
-                sklbPath = papHint.ModelType switch
-                {
-                    0 => $"chara/human/c{papHint.ModelId:D4}/skeleton/base/b0001/skl_c{papHint.ModelId:D4}b0001.sklb",
-                    1 => $"chara/monster/m{papHint.ModelId:D4}/skeleton/base/b0001/skl_m{papHint.ModelId:D4}b0001.sklb",
-                    2 => $"chara/demihuman/d{papHint.ModelId:D4}/skeleton/base/b0001/skl_d{papHint.ModelId:D4}b0001.sklb",
-                    _ => null,
-                };
+                sklbPath = InferSklbPathFromOriginalSkeletonName(pathCode);
             }
-            else if (papHint is { ModelType: 0 })
+
+            if (string.IsNullOrEmpty(sklbPath) && papHint is not null && papHint.ModelId > 0 && papHint.ModelType is 1 or 2)
             {
-                sklbPath = "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb";
+                sklbPath = papHint.ModelType == 1
+                    ? $"chara/monster/m{papHint.ModelId:D4}/skeleton/base/b0001/skl_m{papHint.ModelId:D4}b0001.sklb"
+                    : $"chara/demihuman/d{papHint.ModelId:D4}/skeleton/base/b0001/skl_d{papHint.ModelId:D4}b0001.sklb";
             }
-            else if (meta is not null &&
-                     (papPath.Contains($"/{meta.NativeCode}/", StringComparison.OrdinalIgnoreCase) ||
-                      papPath.StartsWith("cut/", StringComparison.OrdinalIgnoreCase) ||
-                      papPath.StartsWith("event/", StringComparison.OrdinalIgnoreCase)))
+
+            if (string.IsNullOrEmpty(sklbPath) && meta is not null &&
+                (papPath.Contains(meta.NativeCode, StringComparison.OrdinalIgnoreCase) ||
+                 (papHint is not null && papHint.AnimationNames.Any(n => n.Contains(meta.NativeCode, StringComparison.OrdinalIgnoreCase)))))
             {
                 sklbPath = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb";
             }
-            else if (meta is null &&
-                     targetSkeleton != null &&
-                     HasOutOfBoundsBoneTrack(binding, targetSkeleton) &&
-                     (papPath.StartsWith("cut/", StringComparison.OrdinalIgnoreCase) ||
-                      papPath.StartsWith("event/", StringComparison.OrdinalIgnoreCase)))
+
+            if (string.IsNullOrEmpty(sklbPath) && papHint is { ModelType: 0, ModelId: > 0 })
+            {
+                var humanCandidatePath = $"chara/human/c{papHint.ModelId:D4}/skeleton/base/b0001/skl_c{papHint.ModelId:D4}b0001.sklb";
+                if (meta is not null && isCutOrEventPap)
+                {
+                    var nativePath = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb";
+                    var humanSnap = GetSklbSnapshot(humanCandidatePath, preferVanillaSqPack: true);
+                    var nativeSnap = GetSklbSnapshot(nativePath, preferVanillaSqPack: true);
+                    // If tracks exceed the Human skeleton's bone count (or fit the native skeleton more closely when native has extra bones),
+                    // treat the cutscene pack as authored for the actor's native Demihuman/Monster skeleton.
+                    if (nativeSnap is not null && maxTrackBoneIdx >= 0 &&
+                        humanSnap is not null && maxTrackBoneIdx >= humanSnap.BoneNames.Length &&
+                        maxTrackBoneIdx < nativeSnap.BoneNames.Length)
+                    {
+                        sklbPath = nativePath;
+                    }
+                    else
+                    {
+                        sklbPath = humanCandidatePath;
+                    }
+                }
+                else
+                {
+                    sklbPath = humanCandidatePath;
+                }
+            }
+            else if (string.IsNullOrEmpty(sklbPath) && meta is not null && isCutOrEventPap)
+            {
+                // Header had ModelType=0, ModelId=0 (unset) or unreadable: prefer the converted actor's native skeleton
+                // whenever track indices fit it, falling back to c0101 only if tracks exceed native bone count.
+                var nativePath = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb";
+                var nativeSnap = GetSklbSnapshot(nativePath, preferVanillaSqPack: true);
+                if (nativeSnap is not null && (maxTrackBoneIdx < 0 || maxTrackBoneIdx < nativeSnap.BoneNames.Length))
+                    sklbPath = nativePath;
+                else
+                    sklbPath = "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb";
+            }
+            else if (string.IsNullOrEmpty(sklbPath) && papHint is { ModelType: 0 })
             {
                 sklbPath = "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb";
             }
+            else if (string.IsNullOrEmpty(sklbPath) && meta is null &&
+                     targetSkeleton != null &&
+                     HasOutOfBoundsBoneTrack(binding, targetSkeleton) &&
+                     isCutOrEventPap)
+            {
+                sklbPath = "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb";
+            }
+        }
+        else if (string.IsNullOrEmpty(sklbPath) && string.IsNullOrEmpty(papPath) && meta is not null &&
+                 targetSkeleton != null && HasOutOfBoundsBoneTrack(binding, targetSkeleton))
+        {
+            var nativePath = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb";
+            var nativeSnap = GetSklbSnapshot(nativePath, preferVanillaSqPack: true);
+            if (nativeSnap is not null && maxTrackBoneIdx >= 0 && maxTrackBoneIdx < nativeSnap.BoneNames.Length)
+                sklbPath = nativePath;
         }
 
         if (string.IsNullOrEmpty(sklbPath))
@@ -4755,7 +4930,9 @@ public sealed class PenumbraGlamourerIpc : IDisposable
 
         // If the .pap itself is vanilla (not modded in Penumbra) and has no embedded skeleton,
         // resolve its vanilla SqPack .sklb so modded/IVCS target skeletons still remap shifted bone indices cleanly.
-        var isPapModded = !string.IsNullOrEmpty(papPath) && IsPathModdedInPenumbra(papPath, meta?.ObjectIndex ?? -1);
+        var isPapModded = !string.IsNullOrEmpty(papPath) &&
+                          Environment.CurrentManagedThreadId == _mainThreadId &&
+                          IsPathModdedInPenumbra(papPath, meta?.ObjectIndex ?? -1);
         return GetSklbSnapshot(sklbPath, preferVanillaSqPack: !isPapModded);
     }
 
@@ -4771,18 +4948,30 @@ public sealed class PenumbraGlamourerIpc : IDisposable
                 return cached;
         }
 
+        var isMainThread = Environment.CurrentManagedThreadId == _mainThreadId;
         PapMetadataHint? result = null;
         try
         {
             byte[]? bytes = null;
-            var resolved = ResolvePenumbraPath(norm);
-            if (!string.IsNullOrWhiteSpace(resolved) &&
-                !string.Equals(resolved, norm, StringComparison.OrdinalIgnoreCase) &&
-                File.Exists(resolved))
+            if (isMainThread)
             {
-                bytes = File.ReadAllBytes(resolved);
+                try
+                {
+                    var resolved = ResolvePenumbraPath(norm);
+                    if (!string.IsNullOrWhiteSpace(resolved) &&
+                        !string.Equals(resolved, norm, StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(resolved))
+                    {
+                        bytes = File.ReadAllBytes(resolved);
+                    }
+                }
+                catch
+                {
+                    // Fall through to Lumina SqPack lookup
+                }
             }
-            else if (_dataManager.FileExists(norm))
+
+            if (bytes is null && _dataManager.FileExists(norm))
             {
                 bytes = _dataManager.GetFile(norm)?.Data;
             }
@@ -4819,11 +5008,14 @@ public sealed class PenumbraGlamourerIpc : IDisposable
             // Ignore transient Lumina/disk lookup errors
         }
 
-        lock (_animSyncLock)
+        if (result is not null || isMainThread)
         {
-            if (_papMetadataCache.Count > 512)
-                _papMetadataCache.Clear();
-            _papMetadataCache[norm] = result;
+            lock (_animSyncLock)
+            {
+                if (_papMetadataCache.Count > 512)
+                    _papMetadataCache.Clear();
+                _papMetadataCache[norm] = result;
+            }
         }
 
         return result;

@@ -102,13 +102,13 @@ public static class SkinnedPreviewMesh
             ["j_kao"] = "j_kubi",
             ["j_sako_l"] = "j_sebo_c",
             ["j_sako_r"] = "j_sebo_c",
-            ["j_ude_a_l"] = "j_sebo_c",
+            ["j_ude_a_l"] = "j_sako_l",
             ["j_ude_b_l"] = "j_ude_a_l",
             ["j_te_l"] = "j_ude_b_l",
             ["n_hkata_l"] = "j_ude_a_l",
             ["n_hhiji_l"] = "j_ude_b_l",
             ["n_hte_l"] = "j_te_l",
-            ["j_ude_a_r"] = "j_sebo_c",
+            ["j_ude_a_r"] = "j_sako_r",
             ["j_ude_b_r"] = "j_ude_a_r",
             ["j_te_r"] = "j_ude_b_r",
             ["n_hkata_r"] = "j_ude_a_r",
@@ -283,7 +283,7 @@ public static class SkinnedPreviewMesh
             {
                 if (!string.Equals(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(kv.Value) &&
-                    !parentByName.ContainsKey(kv.Key))
+                    (!string.Equals(kv.Value, "n_root", StringComparison.OrdinalIgnoreCase) || !parentByName.ContainsKey(kv.Key)))
                     parentByName[kv.Key] = kv.Value;
             }
             foreach (var bn in model.BoneNames)
@@ -439,7 +439,7 @@ public static class SkinnedPreviewMesh
             {
                 if (!string.Equals(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(kv.Value) &&
-                    !CanonicalParentMap.ContainsKey(kv.Key))
+                    (!string.Equals(kv.Value, "n_root", StringComparison.OrdinalIgnoreCase) || !CanonicalParentMap.ContainsKey(kv.Key)))
                     parentByName[kv.Key] = kv.Value;
             }
             foreach (var bn in model.BoneNames)
