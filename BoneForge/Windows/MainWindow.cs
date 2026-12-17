@@ -366,7 +366,8 @@ public sealed class MainWindow : Window, IDisposable
         if (_selectedGameNpc is not null)
         {
             var npcKey = $"enpc_{_selectedGameNpc.RowId}";
-            var rules = _boneInjector.GetRulesForCatalogModel(npcKey, BodyModPacks.ModPacks[0].Bones);
+            var defaultNpcPack = BodyModPacks.GetDefaultPackForHumanCode(_selectedGameNpc.AssetCode);
+            var rules = _boneInjector.GetRulesForCatalogModel(npcKey, defaultNpcPack.Bones);
             var snap = GetOrBuildCatalogSnapshot(
                 npcKey,
                 _selectedGameNpc.Name,

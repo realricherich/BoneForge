@@ -1,6 +1,8 @@
 using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 
 namespace BoneForge.Services;
 
@@ -45,6 +47,112 @@ public sealed class BoneInjector(
         return rules ?? (IReadOnlyList<BoneInjectionRule>)[];
     }
 
+    public unsafe void InvalidateActorRules(nint actorAddress)
+    {
+        if (actorAddress == nint.Zero)
+            return;
+
+        var chara = (Character*)actorAddress;
+        var entityId = chara->GameObject.EntityId;
+        if (entityId != 0)
+            _sessionRulesByObjectId.Remove(entityId);
+        skeletonService.ClearActorState(actorAddress);
+    }
+
+    public void ApplyDefaultBonesForInjectedActor(
+        nint actorAddress,
+        byte race,
+        byte sex,
+        byte bodyType,
+        bool wasConvertedNonHuman)
+    {
+        _ = race;
+        _ = bodyType;
+
+        if (actorAddress == nint.Zero)
+            return;
+
+        var obj = FindObjectByAddress(actorAddress);
+        if (obj is null)
+            return;
+
+        _sessionRulesByObjectId.Remove(obj.EntityId);
+        if (wasConvertedNonHuman)
+            skeletonService.ClearActorState(actorAddress);
+
+        var snap = skeletonService.InspectActor(obj);
+        if (snap is null || snap.Bones.Count == 0)
+            return;
+
+        var nativeCount = snap.Bones.Count(b => !b.IsInjected);
+        var nativeSet = snap.Bones
+            .Where(b => !b.IsInjected)
+            .Select(b => b.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var actorName = obj.Name.TextValue;
+        var matchedProfile = FindMatchingProfile(actorName, snap.ModelId);
+        List<BoneInjectionRule> rules;
+
+        if (matchedProfile is { AutoApplyOnLoad: true })
+        {
+            rules = matchedProfile.Rules.Select(r => r.Clone()).ToList();
+        }
+        else
+        {
+            var defaultPack = BodyModPacks.GetDefaultPackForSex(sex);
+            rules = defaultPack.Bones
+                .Where(b => !nativeSet.Contains(b.BoneName))
+                .Select(b => b.Clone())
+                .ToList();
+        }
+
+        AppendMissingUniversalFacialBones(rules, nativeSet);
+
+        if (rules.Count > 0)
+        {
+            _sessionRulesByObjectId[obj.EntityId] = (nativeCount, rules);
+            skeletonService.ApplyRulesToActor(obj, rules);
+        }
+    }
+
+    private IGameObject? FindObjectByAddress(nint actorAddress)
+    {
+        foreach (var o in objectTable)
+        {
+            if (o is not null && o.Address == actorAddress)
+                return o;
+        }
+
+        try
+        {
+            return objectTable.CreateObjectReference(actorAddress);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static unsafe bool TryGetHumanDrawObjectSex(IGameObject obj, out byte sex)
+    {
+        sex = 1;
+        if (obj.Address == nint.Zero)
+            return false;
+
+        var chara = (Character*)obj.Address;
+        var drawObj = chara->GameObject.DrawObject;
+        if (drawObj != null &&
+            drawObj->GetObjectType() == ObjectType.CharacterBase &&
+            ((CharacterBase*)drawObj)->GetModelType() == CharacterBase.ModelType.Human)
+        {
+            sex = ((Human*)drawObj)->Customize.Sex;
+            return true;
+        }
+
+        return false;
+    }
+
     private List<BoneInjectionRule>? EnsureAutoRulesForActor(IGameObject obj, ActorSkeletonSnapshot? existingSnap = null)
     {
         var snap = existingSnap ?? skeletonService.InspectActor(obj);
@@ -67,6 +175,14 @@ public sealed class BoneInjector(
         if (matchedProfile is { AutoApplyOnLoad: true })
         {
             rules = matchedProfile.Rules.Select(r => r.Clone()).ToList();
+        }
+        else if (TryGetHumanDrawObjectSex(obj, out var sex))
+        {
+            var defaultPack = BodyModPacks.GetDefaultPackForSex(sex);
+            rules = defaultPack.Bones
+                .Where(b => !nativeSet.Contains(b.BoneName))
+                .Select(b => b.Clone())
+                .ToList();
         }
         else
         {
@@ -92,7 +208,8 @@ public sealed class BoneInjector(
                 }
                 else
                 {
-                    rules = BodyModPacks.ModPacks[0].Bones
+                    var defaultPack = BodyModPacks.GetDefaultPackForSex(1);
+                    rules = defaultPack.Bones
                         .Where(b => !nativeSet.Contains(b.BoneName))
                         .Select(b => b.Clone())
                         .ToList();

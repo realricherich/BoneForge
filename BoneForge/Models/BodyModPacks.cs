@@ -148,6 +148,29 @@ public static class BodyModPacks
             ]),
     ];
 
+    public static string GetDefaultPackIdForSex(byte sex) => sex == 0 ? "tbse" : "yas_skeleton";
+
+    public static BodyModBonePack GetDefaultPackForSex(byte sex)
+    {
+        var packId = GetDefaultPackIdForSex(sex);
+        return ModPacks.FirstOrDefault(p => string.Equals(p.Id, packId, StringComparison.OrdinalIgnoreCase)) ?? ModPacks[0];
+    }
+
+    public static BodyModBonePack GetDefaultPackForHumanCode(string? humanCode)
+    {
+        if (!string.IsNullOrWhiteSpace(humanCode) &&
+            humanCode.Length >= 3 &&
+            (humanCode[0] == 'c' || humanCode[0] == 'C') &&
+            int.TryParse(humanCode.AsSpan(1, 2), out var raceGroup))
+        {
+            // Odd group numbers (c01, c03, c05, c07, c09, c11, c13, c15, c17) are Male -> TBSE; even -> YAS
+            var sex = (byte)(raceGroup % 2 == 1 ? 0 : 1);
+            return GetDefaultPackForSex(sex);
+        }
+
+        return GetDefaultPackForSex(1);
+    }
+
     public static readonly IReadOnlyList<BossSkeletonPreset> BossPresets =
     [
         new BossSkeletonPreset(
