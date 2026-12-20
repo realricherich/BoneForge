@@ -376,8 +376,6 @@ public sealed unsafe partial class GameModelAssetLoader(
             return null;
         }
 
-        PopulateSklbRestBonesForPaths(loadedPaths, assetCode, null, restBoneWorld, boneParents, objectIdx);
-
         var bodyModAppliedLabel = string.Empty;
         var hasTorsoOrLegs = submeshes.Any(s =>
             s.ClothSlot is ClothSlotKind.Body or ClothSlotKind.Top or ClothSlotKind.Bottoms);
@@ -389,7 +387,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             bodyModOverride is { ForceSmallclothesAndBodyTex: true } ||
             bodyModOverride?.Payload is not null)
         {
-            ApplyLiveBodyModToSubmeshes(submeshes, restBoneWorld, boneParents, bodyModOverride!, objectIdx, EnsureBone);
+            ApplyLiveBodyModToSubmeshes(submeshes, restBoneWorld, bodyModOverride!, objectIdx, EnsureBone);
             bodyModAppliedLabel = $" + Body Mod: {bodyModOverride.BodyModName} -> Human ({bodyModOverride.HumanBaseCode})";
         }
         else if (!hasTorsoOrLegs || isDemiSubject)
@@ -397,7 +395,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var autoHumanBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : assetCode);
-            AppendFallbackBodyForHeadOnlyModel(submeshes, loadedPaths, autoHumanBase, EnsureBone, restBoneWorld, boneParents, objectIdx);
+            AppendFallbackBodyForHeadOnlyModel(submeshes, loadedPaths, autoHumanBase, EnsureBone);
         }
 
         if (glamourerProfile is not null && !string.IsNullOrWhiteSpace(glamourerProfile.DesignData))
@@ -405,7 +403,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var glamBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : "c0201");
-            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restBoneWorld), glamBase, objectIdx, EnsureBone, restBoneWorld, boneParents))
+            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restBoneWorld), glamBase, objectIdx, EnsureBone))
                 bodyModAppliedLabel += $" + Glamourer: {glamourerProfile.ProfileName}";
         }
 
@@ -893,14 +891,13 @@ public sealed unsafe partial class GameModelAssetLoader(
 
         var restWorld = new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase);
         var boneParents = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        PopulateSklbRestBonesForPaths(loadedPaths, assetCode, null, restWorld, boneParents, -1);
 
         var bodyModAppliedLabel = string.Empty;
         if (bodyModOverride is { Preset: not BodyModProportionPreset.Native } ||
             bodyModOverride is { ForceSmallclothesAndBodyTex: true } ||
             bodyModOverride?.Payload is not null)
         {
-            ApplyLiveBodyModToSubmeshes(submeshes, restWorld, boneParents, bodyModOverride!, -1, EnsureBone);
+            ApplyLiveBodyModToSubmeshes(submeshes, restWorld, bodyModOverride!, -1, EnsureBone);
             bodyModAppliedLabel = $" + Body Mod: {bodyModOverride.BodyModName} -> Human ({bodyModOverride.HumanBaseCode})";
         }
         else if (!hasTorsoOrLegs || isDemiSubject)
@@ -908,7 +905,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var autoHumanBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : "c0204");
-            AppendFallbackBodyForHeadOnlyModel(submeshes, loadedPaths, autoHumanBase, EnsureBone, restWorld, boneParents, -1);
+            AppendFallbackBodyForHeadOnlyModel(submeshes, loadedPaths, autoHumanBase, EnsureBone);
         }
 
         if (glamourerProfile is not null && !string.IsNullOrWhiteSpace(glamourerProfile.DesignData))
@@ -916,7 +913,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             var glamBase = !string.IsNullOrWhiteSpace(bodyModOverride?.HumanBaseCode)
                 ? bodyModOverride!.HumanBaseCode
                 : (!string.IsNullOrWhiteSpace(fallbackHumanBase) ? fallbackHumanBase! : "c0201");
-            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restWorld), glamBase, -1, EnsureBone, restWorld, boneParents))
+            if (ApplyGlamourerProfileToModel(submeshes, glamourerProfile, MeasureSubjectLandmarks(submeshes, restWorld), glamBase, -1, EnsureBone))
                 bodyModAppliedLabel += $" + Glamourer: {glamourerProfile.ProfileName}";
         }
 
@@ -1167,10 +1164,7 @@ public sealed unsafe partial class GameModelAssetLoader(
         List<SkinnedSubmesh> submeshes,
         HashSet<string> loadedPaths,
         string assetCodeOrHumanBase,
-        Func<string, int> ensureBone,
-        Dictionary<string, Vector3>? restBoneWorld = null,
-        Dictionary<string, string?>? boneParents = null,
-        int objectIdx = -1)
+        Func<string, int> ensureBone)
     {
         var needTop = !HasAnyTorsoCoverage(submeshes);
         var needGlv = !HasAnyHandCoverage(submeshes);
@@ -1179,7 +1173,7 @@ public sealed unsafe partial class GameModelAssetLoader(
         if (!needTop && !needGlv && !needDwn && !needSho)
             return;
 
-        var lm = MeasureSubjectLandmarks(submeshes, restBoneWorld);
+        var lm = MeasureSubjectLandmarks(submeshes, null);
         var raceCode = assetCodeOrHumanBase.StartsWith("c", StringComparison.OrdinalIgnoreCase) && assetCodeOrHumanBase.Length >= 5
             ? assetCodeOrHumanBase[..5].ToLowerInvariant()
             : lm.TargetNeckY < 1.15f ? "c0204" : "c0201";
@@ -1198,7 +1192,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             foreach (var rc in raceChain)
             {
                 var candPath = $"chara/human/{rc}/obj/body/b0001/model/{rc}b0001_{suffix}.mdl";
-                if (AssetExists(candPath, objectIdx))
+                if (AssetExists(candPath))
                 {
                     resolvedPath = candPath;
                     break;
@@ -1206,7 +1200,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             }
             if (resolvedPath is null || !loadedPaths.Add(resolvedPath))
                 continue;
-            LoadSingleCatalogMdlInto(added, new CandidateMdl(resolvedPath, ClothSlotKind.Body, 1, label), objectIdx, ensureBone);
+            LoadSingleCatalogMdlInto(added, new CandidateMdl(resolvedPath, ClothSlotKind.Body, 1, label), -1, ensureBone);
         }
 
         if (added.Count == 0)
@@ -1214,12 +1208,7 @@ public sealed unsafe partial class GameModelAssetLoader(
 
         var (skinR, skinG, skinB) = SampleExistingSkinToneRgb(submeshes);
         var skinTex = GenerateBodyModSkinTexture(skinR, skinG, skinB, BodyModProportionPreset.Gen3);
-        var xform = RetargetSubmeshesToSubjectLandmarks(added, lm);
-
-        if (restBoneWorld is not null && boneParents is not null)
-        {
-            PopulateSklbRestBonesForPaths([], null, raceCode, restBoneWorld, boneParents, objectIdx, lm, overwriteExisting: true, exactTransform: xform);
-        }
+        RetargetSubmeshesToSubjectLandmarks(added, lm);
 
         foreach (var sec in added)
         {
@@ -2978,26 +2967,6 @@ public sealed unsafe partial class GameModelAssetLoader(
         Vector3 TargetNeckCenter,
         float TargetShoulderHalfX);
 
-    private readonly record struct RetargetTransform(
-        float SrcGroundY,
-        float SrcSpanY,
-        float TargetGroundY,
-        float ScaleX,
-        float ScaleY,
-        float ScaleZ,
-        float NeckShiftX,
-        float NeckShiftZ)
-    {
-        public Vector3 Apply(Vector3 p)
-        {
-            var t = Math.Clamp((p.Y - SrcGroundY) / SrcSpanY, 0f, 1.15f);
-            return new Vector3(
-                p.X * ScaleX + NeckShiftX * t,
-                TargetGroundY + (p.Y - SrcGroundY) * ScaleY,
-                p.Z * ScaleZ + NeckShiftZ * t);
-        }
-    }
-
     private static bool IsAppendageOrWingMesh(SkinnedSubmesh sub)
     {
         var n = $"{sub.Name} {sub.MaterialName} {sub.DisplayPartTag}".ToLowerInvariant();
@@ -3014,9 +2983,6 @@ public sealed unsafe partial class GameModelAssetLoader(
         var faceMaxX = float.MinValue;
         var neckSum = Vector3.Zero;
         var neckCount = 0;
-
-        var headMinY = float.MaxValue;
-        var headMaxY = float.MinValue;
 
         var groundMinY = float.MaxValue;
         var hasShoeOrLower = false;
@@ -3035,14 +3001,6 @@ public sealed unsafe partial class GameModelAssetLoader(
                     if (v.Position.Y > faceMaxY) faceMaxY = v.Position.Y;
                     if (v.Position.X < faceMinX) faceMinX = v.Position.X;
                     if (v.Position.X > faceMaxX) faceMaxX = v.Position.X;
-                }
-            }
-            else if (sub.ClothSlot == ClothSlotKind.Head)
-            {
-                foreach (ref readonly var v in sub.Vertices.AsSpan())
-                {
-                    if (v.Position.Y < headMinY) headMinY = v.Position.Y;
-                    if (v.Position.Y > headMaxY) headMaxY = v.Position.Y;
                 }
             }
 
@@ -3091,16 +3049,10 @@ public sealed unsafe partial class GameModelAssetLoader(
             targetNeckCenter = neckCount > 0 ? neckSum / neckCount : new Vector3(0f, targetNeckY, 0f);
             targetNeckCenter.Y = targetNeckY;
         }
-        else if (restBoneWorld is not null && restBoneWorld.TryGetValue("j_kubi", out var kubiBone) && kubiBone.Y > targetGroundY + 0.35f)
+        else if (restBoneWorld is not null && restBoneWorld.TryGetValue("j_kubi", out var kubiBone))
         {
             targetNeckY = kubiBone.Y;
             targetNeckCenter = kubiBone;
-        }
-        else if (headMinY < headMaxY && headMinY > targetGroundY + 0.45f)
-        {
-            // Demihumans (e.g. Meteion) store head/circlet in Head slot without a separate Face mesh
-            targetNeckY = MathF.Max(targetGroundY + 0.45f, headMinY - 0.10f);
-            targetNeckCenter = new Vector3(0f, targetNeckY, 0f);
         }
         else
         {
@@ -3128,10 +3080,10 @@ public sealed unsafe partial class GameModelAssetLoader(
         return new SubjectLandmarks(targetGroundY, targetNeckY, targetNeckCenter, shoulderHalfX);
     }
 
-    private static RetargetTransform? RetargetSubmeshesToSubjectLandmarks(List<SkinnedSubmesh> pieces, SubjectLandmarks lm)
+    private static void RetargetSubmeshesToSubjectLandmarks(List<SkinnedSubmesh> pieces, SubjectLandmarks lm)
     {
         if (pieces.Count == 0)
-            return null;
+            return;
 
         var srcMinY = float.MaxValue;
         var srcMaxY = float.MinValue;
@@ -3153,7 +3105,7 @@ public sealed unsafe partial class GameModelAssetLoader(
         }
 
         if (srcMinY >= srcMaxY)
-            return null;
+            return;
 
         // If only a top/chest/gloves were imported (not down to feet), keep source ground baseline at 0
         var effSrcMinY = srcMinY < 0.35f ? srcMinY : 0f;
@@ -3198,16 +3150,19 @@ public sealed unsafe partial class GameModelAssetLoader(
         var neckShiftX = lm.TargetNeckCenter.X - srcNeckCenter.X * scaleX;
         var neckShiftZ = lm.TargetNeckCenter.Z - srcNeckCenter.Z * scaleZ;
 
-        var xform = new RetargetTransform(effSrcMinY, srcSpanY, lm.TargetGroundY, scaleX, scaleY, scaleZ, neckShiftX, neckShiftZ);
-
         foreach (var sub in pieces)
         {
             var verts = sub.Vertices;
             for (var vi = 0; vi < verts.Length; vi++)
-                verts[vi].Position = xform.Apply(verts[vi].Position);
+            {
+                var p = verts[vi].Position;
+                var t = Math.Clamp((p.Y - effSrcMinY) / srcSpanY, 0f, 1.15f);
+                verts[vi].Position = new Vector3(
+                    p.X * scaleX + neckShiftX * t,
+                    lm.TargetGroundY + (p.Y - effSrcMinY) * scaleY,
+                    p.Z * scaleZ + neckShiftZ * t);
+            }
         }
-
-        return xform;
     }
 
     private void DecodeImportedMdlBytesInto(
@@ -3295,7 +3250,6 @@ public sealed unsafe partial class GameModelAssetLoader(
     private void ApplyLiveBodyModToSubmeshes(
         List<SkinnedSubmesh> submeshes,
         Dictionary<string, Vector3>? restBoneWorld,
-        Dictionary<string, string?>? boneParents,
         BodyModLiveOverride bodyMod,
         int objectIdx,
         Func<string, int> ensureBone)
@@ -3411,7 +3365,7 @@ public sealed unsafe partial class GameModelAssetLoader(
             return;
         }
 
-        var bodyXform = RetargetSubmeshesToSubjectLandmarks(allToRetarget, subjectLandmarks);
+        RetargetSubmeshesToSubjectLandmarks(allToRetarget, subjectLandmarks);
 
         // 6. Replace/overwrite old vanilla ClothSlotKind.Body submeshes (preserving optional Tail / Racial Ears)
         submeshes.RemoveAll(s => s.ClothSlot == ClothSlotKind.Body && s.DisplayPartTag is not ("Tail" or "Racial Ears"));
@@ -3485,20 +3439,17 @@ public sealed unsafe partial class GameModelAssetLoader(
         // 7. Automatically ensure Smallclothes (e0000) outfit any unequipped Torso/Hands/Legs/Feet slots
         AppendHumanSmallclothesSlots(submeshes, subjectLandmarks, baseCode, objectIdx, ensureBone);
 
-        // Overwrite core Human structural bones with the retargeted Human base .sklb using the exact same
-        // transform applied to the Human body meshes, while keeping Demihuman-only appendage bones anchored cleanly.
         if (restBoneWorld is not null)
         {
-            PopulateSklbRestBonesForPaths(
-                [],
-                null,
-                baseCode,
-                restBoneWorld,
-                boneParents ?? new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
-                objectIdx,
-                subjectLandmarks,
-                overwriteExisting: true,
-                exactTransform: bodyXform);
+            foreach (var key in restBoneWorld.Keys.ToList())
+            {
+                if (!key.Contains("kao", StringComparison.OrdinalIgnoreCase) &&
+                    !key.Contains("kubi", StringComparison.OrdinalIgnoreCase) &&
+                    !key.Contains("wing", StringComparison.OrdinalIgnoreCase))
+                {
+                    restBoneWorld.Remove(key);
+                }
+            }
         }
     }
 
@@ -3549,16 +3500,12 @@ public sealed unsafe partial class GameModelAssetLoader(
         SubjectLandmarks lm,
         string defaultHumanBase,
         int objectIdx,
-        Func<string, int> ensureBone,
-        Dictionary<string, Vector3>? restBoneWorld = null,
-        Dictionary<string, string?>? boneParents = null)
+        Func<string, int> ensureBone)
     {
         if (!PenumbraGlamourerIpc.TryDecodeGlamourerDesign(profile.DesignData, out var designObj, out _) || designObj is null)
             return false;
 
         var appliedAny = false;
-        var glamLoadedPaths = new List<string>();
-        RetargetTransform? glamBodyTransform = null;
         var raceCode = string.IsNullOrWhiteSpace(defaultHumanBase) ? "c0201" : defaultHumanBase[..Math.Min(5, defaultHumanBase.Length)].ToLowerInvariant();
         if (!raceCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
             raceCode = "c0201";
@@ -3592,11 +3539,7 @@ public sealed unsafe partial class GameModelAssetLoader(
                     var p = $"chara/human/{rc}/obj/face/f{faceId:D4}/model/{rc}f{faceId:D4}_fac.mdl";
                     if (!AssetExists(p, objectIdx)) continue;
                     LoadSingleCatalogMdlInto(newFace, new CandidateMdl(p, ClothSlotKind.Face, 1, $"Glamourer Face f{faceId:D4}"), objectIdx, ensureBone);
-                    if (newFace.Count > 0)
-                    {
-                        glamLoadedPaths.Add(p);
-                        break;
-                    }
+                    if (newFace.Count > 0) break;
                 }
                 if (newFace.Count > 0)
                 {
@@ -3615,11 +3558,7 @@ public sealed unsafe partial class GameModelAssetLoader(
                     var p = $"chara/human/{rc}/obj/hair/h{hairId:D4}/model/{rc}h{hairId:D4}_hir.mdl";
                     if (!AssetExists(p, objectIdx)) continue;
                     LoadSingleCatalogMdlInto(newHair, new CandidateMdl(p, ClothSlotKind.Hair, 1, $"Glamourer Hair h{hairId:D4}"), objectIdx, ensureBone);
-                    if (newHair.Count > 0)
-                    {
-                        glamLoadedPaths.Add(p);
-                        break;
-                    }
+                    if (newHair.Count > 0) break;
                 }
                 if (newHair.Count > 0)
                 {
@@ -3736,7 +3675,7 @@ public sealed unsafe partial class GameModelAssetLoader(
 
             if (glamPieces.Count > 0)
             {
-                glamBodyTransform = RetargetSubmeshesToSubjectLandmarks(glamPieces, lm);
+                RetargetSubmeshesToSubjectLandmarks(glamPieces, lm);
                 foreach (var sl in replacedSlots)
                 {
                     if (sl != ClothSlotKind.Accessories)
@@ -3745,20 +3684,6 @@ public sealed unsafe partial class GameModelAssetLoader(
                 submeshes.AddRange(glamPieces);
                 appliedAny = true;
             }
-        }
-
-        if (appliedAny && restBoneWorld is not null && boneParents is not null)
-        {
-            PopulateSklbRestBonesForPaths(
-                glamLoadedPaths,
-                null,
-                raceCode,
-                restBoneWorld,
-                boneParents,
-                objectIdx,
-                lm,
-                overwriteExisting: true,
-                exactTransform: glamBodyTransform);
         }
 
         return appliedAny;
@@ -4959,8 +4884,7 @@ public sealed unsafe partial class GameModelAssetLoader(
 
     /// <summary>
     /// Extracts true BIND-POSE bone positions by composing hkaSkeleton.ReferencePose
-    /// (falling back to ModelPose only when ReferencePose is absent), sharing full
-    /// world matrices across PartialSkeletons so face/hair/appendage trees inherit parent rotation + position.
+    /// (never animated ModelPose), keeping .mdl vertex skinning distortion-free.
     /// </summary>
     private static void ExtractLiveHavokReferenceBones(
         CharacterBase* charaBase,
@@ -4971,8 +4895,6 @@ public sealed unsafe partial class GameModelAssetLoader(
         if (skeleton is null || skeleton->PartialSkeletons is null)
             return;
 
-        var worldMatricesByName = new Dictionary<string, Matrix4x4>(StringComparer.OrdinalIgnoreCase);
-
         for (var p = 0; p < skeleton->PartialSkeletonCount; p++)
         {
             var pose = skeleton->PartialSkeletons[p].GetHavokPose(0);
@@ -4980,101 +4902,44 @@ public sealed unsafe partial class GameModelAssetLoader(
                 continue;
 
             var hkaSkel = pose->Skeleton;
-            var boneCount = hkaSkel->Bones.Length;
-            var refPose = hkaSkel->ReferencePose;
-            var modelPose = pose->ModelPose;
-            var useRefPose = refPose.Length >= boneCount && boneCount > 0;
-            if (!useRefPose && modelPose.Length < boneCount)
+            var boneCount = Math.Min(hkaSkel->Bones.Length, hkaSkel->ReferencePose.Length);
+            if (boneCount <= 0)
                 continue;
 
             var worldMats = new Matrix4x4[boneCount];
-            var computed = new byte[boneCount]; // 0=unvisited, 1=visiting, 2=done
+            var computed = new bool[boneCount];
 
             Matrix4x4 EvalRef(int i)
             {
-                if (i < 0 || i >= boneCount)
-                    return Matrix4x4.Identity;
-                if (computed[i] == 2)
+                if (computed[i])
                     return worldMats[i];
-                if (computed[i] == 1)
-                    return Matrix4x4.Identity;
-                computed[i] = 1;
 
-                var bn = hkaSkel->Bones[i].Name.String;
                 var pIdx = i < hkaSkel->ParentIndices.Length ? hkaSkel->ParentIndices[i] : (short)-1;
-
-                // Shared partial-skeleton root (e.g. j_kao in PartialSkeleton[1]/[2]) keeps full orientation + position from PartialSkeleton[0]
-                if ((pIdx < 0 || pIdx >= boneCount || pIdx == i) &&
-                    !string.IsNullOrEmpty(bn) &&
-                    worldMatricesByName.TryGetValue(bn, out var sharedRootMat))
-                {
-                    worldMats[i] = sharedRootMat;
-                    computed[i] = 2;
-                    return sharedRootMat;
-                }
-
-                if (!useRefPose)
-                {
-                    var mp = modelPose[i];
-                    var mq = new Quaternion(mp.Rotation.X, mp.Rotation.Y, mp.Rotation.Z, mp.Rotation.W);
-                    mq = mq.LengthSquared() < 0.0001f ? Quaternion.Identity : Quaternion.Normalize(mq);
-                    var msx = float.IsFinite(mp.Scale.X) && MathF.Abs(mp.Scale.X) > 0.0001f ? mp.Scale.X : 1f;
-                    var msy = float.IsFinite(mp.Scale.Y) && MathF.Abs(mp.Scale.Y) > 0.0001f ? mp.Scale.Y : 1f;
-                    var msz = float.IsFinite(mp.Scale.Z) && MathF.Abs(mp.Scale.Z) > 0.0001f ? mp.Scale.Z : 1f;
-                    var mtx = float.IsFinite(mp.Translation.X) ? mp.Translation.X : 0f;
-                    var mty = float.IsFinite(mp.Translation.Y) ? mp.Translation.Y : 0f;
-                    var mtz = float.IsFinite(mp.Translation.Z) ? mp.Translation.Z : 0f;
-                    var matMp =
-                        Matrix4x4.CreateScale(msx, msy, msz) *
-                        Matrix4x4.CreateFromQuaternion(mq) *
-                        Matrix4x4.CreateTranslation(mtx, mty, mtz);
-
-                    if (p > 0 && pIdx < 0 && !string.IsNullOrEmpty(bn))
-                    {
-                        var canonParent = InferBoneParentFromName(bn);
-                        if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
-                            matMp *= anchor;
-                    }
-
-                    worldMats[i] = matMp;
-                    computed[i] = 2;
-                    return matMp;
-                }
-
                 var parentMat = Matrix4x4.Identity;
                 if (pIdx >= 0 && pIdx < boneCount && pIdx != i)
                 {
                     parentMat = EvalRef(pIdx);
                 }
-                else if (p > 0 && !string.IsNullOrEmpty(bn))
+                else
                 {
-                    var canonParent = InferBoneParentFromName(bn);
-                    if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
-                        parentMat = anchor;
+                    var bn = hkaSkel->Bones[i].Name.String;
+                    if (!string.IsNullOrEmpty(bn) && restBoneWorld.TryGetValue(bn, out var anchoredPos))
+                        parentMat = Matrix4x4.CreateTranslation(anchoredPos);
                 }
 
-                var rp = refPose[i];
+                var rp = hkaSkel->ReferencePose[i];
                 var q = new Quaternion(rp.Rotation.X, rp.Rotation.Y, rp.Rotation.Z, rp.Rotation.W);
-                if (q.LengthSquared() < 0.0001f || !float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
-                    q = Quaternion.Identity;
-                else
-                    q = Quaternion.Normalize(q);
-
-                var sx = float.IsFinite(rp.Scale.X) && MathF.Abs(rp.Scale.X) > 0.0001f ? rp.Scale.X : 1f;
-                var sy = float.IsFinite(rp.Scale.Y) && MathF.Abs(rp.Scale.Y) > 0.0001f ? rp.Scale.Y : 1f;
-                var sz = float.IsFinite(rp.Scale.Z) && MathF.Abs(rp.Scale.Z) > 0.0001f ? rp.Scale.Z : 1f;
-                var tx = float.IsFinite(rp.Translation.X) ? rp.Translation.X : 0f;
-                var ty = float.IsFinite(rp.Translation.Y) ? rp.Translation.Y : 0f;
-                var tz = float.IsFinite(rp.Translation.Z) ? rp.Translation.Z : 0f;
+                if (q.LengthSquared() < 0.0001f) q = Quaternion.Identity;
+                else q = Quaternion.Normalize(q);
 
                 var localMat =
-                    Matrix4x4.CreateScale(sx, sy, sz) *
+                    Matrix4x4.CreateScale(rp.Scale.X, rp.Scale.Y, rp.Scale.Z) *
                     Matrix4x4.CreateFromQuaternion(q) *
-                    Matrix4x4.CreateTranslation(tx, ty, tz);
+                    Matrix4x4.CreateTranslation(rp.Translation.X, rp.Translation.Y, rp.Translation.Z);
 
                 var res = localMat * parentMat;
                 worldMats[i] = res;
-                computed[i] = 2;
+                computed[i] = true;
                 return res;
             }
 
@@ -5085,346 +4950,11 @@ public sealed unsafe partial class GameModelAssetLoader(
                     continue;
 
                 var m = EvalRef(i);
-                worldMatricesByName.TryAdd(name, m);
                 restBoneWorld.TryAdd(name, m.Translation);
 
                 var pIdx = i < hkaSkel->ParentIndices.Length ? hkaSkel->ParentIndices[i] : (short)-1;
-                var pName = pIdx >= 0 && pIdx < hkaSkel->Bones.Length && pIdx != i
-                    ? hkaSkel->Bones[pIdx].Name.String
-                    : InferBoneParentFromName(name);
-                if (!string.Equals(pName, name, StringComparison.OrdinalIgnoreCase))
-                    boneParents.TryAdd(name, pName);
-            }
-        }
-    }
-
-    private void PopulateSklbRestBonesForPaths(
-        IEnumerable<string> mdlPaths,
-        string? assetCode,
-        string? humanBase,
-        Dictionary<string, Vector3> restWorld,
-        Dictionary<string, string?> boneParents,
-        int objectIdx = -1,
-        SubjectLandmarks? retargetTo = null,
-        bool overwriteExisting = false,
-        RetargetTransform? exactTransform = null)
-    {
-        var oldRestWorld = overwriteExisting && restWorld.Count > 0
-            ? new Dictionary<string, Vector3>(restWorld, StringComparer.OrdinalIgnoreCase)
-            : null;
-        var updatedBones = overwriteExisting
-            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            : null;
-        var baseCandidates = new List<string>();
-        var extraCandidates = new List<string>();
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void AddBase(string path)
-        {
-            if (seenPaths.Add(path))
-                baseCandidates.Add(path);
-        }
-
-        void AddExtra(string path)
-        {
-            if (seenPaths.Add(path))
-                extraCandidates.Add(path);
-        }
-
-        if (!string.IsNullOrWhiteSpace(humanBase))
-        {
-            var hm = Regex.Match(humanBase, @"\b(c\d{4})\b", RegexOptions.IgnoreCase);
-            if (hm.Success)
-            {
-                var c = hm.Groups[1].Value.ToLowerInvariant();
-                foreach (var rc in GetRaceFallbackChain(c, IsMaleHumanCode(c) ? (byte)0 : (byte)1))
-                    AddBase($"chara/human/{rc}/skeleton/base/b0001/skl_{rc}b0001.sklb");
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(assetCode))
-        {
-            var dm = Regex.Match(assetCode, @"\b(d\d{4})\b", RegexOptions.IgnoreCase);
-            if (dm.Success)
-            {
-                var d = dm.Groups[1].Value.ToLowerInvariant();
-                AddBase($"chara/demihuman/{d}/skeleton/base/b0001/skl_{d}b0001.sklb");
-            }
-
-            var mm = Regex.Match(assetCode, @"\b(m\d{4})\b", RegexOptions.IgnoreCase);
-            if (mm.Success)
-            {
-                var m = mm.Groups[1].Value.ToLowerInvariant();
-                AddBase($"chara/monster/{m}/skeleton/base/b0001/skl_{m}b0001.sklb");
-            }
-
-            var cm = Regex.Match(assetCode, @"\b(c\d{4})\b", RegexOptions.IgnoreCase);
-            if (cm.Success)
-            {
-                var c = cm.Groups[1].Value.ToLowerInvariant();
-                AddBase($"chara/human/{c}/skeleton/base/b0001/skl_{c}b0001.sklb");
-            }
-        }
-
-        foreach (var raw in mdlPaths)
-        {
-            if (string.IsNullOrWhiteSpace(raw))
-                continue;
-            var norm = NormalizeAssetPath(raw).ToLowerInvariant();
-
-            var demiMatch = Regex.Match(norm, @"chara/demihuman/(d\d{4})/", RegexOptions.IgnoreCase);
-            if (demiMatch.Success)
-            {
-                var d = demiMatch.Groups[1].Value;
-                var bMatch = Regex.Match(norm, @"/obj/body/(b\d{4})/", RegexOptions.IgnoreCase);
-                if (bMatch.Success)
-                    AddBase($"chara/demihuman/{d}/skeleton/base/{bMatch.Groups[1].Value}/skl_{d}{bMatch.Groups[1].Value}.sklb");
-                AddBase($"chara/demihuman/{d}/skeleton/base/b0001/skl_{d}b0001.sklb");
-            }
-
-            var monMatch = Regex.Match(norm, @"chara/monster/(m\d{4})/", RegexOptions.IgnoreCase);
-            if (monMatch.Success)
-            {
-                var m = monMatch.Groups[1].Value;
-                var bMatch = Regex.Match(norm, @"/obj/body/(b\d{4})/", RegexOptions.IgnoreCase);
-                if (bMatch.Success)
-                    AddBase($"chara/monster/{m}/skeleton/base/{bMatch.Groups[1].Value}/skl_{m}{bMatch.Groups[1].Value}.sklb");
-                AddBase($"chara/monster/{m}/skeleton/base/b0001/skl_{m}b0001.sklb");
-            }
-
-            var humFace = Regex.Match(norm, @"chara/human/(c\d{4})/obj/face/(f\d{4})/", RegexOptions.IgnoreCase);
-            if (humFace.Success)
-            {
-                var c = humFace.Groups[1].Value;
-                var f = humFace.Groups[2].Value;
-                AddBase($"chara/human/{c}/skeleton/base/b0001/skl_{c}b0001.sklb");
-                AddExtra($"chara/human/{c}/skeleton/face/{f}/skl_{c}{f}.sklb");
-            }
-
-            var humHair = Regex.Match(norm, @"chara/human/(c\d{4})/obj/hair/(h\d{4})/", RegexOptions.IgnoreCase);
-            if (humHair.Success)
-            {
-                var c = humHair.Groups[1].Value;
-                var h = humHair.Groups[2].Value;
-                AddBase($"chara/human/{c}/skeleton/base/b0001/skl_{c}b0001.sklb");
-                AddExtra($"chara/human/{c}/skeleton/hair/{h}/skl_{c}{h}.sklb");
-            }
-
-            var humBody = Regex.Match(norm, @"chara/human/(c\d{4})/obj/", RegexOptions.IgnoreCase);
-            if (humBody.Success)
-            {
-                var c = humBody.Groups[1].Value;
-                AddBase($"chara/human/{c}/skeleton/base/b0001/skl_{c}b0001.sklb");
-            }
-        }
-
-        var worldMatsByName = new Dictionary<string, Matrix4x4>(StringComparer.OrdinalIgnoreCase);
-
-        void ProcessSklbCandidate(string sklbPath, bool stopAfterFirstSuccess)
-        {
-            var bytes = ReadRawAssetBytes(sklbPath, objectIdx);
-            if (bytes is null || bytes.Length < 0x50)
-                return;
-
-            var sklb = HavokBinaryReader.ParseSklb(bytes);
-            if (sklb is null || sklb.BoneNames.Length == 0)
-                return;
-
-            var boneCount = sklb.BoneNames.Length;
-            var worldMats = new Matrix4x4[boneCount];
-            var computed = new byte[boneCount];
-
-            Matrix4x4 EvalSklbBone(int i)
-            {
-                if (i < 0 || i >= boneCount)
-                    return Matrix4x4.Identity;
-                if (computed[i] == 2)
-                    return worldMats[i];
-                if (computed[i] == 1)
-                    return Matrix4x4.Identity;
-                computed[i] = 1;
-
-                var bn = sklb.BoneNames[i];
-                var pIdx = i < sklb.ParentIndices.Length ? sklb.ParentIndices[i] : (short)-1;
-
-                if ((pIdx < 0 || pIdx >= boneCount || pIdx == i) &&
-                    !string.IsNullOrEmpty(bn) &&
-                    worldMatsByName.TryGetValue(bn, out var sharedRootMat))
-                {
-                    worldMats[i] = sharedRootMat;
-                    computed[i] = 2;
-                    return sharedRootMat;
-                }
-
-                var parentMat = Matrix4x4.Identity;
-                if (pIdx >= 0 && pIdx < boneCount && pIdx != i)
-                {
-                    parentMat = EvalSklbBone(pIdx);
-                }
-                else if (!string.IsNullOrEmpty(bn))
-                {
-                    var inferred = InferBoneParentFromName(bn);
-                    if (!string.IsNullOrEmpty(inferred) && worldMatsByName.TryGetValue(inferred, out var anchorMat))
-                        parentMat = anchorMat;
-                }
-
-                var tr = i < sklb.RefTranslations.Length ? sklb.RefTranslations[i] : Vector3.Zero;
-                var q = i < sklb.RefRotations.Length ? sklb.RefRotations[i] : Quaternion.Identity;
-                if (q.LengthSquared() < 0.0001f || !float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
-                    q = Quaternion.Identity;
-                else
-                    q = Quaternion.Normalize(q);
-
-                var sc = i < sklb.RefScales.Length ? sklb.RefScales[i] : Vector3.One;
-                var sx = float.IsFinite(sc.X) && MathF.Abs(sc.X) > 0.0001f ? sc.X : 1f;
-                var sy = float.IsFinite(sc.Y) && MathF.Abs(sc.Y) > 0.0001f ? sc.Y : 1f;
-                var sz = float.IsFinite(sc.Z) && MathF.Abs(sc.Z) > 0.0001f ? sc.Z : 1f;
-
-                var localMat =
-                    Matrix4x4.CreateScale(sx, sy, sz) *
-                    Matrix4x4.CreateFromQuaternion(q) *
-                    Matrix4x4.CreateTranslation(
-                        float.IsFinite(tr.X) ? tr.X : 0f,
-                        float.IsFinite(tr.Y) ? tr.Y : 0f,
-                        float.IsFinite(tr.Z) ? tr.Z : 0f);
-
-                var res = localMat * parentMat;
-                worldMats[i] = res;
-                computed[i] = 2;
-                return res;
-            }
-
-            var localPositions = new Dictionary<string, Vector3>(boneCount, StringComparer.OrdinalIgnoreCase);
-            for (var i = 0; i < boneCount; i++)
-            {
-                var name = sklb.BoneNames[i];
-                if (string.IsNullOrEmpty(name))
-                    continue;
-                var m = EvalSklbBone(i);
-                if (retargetTo is null)
-                    worldMatsByName.TryAdd(name, m);
-                localPositions.TryAdd(name, m.Translation);
-            }
-
-            var srcGroundY = 0f;
-            var srcNeckY = 1.43f;
-            var srcNeckCenter = new Vector3(0f, 1.43f, 0f);
-            var srcShoulderHalfX = 0.155f;
-            var scaleX = 1f;
-            var scaleY = 1f;
-            var scaleZ = 1f;
-            var neckShiftX = 0f;
-            var neckShiftZ = 0f;
-            var srcSpanY = 1.43f;
-
-            if (retargetTo is not null)
-            {
-                if (localPositions.TryGetValue("j_asi_c_l", out var anklePos) && anklePos.Y < 0.35f)
-                    srcGroundY = MathF.Max(-0.02f, anklePos.Y - 0.065f);
-                if (localPositions.TryGetValue("j_kubi", out var kubiPos))
-                {
-                    srcNeckY = kubiPos.Y;
-                    srcNeckCenter = kubiPos;
-                }
-                if (localPositions.TryGetValue("j_ude_a_l", out var armL) &&
-                    localPositions.TryGetValue("j_ude_a_r", out var armR) &&
-                    MathF.Abs(armL.X - armR.X) > 0.14f)
-                {
-                    srcShoulderHalfX = MathF.Abs(armL.X - armR.X) * 0.5f;
-                }
-
-                var targetSpanY = MathF.Max(0.42f, retargetTo.TargetNeckY - retargetTo.TargetGroundY);
-                srcSpanY = MathF.Max(0.42f, srcNeckY - srcGroundY);
-                scaleY = Math.Clamp(targetSpanY / srcSpanY, 0.48f, 1.85f);
-                var rawScaleX = Math.Clamp(retargetTo.TargetShoulderHalfX / MathF.Max(0.08f, srcShoulderHalfX), 0.45f, 1.85f);
-                scaleX = Math.Clamp(rawScaleX, scaleY * 0.82f, scaleY * 1.12f);
-                scaleZ = (scaleX + scaleY) * 0.5f;
-                neckShiftX = retargetTo.TargetNeckCenter.X - srcNeckCenter.X * scaleX;
-                neckShiftZ = retargetTo.TargetNeckCenter.Z - srcNeckCenter.Z * scaleZ;
-            }
-
-            for (var i = 0; i < boneCount; i++)
-            {
-                var name = sklb.BoneNames[i];
-                if (string.IsNullOrEmpty(name))
-                    continue;
-
-                var pos = localPositions[name];
-                if (exactTransform.HasValue)
-                {
-                    pos = exactTransform.Value.Apply(pos);
-                }
-                else if (retargetTo is not null)
-                {
-                    var t = Math.Clamp((pos.Y - srcGroundY) / srcSpanY, 0f, 1.15f);
-                    pos = new Vector3(
-                        pos.X * scaleX + neckShiftX * t,
-                        retargetTo.TargetGroundY + (pos.Y - srcGroundY) * scaleY,
-                        pos.Z * scaleZ + neckShiftZ * t);
-                }
-
-                if (overwriteExisting)
-                {
-                    restWorld[name] = pos;
-                    updatedBones?.Add(name);
-                }
-                else
-                {
-                    restWorld.TryAdd(name, pos);
-                }
-
-                var pIdx = i < sklb.ParentIndices.Length ? sklb.ParentIndices[i] : (short)-1;
-                var pName = pIdx >= 0 && pIdx < boneCount && pIdx != i
-                    ? sklb.BoneNames[pIdx]
-                    : InferBoneParentFromName(name);
-                if (!string.Equals(pName, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (overwriteExisting)
-                        boneParents[name] = pName;
-                    else
-                        boneParents.TryAdd(name, pName);
-                }
-            }
-
-            if (stopAfterFirstSuccess)
-                worldMatsByName.TryAdd("__done_human_base__", Matrix4x4.Identity);
-        }
-
-        // If supplementing a humanBase fallback chain, stop once the first valid fallback .sklb loads
-        var isHumanFallbackSupplement = !string.IsNullOrWhiteSpace(humanBase) && extraCandidates.Count == 0;
-        foreach (var path in baseCandidates)
-        {
-            ProcessSklbCandidate(path, isHumanFallbackSupplement);
-            if (isHumanFallbackSupplement && worldMatsByName.ContainsKey("__done_human_base__"))
-                break;
-        }
-
-        foreach (var path in extraCandidates)
-            ProcessSklbCandidate(path, false);
-
-        // When translating a Demihuman skeleton to a Human rig, keep Demihuman-only appendage bones
-        // (wings, feathers, ears, skirts) anchored cleanly onto their updated Human parent joints.
-        if (overwriteExisting && oldRestWorld is not null && updatedBones is { Count: > 0 })
-        {
-            foreach (var kv in oldRestWorld)
-            {
-                var bn = kv.Key;
-                if (updatedBones.Contains(bn))
-                    continue;
-
-                var cur = boneParents.TryGetValue(bn, out var p) ? p : InferBoneParentFromName(bn);
-                var guard = 0;
-                while (!string.IsNullOrWhiteSpace(cur) && guard++ < 24)
-                {
-                    if (updatedBones.Contains(cur) &&
-                        oldRestWorld.TryGetValue(cur, out var oldAnchor) &&
-                        restWorld.TryGetValue(cur, out var newAnchor))
-                    {
-                        restWorld[bn] = kv.Value + (newAnchor - oldAnchor);
-                        break;
-                    }
-                    cur = boneParents.TryGetValue(cur, out var nextP) ? nextP : InferBoneParentFromName(cur);
-                }
+                var pName = pIdx >= 0 && pIdx < hkaSkel->Bones.Length ? hkaSkel->Bones[pIdx].Name.String : null;
+                boneParents.TryAdd(name, pName);
             }
         }
     }

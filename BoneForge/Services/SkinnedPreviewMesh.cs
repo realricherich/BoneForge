@@ -102,13 +102,13 @@ public static class SkinnedPreviewMesh
             ["j_kao"] = "j_kubi",
             ["j_sako_l"] = "j_sebo_c",
             ["j_sako_r"] = "j_sebo_c",
-            ["j_ude_a_l"] = "j_sako_l",
+            ["j_ude_a_l"] = "j_sebo_c",
             ["j_ude_b_l"] = "j_ude_a_l",
             ["j_te_l"] = "j_ude_b_l",
             ["n_hkata_l"] = "j_ude_a_l",
             ["n_hhiji_l"] = "j_ude_b_l",
             ["n_hte_l"] = "j_te_l",
-            ["j_ude_a_r"] = "j_sako_r",
+            ["j_ude_a_r"] = "j_sebo_c",
             ["j_ude_b_r"] = "j_ude_a_r",
             ["j_te_r"] = "j_ude_b_r",
             ["n_hkata_r"] = "j_ude_a_r",
@@ -283,7 +283,7 @@ public static class SkinnedPreviewMesh
             {
                 if (!string.Equals(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(kv.Value) &&
-                    (!string.Equals(kv.Value, "n_root", StringComparison.OrdinalIgnoreCase) || !parentByName.ContainsKey(kv.Key)))
+                    !parentByName.ContainsKey(kv.Key))
                     parentByName[kv.Key] = kv.Value;
             }
             foreach (var bn in model.BoneNames)
@@ -439,7 +439,7 @@ public static class SkinnedPreviewMesh
             {
                 if (!string.Equals(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(kv.Value) &&
-                    (!string.Equals(kv.Value, "n_root", StringComparison.OrdinalIgnoreCase) || !CanonicalParentMap.ContainsKey(kv.Key)))
+                    !CanonicalParentMap.ContainsKey(kv.Key))
                     parentByName[kv.Key] = kv.Value;
             }
             foreach (var bn in model.BoneNames)
@@ -464,7 +464,6 @@ public static class SkinnedPreviewMesh
             ? MathF.Max(0.4f, model.BoundsMax.Y - model.BoundsMin.Y)
             : 1.72f;
         var heightRatio = modelHeight / 1.72f;
-        var relOffsetScale = model is not null ? Math.Clamp(heightRatio, 0.72f, 1.25f) : 1f;
         var visitingSnap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         Vector3 ResolveSnapshotWorld(string name, int depth = 0)
@@ -484,18 +483,8 @@ public static class SkinnedPreviewMesh
                         : b.ParentName;
                     if (!parentByName.ContainsKey(name))
                         parentByName[name] = pName;
-
-                    if (b.ModelPosition.HasValue)
-                    {
-                        restWorld[name] = b.ModelPosition.Value;
-                        return b.ModelPosition.Value;
-                    }
-
                     var pw = !string.IsNullOrEmpty(pName) ? ResolveSnapshotWorld(pName, depth + 1) : Vector3.Zero;
-                    var offsetScale = model is null
-                        ? 1f
-                        : (b.IsInjected ? relOffsetScale : heightRatio);
-                    var pos = pw + b.LocalTranslation * offsetScale;
+                    var pos = pw + b.LocalTranslation * (model is not null && !b.IsInjected ? heightRatio : 1f);
                     restWorld[name] = pos;
                     return pos;
                 }
@@ -540,7 +529,7 @@ public static class SkinnedPreviewMesh
                     pName = "n_root";
                 parentByName[r.BoneName] = pName;
                 var pPos = ResolveSnapshotWorld(pName);
-                restWorld[r.BoneName] = pPos + r.ReferenceTranslation * relOffsetScale;
+                restWorld[r.BoneName] = pPos + r.ReferenceTranslation * heightRatio;
             }
         }
 

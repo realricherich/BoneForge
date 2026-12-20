@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import time
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -26,6 +27,7 @@ PUBLIC_MANIFEST_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.json"
 REPO_JSON_PATH = ROOT / "public" / "repo.json"
 LATEST_ZIP_PATH = PUBLIC_PLUGIN_DIR / "latest.zip"
 DEVPLUGIN_ZIP_PATH = ROOT / "BoneForge" / "devPlugin" / "BoneForge.zip"
+GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/repo.json"
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
 
@@ -41,24 +43,50 @@ BUMP_TIERS: dict[str, int] = {
 }
 
 
-def read_current_version() -> tuple[int, int, int, int]:
-    text = CSPROJ_PATH.read_text(encoding="utf-8")
-    m = re.search(r"<Version>\s*([^<\s]+)\s*</Version>", text)
-    if not m:
-        return (1, 0, 0, 0)
-    vm = VERSION_RE.match(m.group(1))
+def parse_version(raw: str | None) -> tuple[int, int, int, int] | None:
+    if not raw:
+        return None
+    vm = VERSION_RE.match(raw.strip())
     if not vm:
-        return (1, 0, 0, 0)
+        return None
     return tuple(int(x) for x in vm.groups())  # type: ignore[return-value]
 
 
-def compute_bumped_version(tier: str) -> str:
+def format_version(parts: tuple[int, int, int, int]) -> str:
+    return f"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}"
+
+
+def read_current_version() -> tuple[int, int, int, int]:
+    text = CSPROJ_PATH.read_text(encoding="utf-8")
+    m = re.search(r"<Version>\s*([^<\s]+)\s*</Version>", text)
+    parsed = parse_version(m.group(1)) if m else None
+    return parsed if parsed is not None else (1, 0, 0, 0)
+
+
+def read_github_version() -> tuple[int, int, int, int] | None:
+    try:
+        req = urllib.request.Request(
+            GITHUB_REPO_JSON_URL,
+            headers={"User-Agent": "BoneForge-Versioner/1.0", "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, dict) and entry.get("InternalName") == "BoneForge":
+                    return parse_version(str(entry.get("AssemblyVersion", "")))
+    except Exception:
+        return None
+    return None
+
+
+def compute_bumped_version(tier: str, base_version: tuple[int, int, int, int] | None = None) -> str:
     key = tier.strip().lower()
     if key not in BUMP_TIERS:
         valid = ", ".join(sorted(BUMP_TIERS))
         raise ValueError(f"Unknown bump tier '{tier}'. Valid tiers: {valid}")
 
-    parts = list(read_current_version())
+    parts = list(base_version if base_version is not None else read_current_version())
     idx = BUMP_TIERS[key]
     parts[idx] += 1
     for i in range(idx + 1, 4):
@@ -148,11 +176,13 @@ def main() -> None:
         "--bump",
         choices=sorted(BUMP_TIERS),
         help=(
-            "Bump version tier and reset trailing segments to 0: "
+            "Bump version tier only if local version matches/is behind GitHub "
+            "(else stay at the current unpushed version): "
             "minor-fix (*.*.*.X), major-fix/minor-change (*.*.X.0), "
             "major-update (*.X.0.0), rework (X.0.0.0)"
         ),
     )
+    parser.add_argument("--force", action="store_true", help="Force bump even if local version is ahead of GitHub")
     parser.add_argument("--apply-version", type=str, help="Explicitly apply a 4-part version")
     parser.add_argument("--repack-only", action="store_true", help="Only repack plugin zips")
     args = parser.parse_args()
@@ -168,9 +198,19 @@ def main() -> None:
         return
 
     if args.bump:
-        next_ver = compute_bumped_version(args.bump)
+        local_ver = read_current_version()
+        gh_ver = None if args.force else read_github_version()
+        if gh_ver is not None and local_ver > gh_ver:
+            print(
+                f"Skipped bump: local version {format_version(local_ver)} is already ahead of "
+                f"GitHub ({format_version(gh_ver)}); staying at {format_version(local_ver)}."
+            )
+            return
+
+        base_ver = max(local_ver, gh_ver) if gh_ver is not None else local_ver
+        next_ver = compute_bumped_version(args.bump, base_ver)
         apply_version(next_ver)
-        print(f"Bumped version to {next_ver} ({args.bump})")
+        print(f"Bumped version to {next_ver} ({args.bump}; GitHub was {format_version(gh_ver) if gh_ver else 'unknown'})")
         return
 
     parser.print_help()

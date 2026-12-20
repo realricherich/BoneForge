@@ -164,16 +164,28 @@ public sealed class GlamourerNpcProfile
     public string ProfileName { get; set; } = string.Empty;
     public string ActorNamePattern { get; set; } = string.Empty;
     public uint ModelId { get; set; } = 0;
+    public string TargetHumanBaseCode { get; set; } = "c0201";
+    public string NativeAssetDataPath { get; set; } = string.Empty;
+    public string NativeSkeletonPath { get; set; } = string.Empty;
     public string DesignData { get; set; } = string.Empty;
     public bool AutoApply { get; set; } = true;
     public bool ApplyEquipment { get; set; } = true;
     public bool ApplyCustomization { get; set; } = true;
     public bool PreserveBonesAndAnimations { get; set; } = true;
     public bool CutsceneSafeMode { get; set; } = true;
+    public bool TranslateNativeMotionsToHuman { get; set; } = true;
     public bool ForceHumanModelIdForDemiHuman { get; set; } = true;
+    public bool InjectBodyModelAndBones { get; set; } = true;
+    public string BodyModKit { get; set; } = "Auto";
+    public string BodyModSourcePath { get; set; } = string.Empty;
+    public string BodyModSourceLabel { get; set; } = string.Empty;
+    public string CustomSkinTexPath { get; set; } = string.Empty;
+    public Dictionary<string, string> CustomModFileOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<BoneInjectionRule> BoneRules { get; set; } = [];
     public string SourceDesignIdentifier { get; set; } = string.Empty;
     public string SourceDesignFilePath { get; set; } = string.Empty;
     public bool SyncWithGlamourerDesign { get; set; } = true;
+    public List<ParentBoneDatapathSwap> ParentBoneDatapathSwaps { get; set; } = [];
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public GlamourerNpcProfile Clone() => new()
@@ -182,17 +194,50 @@ public sealed class GlamourerNpcProfile
         ProfileName = ProfileName,
         ActorNamePattern = ActorNamePattern,
         ModelId = ModelId,
+        TargetHumanBaseCode = TargetHumanBaseCode,
+        NativeAssetDataPath = NativeAssetDataPath,
+        NativeSkeletonPath = NativeSkeletonPath,
         DesignData = DesignData,
         AutoApply = AutoApply,
         ApplyEquipment = ApplyEquipment,
         ApplyCustomization = ApplyCustomization,
         PreserveBonesAndAnimations = PreserveBonesAndAnimations,
         CutsceneSafeMode = CutsceneSafeMode,
+        TranslateNativeMotionsToHuman = TranslateNativeMotionsToHuman,
         ForceHumanModelIdForDemiHuman = ForceHumanModelIdForDemiHuman,
+        InjectBodyModelAndBones = InjectBodyModelAndBones,
+        BodyModKit = BodyModKit,
+        BodyModSourcePath = BodyModSourcePath,
+        BodyModSourceLabel = BodyModSourceLabel,
+        CustomSkinTexPath = CustomSkinTexPath,
+        CustomModFileOverrides = CustomModFileOverrides is not null
+            ? new Dictionary<string, string>(CustomModFileOverrides, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+        BoneRules = BoneRules?.Select(r => r.Clone()).ToList() ?? [],
         SourceDesignIdentifier = SourceDesignIdentifier,
         SourceDesignFilePath = SourceDesignFilePath,
         SyncWithGlamourerDesign = SyncWithGlamourerDesign,
+        ParentBoneDatapathSwaps = ParentBoneDatapathSwaps?.Select(s => s.Clone()).ToList() ?? [],
         UpdatedAt = UpdatedAt,
     };
 }
 
+public sealed class ParentBoneDatapathSwap
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string ParentBoneName { get; set; } = "j_sebo_c";
+    public string TargetRaceCode { get; set; } = "c0201";
+    public string OriginalDataPath { get; set; } = string.Empty;
+    public string ReplacementDataPath { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
+
+    public ParentBoneDatapathSwap Clone() => new()
+    {
+        Id = Id,
+        ParentBoneName = ParentBoneName,
+        TargetRaceCode = TargetRaceCode,
+        OriginalDataPath = OriginalDataPath,
+        ReplacementDataPath = ReplacementDataPath,
+        Enabled = Enabled,
+    };
+}

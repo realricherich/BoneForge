@@ -208,29 +208,44 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
         var resolvedAsset = assetCode ?? $"m{snapshot.ModelId:D4}";
         var liveAddr = liveTarget?.Address ?? nint.Zero;
 
+        var profileForcesBody = activeGlamourerProfile is { InjectBodyModelAndBones: true }
+            || activeGlamourerProfile is { CustomModFileOverrides.Count: > 0 }
+            || (activeGlamourerProfile is not null && !string.IsNullOrWhiteSpace(activeGlamourerProfile.CustomSkinTexPath));
         BodyModLiveOverride? liveOverride = null;
-        if (BodyModPreset != BodyModProportionPreset.Native || bodyModStatus is not null || activeBodyModPayload is not null || hasInjectedHumanBones)
+        if (BodyModPreset != BodyModProportionPreset.Native || bodyModStatus is not null || activeBodyModPayload is not null || hasInjectedHumanBones || profileForcesBody)
         {
-            var effPreset = BodyModPreset;
-            if (effPreset == BodyModProportionPreset.Native)
-                effPreset = bodyModStatus?.Preset ?? BodyModProportionPreset.Gen3;
-            var effName = bodyModStatus?.BodyModName ?? (hasInjectedHumanBones && BodyModPreset == BodyModProportionPreset.Native ? "Smallclothes + Human Skin" : BodyModNames[(int)effPreset]);
             var effBase = !string.IsNullOrWhiteSpace(targetHumanBaseCode)
                 ? targetHumanBaseCode
-                : (bodyModStatus?.HumanBaseCode ?? "c0201");
-            liveOverride = new BodyModLiveOverride(effPreset, effName, effBase, activeBodyModPayload, hasInjectedHumanBones);
+                : !string.IsNullOrWhiteSpace(activeGlamourerProfile?.TargetHumanBaseCode)
+                    ? activeGlamourerProfile!.TargetHumanBaseCode
+                    : (bodyModStatus?.HumanBaseCode ?? "c0201");
+            var isMaleBase = effBase.ToLowerInvariant() is "c0101" or "c0104" or "c0301" or "c0501" or "c0504" or "c0701" or "c0704" or "c0901" or "c1101" or "c1301" or "c1304" or "c1501" or "c1701";
+            var defaultGenderPreset = isMaleBase ? BodyModProportionPreset.Tbse : BodyModProportionPreset.BiboPlus;
+
+            var effPreset = BodyModPreset;
+            if (effPreset == BodyModProportionPreset.Native)
+            {
+                effPreset = ResolveProfileKitPreset(activeGlamourerProfile?.BodyModKit)
+                    ?? bodyModStatus?.Preset
+                    ?? defaultGenderPreset;
+            }
+            var effName = bodyModStatus?.BodyModName
+                ?? (BodyModPreset == BodyModProportionPreset.Native
+                    ? (isMaleBase ? "TBSE (Male Default Body + Bones)" : "Bibo+ (Female Default Body + Bones)")
+                    : BodyModNames[(int)effPreset]);
+            liveOverride = new BodyModLiveOverride(effPreset, effName, effBase, activeBodyModPayload, hasInjectedHumanBones || profileForcesBody);
         }
 
         var mergedSig = mergedEnpcRowIds is { Count: > 1 } ? $"|m:{string.Join(",", mergedEnpcRowIds)}" : string.Empty;
         var overrideTag = liveOverride is not null
-            ? $"{(int)liveOverride.Preset}:{liveOverride.BodyModName}:{liveOverride.HumanBaseCode}:{liveOverride.ForceSmallclothesAndBodyTex}:{liveOverride.Payload?.RawSkinTexSourceName ?? "kit"}"
+            ? $"{(int)liveOverride.Preset}:{liveOverride.BodyModName}:{liveOverride.HumanBaseCode}:{liveOverride.ForceSmallclothesAndBodyTex}:{liveOverride.Payload?.RawSkinTexSourceName ?? "kit"}:{liveOverride.Payload?.ExtractedFilePathsByGamePath.Count ?? 0}"
             : $"native:{targetHumanBaseCode ?? "auto"}";
-        var glamSig = activeGlamourerProfile is not null && !string.IsNullOrWhiteSpace(activeGlamourerProfile.DesignData)
-            ? $"|glam:{activeGlamourerProfile.Id}:{activeGlamourerProfile.UpdatedAt.UtcTicks}:{activeGlamourerProfile.ApplyEquipment}:{activeGlamourerProfile.ApplyCustomization}"
+        var glamSig = activeGlamourerProfile is not null && PenumbraGlamourerIpc.HasAnyProfileEffect(activeGlamourerProfile)
+            ? $"|glam:{activeGlamourerProfile.Id}:{activeGlamourerProfile.UpdatedAt.UtcTicks}:{activeGlamourerProfile.ApplyEquipment}:{activeGlamourerProfile.ApplyCustomization}:{activeGlamourerProfile.InjectBodyModelAndBones}:{activeGlamourerProfile.BodyModKit}:{activeGlamourerProfile.TargetHumanBaseCode}:{activeGlamourerProfile.CustomSkinTexPath}:{activeGlamourerProfile.CustomModFileOverrides?.Count ?? 0}:{activeGlamourerProfile.BoneRules?.Count ?? 0}"
             : string.Empty;
         var modelHash = $"{resolvedKey}|{resolvedName}|{resolvedAsset}|{snapshot.ModelId}|{enpcRowId}{mergedSig}|{liveAddr}|{overrideTag}{glamSig}";
 
-        // Show a single compact status line only when a Body Mod swap or Glamourer design is active
+        // Show a single compact status line only when a Body Mod swap or saved NPC profile is active
         if (bodyModStatus is not null || BodyModPreset != BodyModProportionPreset.Native || hasInjectedHumanBones || activeGlamourerProfile is not null)
         {
             var parts = new List<string>(3);
@@ -247,7 +262,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                 var stateTag = bodyModStatus.PenumbraRecognizedAsHuman
                     ? $"Penumbra Human ({bodyModStatus.HumanBaseCode} · {bodyModStatus.CollectionName})"
                     : bodyModStatus.GlamourerHumanActive
-                        ? $"Glamourer Human ({bodyModStatus.HumanBaseCode})"
+                        ? $"Human Swap ({bodyModStatus.HumanBaseCode})"
                         : bodyModStatus.IsDemiHuman
                             ? $"Viewer Human ({bodyModStatus.HumanBaseCode})"
                             : "Live in Viewer";
@@ -259,7 +274,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
             }
 
             if (activeGlamourerProfile is not null)
-                parts.Add($"Glamourer: {activeGlamourerProfile.ProfileName}");
+                parts.Add($"Profile: {activeGlamourerProfile.ProfileName}");
 
             ImGui.TextColored(badgeColor, string.Join("   |   ", parts));
         }
@@ -434,14 +449,27 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                 .GroupBy(r => r.BoneName, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-            var projectedBones = new List<(NativeBoneInfo Bone, Vector2 Screen, float Depth, bool IsSelected)>();
+            var projectedBones = new List<(NativeBoneInfo Bone, Vector3 WorldPos, Vector2 Screen, float Depth, bool IsSelected)>();
             var seenProjected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            static bool IsValidOverlayPoint(string boneName, Vector3 p)
+            {
+                if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+                    return false;
+                if (boneName.Equals("n_root", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (boneName.StartsWith("j_asi_c", StringComparison.OrdinalIgnoreCase) ||
+                    boneName.StartsWith("j_asi_d", StringComparison.OrdinalIgnoreCase) ||
+                    boneName.StartsWith("j_asi_e", StringComparison.OrdinalIgnoreCase))
+                    return p.LengthSquared() >= 0.0009f;
+                return p.LengthSquared() >= 0.0081f;
+            }
 
             foreach (var bone in snapshot.Bones)
             {
                 if (!bone.IsInjected && !_showNativeBones)
                     continue;
-                if (!slot.WorldBones.TryGetValue(bone.Name, out var wp))
+                if (!slot.WorldBones.TryGetValue(bone.Name, out var wp) || !IsValidOverlayPoint(bone.Name, wp))
                     continue;
                 if (!seenProjected.Add(bone.Name))
                     continue;
@@ -449,36 +477,10 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                 var proj = ProjectToCanvas(wp, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
                 var isSel = !string.IsNullOrEmpty(selectedBoneName) &&
                             string.Equals(bone.Name, selectedBoneName, StringComparison.OrdinalIgnoreCase);
-                projectedBones.Add((bone, proj.Screen, proj.Depth, isSel));
+                projectedBones.Add((bone, wp, proj.Screen, proj.Depth, isSel));
             }
 
-            // Also project full native skeletal joints loaded from .sklb / .mdl that catalog summaries omit (e.g. arms, hands, legs, feet)
-            if (_showNativeBones && activeModel is not null)
-            {
-                foreach (var bn in activeModel.RestBoneWorldPositions.Keys)
-                {
-                    if (seenProjected.Contains(bn))
-                        continue;
-                    if (bn.Equals("n_throw", StringComparison.OrdinalIgnoreCase) ||
-                        bn.Equals("b_throw", StringComparison.OrdinalIgnoreCase) ||
-                        bn.Equals("n_offset", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    if (!slot.WorldBones.TryGetValue(bn, out var wp))
-                        continue;
-                    if (!seenProjected.Add(bn))
-                        continue;
-
-                    var modelParent = activeModel.BoneParents.TryGetValue(bn, out var mp) && !string.IsNullOrWhiteSpace(mp)
-                        ? mp
-                        : SkinnedPreviewMesh.InferCanonicalParent(bn) ?? string.Empty;
-                    var synthBone = new NativeBoneInfo(0, -1, bn, -1, modelParent, Vector3.Zero, false, wp);
-                    var proj = ProjectToCanvas(wp, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
-                    var isSel = !string.IsNullOrEmpty(selectedBoneName) &&
-                                string.Equals(bn, selectedBoneName, StringComparison.OrdinalIgnoreCase);
-                    projectedBones.Add((synthBone, proj.Screen, proj.Depth, isSel));
-                }
-            }
-
+            var maxSegmentDist = MathF.Max(1.15f, boundsRadius * 1.15f);
             foreach (var item in projectedBones)
             {
                 var parentName = item.Bone.ParentName;
@@ -490,8 +492,10 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                     if (activeModel is not null &&
                         activeModel.BoneParents.TryGetValue(item.Bone.Name, out var modelParent) &&
                         !string.IsNullOrWhiteSpace(modelParent) &&
+                        !string.Equals(modelParent, "n_root", StringComparison.OrdinalIgnoreCase) &&
                         !string.Equals(modelParent, item.Bone.Name, StringComparison.OrdinalIgnoreCase) &&
-                        slot.WorldBones.ContainsKey(modelParent))
+                        slot.WorldBones.TryGetValue(modelParent, out var mpw) &&
+                        IsValidOverlayPoint(modelParent, mpw))
                     {
                         parentName = modelParent;
                     }
@@ -499,17 +503,32 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                     {
                         var inferredParent = SkinnedPreviewMesh.InferCanonicalParent(item.Bone.Name);
                         if (!string.IsNullOrWhiteSpace(inferredParent) &&
+                            !string.Equals(inferredParent, "n_root", StringComparison.OrdinalIgnoreCase) &&
                             !string.Equals(inferredParent, item.Bone.Name, StringComparison.OrdinalIgnoreCase) &&
-                            slot.WorldBones.ContainsKey(inferredParent))
+                            slot.WorldBones.TryGetValue(inferredParent, out var ipw) &&
+                            IsValidOverlayPoint(inferredParent, ipw))
                         {
                             parentName = inferredParent;
                         }
                     }
                 }
 
+                var isRootChild = string.Equals(item.Bone.Name, "n_hara", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(item.Bone.Name, "j_kosi", StringComparison.OrdinalIgnoreCase);
+
+                // Never draw stray spikes from non-root bones (circlet, fingers, limbs) straight down to origin (0,0,0)
+                if (string.Equals(parentName, "n_root", StringComparison.OrdinalIgnoreCase) && !isRootChild)
+                    continue;
+
                 if (string.IsNullOrEmpty(parentName) ||
                     string.Equals(parentName, item.Bone.Name, StringComparison.OrdinalIgnoreCase) ||
                     !slot.WorldBones.TryGetValue(parentName, out var pw))
+                    continue;
+
+                if (!IsValidOverlayPoint(parentName, pw) && !isRootChild)
+                    continue;
+
+                if (!isRootChild && Vector3.Distance(pw, item.WorldPos) > maxSegmentDist)
                     continue;
 
                 var pp = ProjectToCanvas(pw, boundsCenter, boundsRadius, canvasPos, canvasSize, rw, rh);
@@ -519,7 +538,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
                     ? ImGui.GetColorU32(new Vector4(0.98f, 0.72f, 0.22f, 0.96f))
                     : item.Bone.IsInjected
                         ? ImGui.GetColorU32(new Vector4(0.28f, 0.65f, 1.0f, 0.90f))
-                        : ImGui.GetColorU32(new Vector4(0.78f, 0.85f, 0.94f, 0.48f));
+                        : ImGui.GetColorU32(new Vector4(0.78f, 0.85f, 0.94f, _showNativeBones ? 0.50f : 0.34f));
                 drawList.AddLine(pp.Screen, item.Screen, lc, isSyncedLink ? 2.6f : item.Bone.IsInjected ? 2.0f : 1.25f);
             }
 
@@ -941,6 +960,22 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
         var sx = canvasPos.X + (tx / rw) * canvasSize.X;
         var sy = canvasPos.Y + (ty / rh) * canvasSize.Y;
         return (new Vector2(sx, sy), depth);
+    }
+
+    private static BodyModProportionPreset? ResolveProfileKitPreset(string? kitName)
+    {
+        if (string.IsNullOrWhiteSpace(kitName) || string.Equals(kitName, "Auto", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return kitName.Trim().ToLowerInvariant() switch
+        {
+            "yas" or "yas (female)" => BodyModProportionPreset.Yas,
+            "tbse" or "tbse (male)" => BodyModProportionPreset.Tbse,
+            "bibo+" or "bibo" => BodyModProportionPreset.BiboPlus,
+            "ivcs2" or "ivcs" => BodyModProportionPreset.Ivcs2,
+            "gen3" => BodyModProportionPreset.Gen3,
+            "vanilla" or "native" => BodyModProportionPreset.Native,
+            _ => null,
+        };
     }
 
     public void Dispose()

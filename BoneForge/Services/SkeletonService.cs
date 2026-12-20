@@ -18,8 +18,7 @@ public sealed record NativeBoneInfo(
     short ParentIndex,
     string ParentName,
     Vector3 LocalTranslation,
-    bool IsInjected,
-    Vector3? ModelPosition = null);
+    bool IsInjected);
 
 public sealed record ActorSkeletonSnapshot(
     uint ObjectIndex,
@@ -37,11 +36,9 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 {
     private sealed class ActorVirtualState
     {
-        public Dictionary<string, (int PartialIdx, int BoneIdx)> NativePartialMap { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, Matrix4x4> VirtualModelTransforms { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> NativeIndexMap { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Matrix4x4> VirtualModelTransforms { get; } = new(StringComparer.Ordinal);
         public List<NativeBoneInfo> InjectedBoneSnapshots { get; } = [];
-        public nint LastDrawObjPtr;
-        public int LastRulesHash;
     }
 
     private readonly Dictionary<nint, ActorVirtualState> _actorStates = [];
@@ -137,7 +134,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             short parentIdx = -1;
             if (!string.IsNullOrEmpty(parentName) && indexByName.TryGetValue(parentName, out var resolvedIdx))
                 parentIdx = (short)resolvedIdx;
-            else if (i > 0 && string.IsNullOrEmpty(parentName))
+            else if (i > 0)
             {
                 parentName = "n_root";
                 parentIdx = indexByName.TryGetValue("n_root", out var rootIdx) ? (short)rootIdx : (short)0;
@@ -156,10 +153,13 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         var nextIdx = nativeBoneNames.Count;
         var resolvedMap = new Dictionary<string, int>(indexByName, StringComparer.OrdinalIgnoreCase);
 
-        void AppendCatalogRule(BoneInjectionRule rule)
+        foreach (var rule in activeRules)
         {
-            if (!rule.Enabled || indexByName.ContainsKey(rule.BoneName) || resolvedMap.ContainsKey(rule.BoneName))
-                return;
+            if (!rule.Enabled)
+                continue;
+
+            if (indexByName.ContainsKey(rule.BoneName))
+                continue;
 
             var parentName = ResolveCatalogParent(rule, resolvedMap);
             rule.ResolvedParentBone = parentName;
@@ -177,12 +177,6 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 rule.ReferenceTranslation + rule.LiveTranslation,
                 true));
         }
-
-        foreach (var rule in activeRules)
-            AppendCatalogRule(rule);
-
-        foreach (var facialRule in BodyModPacks.UniversalFacialBones)
-            AppendCatalogRule(facialRule);
 
         var maxSlot = bones.Count > 0 ? bones.Max(b => b.PartialSkeletonIndex) + 1 : 1;
         return new ActorSkeletonSnapshot(
@@ -225,7 +219,6 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         var bones = new List<NativeBoneInfo>();
         var partialCount = skeleton->PartialSkeletonCount;
-        var worldMatricesByName = new Dictionary<string, Matrix4x4>(StringComparer.OrdinalIgnoreCase);
 
         for (var p = 0; p < partialCount; p++)
         {
@@ -237,86 +230,6 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             var hkaSkel = pose->Skeleton;
             var boneCount = hkaSkel->Bones.Length;
             var localPose = pose->LocalPose;
-            var modelPose = pose->ModelPose;
-            var refPose = hkaSkel->ReferencePose;
-            var useRefPose = refPose.Length >= boneCount && boneCount > 0;
-
-            var worldMats = new Matrix4x4[boneCount];
-            var computed = new byte[boneCount]; // 0 = unvisited, 1 = visiting, 2 = done
-
-            Matrix4x4 EvalBindWorld(int idx)
-            {
-                if (idx < 0 || idx >= boneCount)
-                    return Matrix4x4.Identity;
-                if (computed[idx] == 2)
-                    return worldMats[idx];
-                if (computed[idx] == 1)
-                    return Matrix4x4.Identity;
-                computed[idx] = 1;
-
-                var bn = hkaSkel->Bones[idx].Name.String;
-                var pIdx = idx < hkaSkel->ParentIndices.Length ? hkaSkel->ParentIndices[idx] : (short)-1;
-
-                // Shared partial-skeleton root (e.g. j_kao on Face/Hair PartialSkeleton[1]/[2])
-                // inherits the full parent skeleton matrix (both position & orientation) cleanly.
-                if ((pIdx < 0 || pIdx >= boneCount || pIdx == idx) &&
-                    !string.IsNullOrEmpty(bn) &&
-                    worldMatricesByName.TryGetValue(bn, out var sharedRootMat))
-                {
-                    worldMats[idx] = sharedRootMat;
-                    computed[idx] = 2;
-                    return sharedRootMat;
-                }
-
-                if (!useRefPose && idx < modelPose.Length)
-                {
-                    var mp = modelPose[idx];
-                    var matMp = QsTransformToMatrix(mp);
-                    if (p > 0 && pIdx < 0 && !string.IsNullOrEmpty(bn))
-                    {
-                        var canonParent = SkinnedPreviewMesh.InferCanonicalParent(bn);
-                        if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
-                            matMp *= anchor;
-                    }
-                    worldMats[idx] = matMp;
-                    computed[idx] = 2;
-                    return matMp;
-                }
-
-                var parentMat = Matrix4x4.Identity;
-                if (pIdx >= 0 && pIdx < boneCount && pIdx != idx)
-                {
-                    parentMat = EvalBindWorld(pIdx);
-                }
-                else if (p > 0 && !string.IsNullOrEmpty(bn))
-                {
-                    var canonParent = SkinnedPreviewMesh.InferCanonicalParent(bn);
-                    if (!string.IsNullOrEmpty(canonParent) && worldMatricesByName.TryGetValue(canonParent, out var anchor))
-                        parentMat = anchor;
-                }
-
-                var src = useRefPose
-                    ? refPose[idx]
-                    : (idx < localPose.Length ? localPose[idx] : default);
-                var q = new Quaternion(src.Rotation.X, src.Rotation.Y, src.Rotation.Z, src.Rotation.W);
-                q = q.LengthSquared() < 0.0001f || !IsFinite(q) ? Quaternion.Identity : Quaternion.Normalize(q);
-                var sx = float.IsFinite(src.Scale.X) && MathF.Abs(src.Scale.X) > 0.0001f ? src.Scale.X : 1f;
-                var sy = float.IsFinite(src.Scale.Y) && MathF.Abs(src.Scale.Y) > 0.0001f ? src.Scale.Y : 1f;
-                var sz = float.IsFinite(src.Scale.Z) && MathF.Abs(src.Scale.Z) > 0.0001f ? src.Scale.Z : 1f;
-                var tx = float.IsFinite(src.Translation.X) ? src.Translation.X : 0f;
-                var ty = float.IsFinite(src.Translation.Y) ? src.Translation.Y : 0f;
-                var tz = float.IsFinite(src.Translation.Z) ? src.Translation.Z : 0f;
-
-                var localMat =
-                    Matrix4x4.CreateScale(sx, sy, sz) *
-                    Matrix4x4.CreateFromQuaternion(q) *
-                    Matrix4x4.CreateTranslation(tx, ty, tz);
-
-                var res = localMat * parentMat;
-                worldMats[idx] = res;
-                computed[idx] = 2;
-                return res;
-            }
 
             for (var i = 0; i < boneCount; i++)
             {
@@ -333,12 +246,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     localPos = new Vector3(t.X, t.Y, t.Z);
                 }
 
-                var modelMat = EvalBindWorld(i);
-                if (!string.IsNullOrWhiteSpace(name))
-                    worldMatricesByName.TryAdd(name, modelMat);
-
-                var modelPos = IsFinite(modelMat.Translation) ? modelMat.Translation : (Vector3?)null;
-                bones.Add(new NativeBoneInfo(p, i, name, parentIdx, parentName, localPos, false, modelPos));
+                bones.Add(new NativeBoneInfo(p, i, name, parentIdx, parentName, localPos, false));
             }
         }
 
@@ -359,22 +267,20 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     }
 
     /// <summary>
-    /// Resolves parent bone anchors across all PartialSkeletons (body + face + hair), evaluates
-    /// virtual/missing bones automatically, and drives any mapped proxy or native bones in Havok LocalPose memory.
+    /// Resolves parent bone anchors, evaluates local/model-space transforms for all active BoneInjectionRules,
+    /// and drives any mapped proxy native bones directly inside Havok LocalPose memory.
     /// </summary>
     public void ApplyRulesToActor(
         IGameObject gameObject,
         IReadOnlyList<BoneInjectionRule> rules)
     {
-        if (gameObject.Address == nint.Zero || rules.Count == 0)
+        if (gameObject.Address == nint.Zero)
             return;
 
         var hasAnyLiveDelta = false;
-        var rulesHash = rules.Count * 397;
         for (var i = 0; i < rules.Count; i++)
         {
             var r = rules[i];
-            rulesHash = unchecked(rulesHash * 31 + (r.Enabled ? 1 : 0) + StringComparer.OrdinalIgnoreCase.GetHashCode(r.BoneName));
             if (!r.Enabled)
                 continue;
             if (r.LiveTranslation != Vector3.Zero ||
@@ -382,8 +288,12 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 Vector3.DistanceSquared(r.LiveScale, Vector3.One) >= 0.00001f)
             {
                 hasAnyLiveDelta = true;
+                break;
             }
         }
+
+        if (!hasAnyLiveDelta)
+            return;
 
         var chara = (Character*)gameObject.Address;
         var drawObj = chara->GameObject.DrawObject;
@@ -395,71 +305,45 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         if (skeleton is null || skeleton->PartialSkeletons is null || skeleton->PartialSkeletonCount <= 0)
             return;
 
-        var drawPtr = (nint)drawObj;
         if (!_actorStates.TryGetValue(gameObject.Address, out var state))
         {
             state = new ActorVirtualState();
             _actorStates[gameObject.Address] = state;
         }
 
-        if (!hasAnyLiveDelta &&
-            state.LastDrawObjPtr == drawPtr &&
-            state.LastRulesHash == rulesHash &&
-            state.InjectedBoneSnapshots.Count > 0)
-        {
-            return;
-        }
-
-        state.LastDrawObjPtr = drawPtr;
-        state.LastRulesHash = rulesHash;
-        state.NativePartialMap.Clear();
-        state.VirtualModelTransforms.Clear();
+        state.NativeIndexMap.Clear();
         state.InjectedBoneSnapshots.Clear();
 
-        var partialCount = skeleton->PartialSkeletonCount;
-        var poses = new hkaPose*[partialCount];
-        var nativeChildrenByPartialIdx = new Dictionary<(int PartialIdx, int BoneIdx), List<int>>();
-        var totalNativeBones = 0;
+        var mainPose = skeleton->PartialSkeletons[0].GetHavokPose(0);
+        if (mainPose is null || mainPose->Skeleton is null)
+            return;
 
-        for (var p = 0; p < partialCount; p++)
+        var mainSkel = mainPose->Skeleton;
+        var nativeChildrenByIdx = new Dictionary<int, List<int>>();
+        for (var i = 0; i < mainSkel->Bones.Length; i++)
         {
-            var pose = skeleton->PartialSkeletons[p].GetHavokPose(0);
-            if (pose is null || pose->Skeleton is null || pose->Skeleton->Bones.Length <= 0)
-                continue;
+            var name = mainSkel->Bones[i].Name.String;
+            if (!string.IsNullOrEmpty(name))
+                state.NativeIndexMap.TryAdd(name, i);
 
-            poses[p] = pose;
-            var skel = pose->Skeleton;
-            totalNativeBones += skel->Bones.Length;
-
-            for (var i = 0; i < skel->Bones.Length; i++)
+            var pIdx = i < mainSkel->ParentIndices.Length ? mainSkel->ParentIndices[i] : (short)-1;
+            if (pIdx >= 0 && pIdx != i)
             {
-                var name = skel->Bones[i].Name.String;
-                if (!string.IsNullOrEmpty(name))
-                    state.NativePartialMap.TryAdd(name, (p, i));
-
-                var pIdx = i < skel->ParentIndices.Length ? skel->ParentIndices[i] : (short)-1;
-                if (pIdx >= 0 && pIdx < skel->Bones.Length && pIdx != i)
+                if (!nativeChildrenByIdx.TryGetValue(pIdx, out var list))
                 {
-                    var key = (p, (int)pIdx);
-                    if (!nativeChildrenByPartialIdx.TryGetValue(key, out var list))
-                    {
-                        list = [];
-                        nativeChildrenByPartialIdx[key] = list;
-                    }
-                    list.Add(i);
+                    list = [];
+                    nativeChildrenByIdx[pIdx] = list;
                 }
+                list.Add(i);
             }
         }
-
-        if (poses[0] is null)
-            return;
 
         var activeRuleBones = rules
             .Where(r => r.Enabled)
             .Select(r => r.BoneName)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var virtualIdxBase = totalNativeBones;
+        var virtualIdxBase = mainSkel->Bones.Length;
 
         foreach (var rule in rules)
         {
@@ -469,9 +353,9 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 continue;
             }
 
-            var nativeAlreadyExists = state.NativePartialMap.TryGetValue(rule.BoneName, out var selfLoc);
+            var nativeAlreadyExists = state.NativeIndexMap.ContainsKey(rule.BoneName);
 
-            var resolvedParent = ResolveParentBoneName(rule, state.NativePartialMap, state.VirtualModelTransforms);
+            var resolvedParent = ResolveParentBoneName(rule, state.NativeIndexMap, state.VirtualModelTransforms);
             rule.ResolvedParentBone = resolvedParent;
 
             if (string.IsNullOrEmpty(resolvedParent))
@@ -481,13 +365,10 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             }
 
             var parentMatrix = Matrix4x4.Identity;
-            if (state.NativePartialMap.TryGetValue(resolvedParent, out var parentLoc) &&
-                parentLoc.PartialIdx >= 0 && parentLoc.PartialIdx < partialCount &&
-                poses[parentLoc.PartialIdx] is not null &&
-                parentLoc.BoneIdx >= 0 &&
-                parentLoc.BoneIdx < poses[parentLoc.PartialIdx]->ModelPose.Length)
+            if (state.NativeIndexMap.TryGetValue(resolvedParent, out var parentIdx) &&
+                parentIdx < mainPose->ModelPose.Length)
             {
-                parentMatrix = QsTransformToMatrix(poses[parentLoc.PartialIdx]->ModelPose[parentLoc.BoneIdx]);
+                parentMatrix = QsTransformToMatrix(mainPose->ModelPose[parentIdx]);
             }
             else if (state.VirtualModelTransforms.TryGetValue(resolvedParent, out var vParent))
             {
@@ -509,49 +390,44 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             var modelMatrix = localMatrix * parentMatrix;
             state.VirtualModelTransforms[rule.BoneName] = modelMatrix;
 
-            if (hasAnyLiveDelta)
+            if (nativeAlreadyExists && state.NativeIndexMap.TryGetValue(rule.BoneName, out var selfIdx))
             {
-                if (nativeAlreadyExists && selfLoc.PartialIdx < partialCount && poses[selfLoc.PartialIdx] is not null)
+                ApplyDeltaToPoseBone(mainPose, selfIdx, rule.LiveTranslation, rule.LiveRotationDeg, rule.LiveScale, 1.0f);
+
+                // When Sync is ON, Havok parent-child hierarchy inherits 1:1 proportional translation,
+                // rotation, and scale across all descendants cleanly. When Sync is OFF, isolate direct children.
+                if (!rule.SyncChildren && nativeChildrenByIdx.TryGetValue(selfIdx, out var directChildren))
                 {
-                    var selfPose = poses[selfLoc.PartialIdx];
-                    var selfSkel = selfPose->Skeleton;
-                    ApplyDeltaToPoseBone(selfPose, selfLoc.BoneIdx, rule.LiveTranslation, rule.LiveRotationDeg, rule.LiveScale, 1.0f);
+                    var childTrans = -rule.LiveTranslation;
+                    var childRot = -rule.LiveRotationDeg;
+                    var childScale = new Vector3(
+                        MathF.Abs(rule.LiveScale.X) > 0.01f ? 1f / rule.LiveScale.X : 1f,
+                        MathF.Abs(rule.LiveScale.Y) > 0.01f ? 1f / rule.LiveScale.Y : 1f,
+                        MathF.Abs(rule.LiveScale.Z) > 0.01f ? 1f / rule.LiveScale.Z : 1f);
 
-                    if (!rule.SyncChildren && nativeChildrenByPartialIdx.TryGetValue(selfLoc, out var directChildren))
+                    foreach (var childIdx in directChildren)
                     {
-                        var childTrans = -rule.LiveTranslation;
-                        var childRot = -rule.LiveRotationDeg;
-                        var childScale = new Vector3(
-                            MathF.Abs(rule.LiveScale.X) > 0.01f ? 1f / rule.LiveScale.X : 1f,
-                            MathF.Abs(rule.LiveScale.Y) > 0.01f ? 1f / rule.LiveScale.Y : 1f,
-                            MathF.Abs(rule.LiveScale.Z) > 0.01f ? 1f / rule.LiveScale.Z : 1f);
-
-                        foreach (var childIdx in directChildren)
-                        {
-                            var cName = childIdx < selfSkel->Bones.Length ? selfSkel->Bones[childIdx].Name.String : null;
-                            if (!string.IsNullOrEmpty(cName) && activeRuleBones.Contains(cName))
-                                continue;
-                            ApplyDeltaToPoseBone(selfPose, childIdx, childTrans, childRot, childScale, 1.0f);
-                        }
+                        var cName = childIdx < mainSkel->Bones.Length ? mainSkel->Bones[childIdx].Name.String : null;
+                        if (!string.IsNullOrEmpty(cName) && activeRuleBones.Contains(cName))
+                            continue;
+                        ApplyDeltaToPoseBone(mainPose, childIdx, childTrans, childRot, childScale, 1.0f);
                     }
                 }
-                else if (rule.SyncChildren)
+            }
+            else if (rule.SyncChildren)
+            {
+                foreach (var proxyName in rule.ProxyNativeBones)
                 {
-                    foreach (var proxyName in rule.ProxyNativeBones)
+                    if (IsSafeAppendageProxy(rule.BoneName, proxyName, resolvedParent) &&
+                        state.NativeIndexMap.TryGetValue(proxyName, out var proxyIdx))
                     {
-                        if (IsSafeAppendageProxy(rule.BoneName, proxyName, resolvedParent) &&
-                            state.NativePartialMap.TryGetValue(proxyName, out var proxyLoc) &&
-                            proxyLoc.PartialIdx < partialCount &&
-                            poses[proxyLoc.PartialIdx] is not null)
-                        {
-                            ApplyDeltaToPoseBone(
-                                poses[proxyLoc.PartialIdx],
-                                proxyLoc.BoneIdx,
-                                rule.LiveTranslation,
-                                rule.LiveRotationDeg,
-                                rule.LiveScale,
-                                Math.Clamp(rule.ProxyWeight, 0.05f, 1f));
-                        }
+                        ApplyDeltaToPoseBone(
+                            mainPose,
+                            proxyIdx,
+                            rule.LiveTranslation,
+                            rule.LiveRotationDeg,
+                            rule.LiveScale,
+                            Math.Clamp(rule.ProxyWeight, 0.05f, 1f));
                     }
                 }
             }
@@ -559,13 +435,9 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             rule.IsAppliedInMemory = true;
             if (!nativeAlreadyExists)
             {
-                var pIndex = state.NativePartialMap.TryGetValue(resolvedParent, out var pLoc) ? (short)pLoc.BoneIdx : (short)-1;
-                var slot = rule.PartialSkeletonIndex >= 0 && rule.PartialSkeletonIndex < partialCount
-                    ? rule.PartialSkeletonIndex
-                    : (state.NativePartialMap.TryGetValue(resolvedParent, out var resolvedLoc) ? resolvedLoc.PartialIdx : 0);
-
+                var pIndex = state.NativeIndexMap.TryGetValue(resolvedParent, out var idx) ? (short)idx : (short)-1;
                 state.InjectedBoneSnapshots.Add(new NativeBoneInfo(
-                    slot,
+                    rule.PartialSkeletonIndex,
                     virtualIdxBase++,
                     rule.BoneName,
                     pIndex,
@@ -580,7 +452,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
     private static string ResolveParentBoneName(
         BoneInjectionRule rule,
-        Dictionary<string, (int PartialIdx, int BoneIdx)> nativeMap,
+        Dictionary<string, int> nativeMap,
         Dictionary<string, Matrix4x4> virtualMap)
     {
         if (nativeMap.ContainsKey(rule.ParentBoneName) || virtualMap.ContainsKey(rule.ParentBoneName))
@@ -649,12 +521,6 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             Vector3.DistanceSquared(targetScale, Vector3.One) < 0.00001f)
             return;
 
-        if (!float.IsFinite(weight) || weight <= 0f)
-            return;
-
-        if (!IsFinite(deltaTrans) || !IsFinite(deltaRotDeg) || !IsFinite(targetScale))
-            return;
-
         var local = pose->LocalPose[boneIdx];
 
         var weightedTrans = deltaTrans * weight;
@@ -673,25 +539,18 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 local.Rotation.Y,
                 local.Rotation.Z,
                 local.Rotation.W);
-            qOrig = qOrig.LengthSquared() < 0.0001f || !IsFinite(qOrig)
-                ? Quaternion.Identity
-                : Quaternion.Normalize(qOrig);
-
             var qDelta = Quaternion.CreateFromYawPitchRoll(
                 DegreesToRadians(deltaRotDeg.Y * weight),
                 DegreesToRadians(deltaRotDeg.X * weight),
                 DegreesToRadians(deltaRotDeg.Z * weight));
             var qCombined = Quaternion.Normalize(qOrig * qDelta);
-            if (IsFinite(qCombined))
+            local.Rotation = new hkQuaternionf
             {
-                local.Rotation = new hkQuaternionf
-                {
-                    X = qCombined.X,
-                    Y = qCombined.Y,
-                    Z = qCombined.Z,
-                    W = qCombined.W,
-                };
-            }
+                X = qCombined.X,
+                Y = qCombined.Y,
+                Z = qCombined.Z,
+                W = qCombined.W,
+            };
         }
 
         var weightedScale = Vector3.Lerp(Vector3.One, targetScale, weight);
@@ -705,12 +564,6 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         pose->LocalPose[boneIdx] = local;
     }
-
-    private static bool IsFinite(Vector3 v) =>
-        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
-
-    private static bool IsFinite(Quaternion q) =>
-        float.IsFinite(q.X) && float.IsFinite(q.Y) && float.IsFinite(q.Z) && float.IsFinite(q.W);
 
     private static Matrix4x4 QsTransformToMatrix(hkQsTransformf t)
     {

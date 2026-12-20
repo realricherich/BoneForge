@@ -148,11 +148,9 @@ public static class BodyModPacks
             ]),
     ];
 
-    public static string GetDefaultPackIdForSex(byte sex) => sex == 0 ? "tbse" : "yas_skeleton";
-
     public static BodyModBonePack GetDefaultPackForSex(byte sex)
     {
-        var packId = GetDefaultPackIdForSex(sex);
+        var packId = sex == 0 ? "tbse" : "bibo_plus";
         return ModPacks.FirstOrDefault(p => string.Equals(p.Id, packId, StringComparison.OrdinalIgnoreCase)) ?? ModPacks[0];
     }
 
@@ -163,7 +161,6 @@ public static class BodyModPacks
             (humanCode[0] == 'c' || humanCode[0] == 'C') &&
             int.TryParse(humanCode.AsSpan(1, 2), out var raceGroup))
         {
-            // Odd group numbers (c01, c03, c05, c07, c09, c11, c13, c15, c17) are Male -> TBSE; even -> YAS
             var sex = (byte)(raceGroup % 2 == 1 ? 0 : 1);
             return GetDefaultPackForSex(sex);
         }
@@ -281,50 +278,5 @@ public static class BodyModPacks
                 Rule("j_wing_r", "Athena Wing Proxy", "Appendages", "j_ex_wing_u_r", ["j_sebo_c"], Vector3.Zero, ["j_ex_wing_u_r", "j_ex_wing_d_r"], 0.85f),
             ],
             "EW"),
-    ];
-
-    /// <summary>
-    /// Standard FFXIV facial bones injected across all races, demi-humans, and bosses
-    /// so blinking, eye movement, eyebrows, jaw, cheeks, and lip expressions remain available
-    /// without requiring manual per-bone injection.
-    /// </summary>
-    public static readonly IReadOnlyList<BoneInjectionRule> UniversalFacialBones =
-    [
-        Rule("j_ago", "Universal Face", "Head & Face", "j_kao", ["j_kubi", "j_sebo_c"], new(0.0f, -0.045f, 0.045f), null, 0.65f, 1),
-        Rule("j_f_eye_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.032f, 0.045f, 0.078f), null, 0.65f, 1),
-        Rule("j_f_eye_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.032f, 0.045f, 0.078f), null, 0.65f, 1),
-        Rule("j_f_mab_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.032f, 0.052f, 0.095f), null, 0.65f, 1),
-        Rule("j_f_mab_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.032f, 0.052f, 0.095f), null, 0.65f, 1),
-        Rule("j_f_mabup_01_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.028f, 0.056f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mabup_01_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.028f, 0.056f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mabup_02out_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.042f, 0.054f, 0.094f), null, 0.65f, 1),
-        Rule("j_f_mabup_02out_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.042f, 0.054f, 0.094f), null, 0.65f, 1),
-        Rule("j_f_mabup_03in_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.018f, 0.054f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_mabup_03in_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.018f, 0.054f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_mabdn_01_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.028f, 0.038f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mabdn_01_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.028f, 0.038f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mabdn_02out_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.042f, 0.040f, 0.094f), null, 0.65f, 1),
-        Rule("j_f_mabdn_02out_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.042f, 0.040f, 0.094f), null, 0.65f, 1),
-        Rule("j_f_mabdn_03in_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.018f, 0.040f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_mabdn_03in_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.018f, 0.040f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_mayu_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.034f, 0.072f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mayu_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.034f, 0.072f, 0.098f), null, 0.65f, 1),
-        Rule("j_f_mmayu_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.016f, 0.070f, 0.102f), null, 0.65f, 1),
-        Rule("j_f_mmayu_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.016f, 0.070f, 0.102f), null, 0.65f, 1),
-        Rule("j_f_miken_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.010f, 0.068f, 0.104f), null, 0.65f, 1),
-        Rule("j_f_miken_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.010f, 0.068f, 0.104f), null, 0.65f, 1),
-        Rule("j_f_hoho_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.045f, 0.008f, 0.088f), null, 0.65f, 1),
-        Rule("j_f_hoho_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.045f, 0.008f, 0.088f), null, 0.65f, 1),
-        Rule("j_f_hana", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.0f, 0.022f, 0.112f), null, 0.65f, 1),
-        Rule("j_f_ulip_a", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.0f, -0.012f, 0.105f), null, 0.65f, 1),
-        Rule("j_f_ulip_b", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.0f, -0.014f, 0.103f), null, 0.65f, 1),
-        Rule("j_f_dlip_a", "Universal Face", "Head & Face", "j_ago", ["j_kao"], new(0.0f, 0.018f, 0.056f), null, 0.65f, 1),
-        Rule("j_f_dlip_b", "Universal Face", "Head & Face", "j_ago", ["j_kao"], new(0.0f, 0.015f, 0.054f), null, 0.65f, 1),
-        Rule("j_f_usiro_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.024f, -0.018f, 0.095f), null, 0.65f, 1),
-        Rule("j_f_usiro_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.024f, -0.018f, 0.095f), null, 0.65f, 1),
-        Rule("j_f_kuti_l", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(0.022f, -0.018f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_kuti_r", "Universal Face", "Head & Face", "j_kao", ["j_kubi"], new(-0.022f, -0.018f, 0.096f), null, 0.65f, 1),
-        Rule("j_f_bero_a", "Universal Face", "Head & Face", "j_ago", ["j_kao"], new(0.0f, 0.012f, 0.032f), null, 0.65f, 1),
-        Rule("j_f_bero_b", "Universal Face", "Head & Face", "j_f_bero_a", ["j_ago", "j_kao"], new(0.0f, 0.0f, 0.016f), null, 0.65f, 1),
     ];
 }

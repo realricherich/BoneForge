@@ -57,7 +57,6 @@ public sealed class Plugin : IDalamudPlugin
         _modBoneImporter = new ModBoneImporter();
         _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, pluginLog);
         _boneInjector = new BoneInjector(_config, _skeletonService, objectTable, pluginLog);
-        _penumbraGlamourerIpc.GlamourerDesignInjected += OnGlamourerDesignInjected;
 
         _mainWindow = new MainWindow(
             _config,
@@ -86,9 +85,6 @@ public sealed class Plugin : IDalamudPlugin
         _framework.Update += OnFrameworkUpdate;
     }
 
-    private void OnGlamourerDesignInjected(nint actorAddress, byte race, byte sex, byte bodyType, bool wasConvertedNonHuman)
-        => _boneInjector.ApplyDefaultBonesForInjectedActor(actorAddress, race, sex, bodyType, wasConvertedNonHuman);
-
     private void OnCommand(string command, string args) => ToggleMainUi();
     private void ToggleMainUi() => _mainWindow.Toggle();
     private void DrawUi() => _windowSystem.Draw();
@@ -101,7 +97,6 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
-        _penumbraGlamourerIpc.GlamourerDesignInjected -= OnGlamourerDesignInjected;
         _framework.Update -= OnFrameworkUpdate;
         _pluginInterface.UiBuilder.Draw -= DrawUi;
         _pluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;

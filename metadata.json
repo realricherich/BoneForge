@@ -1,6 +1,6 @@
 {
   "name": "BoneForge — Dalamud Skeleton Injector",
-  "description": "ImGui Dalamud plugin and companion workbench for injecting missing standard, Bibo+, YAS, and IVCS bones into FFXIV boss and NPC models for CustomizePlus.",
+  "description": "FFXIV 3D Model Viewer, Body Mod & Human race swapper, per-NPC Glamourer profiles with Demi-Human/Human animation translation, Datapath Race Swapper, and Penumbra mod diagnostics.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
