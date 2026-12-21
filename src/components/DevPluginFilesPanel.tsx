@@ -15,11 +15,11 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
   const pluginVersion = (() => {
     try {
       const manifest = PLUGIN_SOURCE_FILES.find((f) => f.path === 'BoneForge/BoneForge.json');
-      if (!manifest) return '1.1.1.9';
+      if (!manifest) return '1.1.8.0';
       const parsed = JSON.parse(manifest.content) as {AssemblyVersion?: string};
-      return parsed.AssemblyVersion ?? '1.1.1.9';
+      return parsed.AssemblyVersion ?? '1.1.8.0';
     } catch {
-      return '1.1.1.9';
+      return '1.1.8.0';
     }
   })();
 

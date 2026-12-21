@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import time
 import urllib.request
 import zipfile
@@ -24,22 +25,24 @@ CSPROJ_PATH = ROOT / "BoneForge" / "BoneForge.csproj"
 PLUGIN_MANIFEST_PATH = ROOT / "BoneForge" / "BoneForge.json"
 PUBLIC_PLUGIN_DIR = ROOT / "public" / "devPlugin" / "BoneForge"
 PUBLIC_MANIFEST_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.json"
+PUBLIC_DEPS_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.deps.json"
 REPO_JSON_PATH = ROOT / "public" / "repo.json"
 LATEST_ZIP_PATH = PUBLIC_PLUGIN_DIR / "latest.zip"
 DEVPLUGIN_ZIP_PATH = ROOT / "BoneForge" / "devPlugin" / "BoneForge.zip"
 GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/repo.json"
 
-VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
+VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
+STRICT_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
 
 BUMP_TIERS: dict[str, int] = {
-    "rework": 2,
+    "rework": 0,
     "major-rework": 0,
     "major-update": 1,
-    "major-addition": 2,
+    "major-addition": 1,
     "major-fix": 2,
-    "minor-change": 3,
-    "minor-addition": 3,
-    "minor-fix": 4,
+    "minor-change": 2,
+    "minor-addition": 2,
+    "minor-fix": 3,
 }
 
 
@@ -49,7 +52,8 @@ def parse_version(raw: str | None) -> tuple[int, int, int, int] | None:
     vm = VERSION_RE.match(raw.strip())
     if not vm:
         return None
-    return tuple(int(x) for x in vm.groups())  # type: ignore[return-value]
+    parts = [int(x) for x in vm.groups(default="0")]
+    return (parts[0], parts[1], parts[2], parts[3])
 
 
 def format_version(parts: tuple[int, int, int, int]) -> str:
@@ -65,9 +69,14 @@ def read_current_version() -> tuple[int, int, int, int]:
 
 def read_github_version() -> tuple[int, int, int, int] | None:
     try:
+        bust_url = f"{GITHUB_REPO_JSON_URL}?t={int(time.time())}"
         req = urllib.request.Request(
-            GITHUB_REPO_JSON_URL,
-            headers={"User-Agent": "BoneForge-Versioner/1.0", "Cache-Control": "no-cache"},
+            bust_url,
+            headers={
+                "User-Agent": "BoneForge-Versioner/1.0",
+                "Cache-Control": "no-cache, no-store, max-age=0",
+                "Pragma": "no-cache",
+            },
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -75,9 +84,96 @@ def read_github_version() -> tuple[int, int, int, int] | None:
             for entry in data:
                 if isinstance(entry, dict) and entry.get("InternalName") == "BoneForge":
                     return parse_version(str(entry.get("AssemblyVersion", "")))
-    except Exception:
+    except Exception as exc:
+        print(f"Warning: failed to read GitHub version from {GITHUB_REPO_JSON_URL}: {exc}", file=sys.stderr)
         return None
     return None
+
+
+def collect_local_versions() -> dict[str, tuple[int, int, int, int] | None]:
+    versions: dict[str, tuple[int, int, int, int] | None] = {}
+    versions["BoneForge.csproj"] = read_current_version()
+
+    try:
+        pm = json.loads(PLUGIN_MANIFEST_PATH.read_text(encoding="utf-8"))
+        versions["BoneForge/BoneForge.json"] = parse_version(str(pm.get("AssemblyVersion", "")))
+    except Exception:
+        versions["BoneForge/BoneForge.json"] = None
+
+    try:
+        pubm = json.loads(PUBLIC_MANIFEST_PATH.read_text(encoding="utf-8"))
+        versions["public/devPlugin/BoneForge/BoneForge.json"] = parse_version(str(pubm.get("AssemblyVersion", "")))
+    except Exception:
+        versions["public/devPlugin/BoneForge/BoneForge.json"] = None
+
+    try:
+        deps_text = PUBLIC_DEPS_PATH.read_text(encoding="utf-8")
+        dm = re.search(r'"BoneForge/([^"]+)"', deps_text)
+        versions["public/devPlugin/BoneForge/BoneForge.deps.json"] = parse_version(dm.group(1)) if dm else None
+    except Exception:
+        versions["public/devPlugin/BoneForge/BoneForge.deps.json"] = None
+
+    try:
+        repo_list = json.loads(REPO_JSON_PATH.read_text(encoding="utf-8"))
+        entry = next((e for e in repo_list if isinstance(e, dict) and e.get("InternalName") == "BoneForge"), None)
+        versions["public/repo.json (AssemblyVersion)"] = (
+            parse_version(str(entry.get("AssemblyVersion", ""))) if entry else None
+        )
+        versions["public/repo.json (TestingAssemblyVersion)"] = (
+            parse_version(str(entry.get("TestingAssemblyVersion", ""))) if entry else None
+        )
+    except Exception:
+        versions["public/repo.json (AssemblyVersion)"] = None
+        versions["public/repo.json (TestingAssemblyVersion)"] = None
+
+    try:
+        with zipfile.ZipFile(LATEST_ZIP_PATH, "r") as zf:
+            zm = json.loads(zf.read("BoneForge.json").decode("utf-8"))
+            versions["latest.zip (BoneForge.json)"] = parse_version(str(zm.get("AssemblyVersion", "")))
+    except Exception:
+        versions["latest.zip (BoneForge.json)"] = None
+
+    try:
+        with zipfile.ZipFile(DEVPLUGIN_ZIP_PATH, "r") as zf:
+            zm = json.loads(zf.read("BoneForge/BoneForge.json").decode("utf-8"))
+            versions["BoneForge.zip (BoneForge.json)"] = parse_version(str(zm.get("AssemblyVersion", "")))
+    except Exception:
+        versions["BoneForge.zip (BoneForge.json)"] = None
+
+    return versions
+
+
+def check_versions() -> bool:
+    local_map = collect_local_versions()
+    gh_ver = read_github_version()
+
+    for label, ver in local_map.items():
+        print(f"  {label}: {format_version(ver) if ver else 'MISSING/INVALID'}")
+    print(f"  GitHub repo.json: {format_version(gh_ver) if gh_ver else 'UNAVAILABLE'}")
+
+    unique = {v for v in local_map.values() if v is not None}
+    has_missing = any(v is None for v in local_map.values())
+    if has_missing or len(unique) != 1:
+        print("Version check FAILED: local versions are missing or out of sync.", file=sys.stderr)
+        return False
+
+    local_ver = next(iter(unique))
+    if gh_ver is not None:
+        if local_ver == gh_ver:
+            print(f"Version check OK: local and GitHub both at {format_version(local_ver)}.")
+        elif local_ver > gh_ver:
+            print(
+                f"Version check OK: local {format_version(local_ver)} is ahead of GitHub {format_version(gh_ver)}."
+            )
+        else:
+            print(
+                f"Version check WARNING: local {format_version(local_ver)} is behind GitHub {format_version(gh_ver)}.",
+                file=sys.stderr,
+            )
+            return False
+    else:
+        print(f"Version check OK (offline): all local artifacts at {format_version(local_ver)}.")
+    return True
 
 
 def compute_bumped_version(tier: str, base_version: tuple[int, int, int, int] | None = None) -> str:
@@ -95,7 +191,7 @@ def compute_bumped_version(tier: str, base_version: tuple[int, int, int, int] | 
 
 
 def apply_version(version: str, timestamp: int | None = None) -> None:
-    if not VERSION_RE.match(version):
+    if not STRICT_VERSION_RE.match(version):
         raise ValueError(f"Invalid 4-part version: {version}")
 
     ts = timestamp if timestamp is not None else int(time.time())
@@ -185,7 +281,12 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Force bump even if local version is ahead of GitHub")
     parser.add_argument("--apply-version", type=str, help="Explicitly apply a 4-part version")
     parser.add_argument("--repack-only", action="store_true", help="Only repack plugin zips")
+    parser.add_argument("--check", action="store_true", help="Verify local & GitHub versions match and exit")
     args = parser.parse_args()
+
+    if args.check:
+        ok = check_versions()
+        sys.exit(0 if ok else 1)
 
     if args.repack_only:
         repack_zips()
