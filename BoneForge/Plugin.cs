@@ -55,7 +55,7 @@ public sealed class Plugin : IDalamudPlugin
         _penumbraDiagnostics = new PenumbraAnimationDiagnostics(_pluginInterface, dataManager, _penumbraGlamourerIpc, pluginLog);
         _assetLoader = new GameModelAssetLoader(dataManager, _penumbraGlamourerIpc, pluginLog);
         _modBoneImporter = new ModBoneImporter();
-        _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, pluginLog);
+        _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, _config, pluginLog);
         _boneInjector = new BoneInjector(_config, _skeletonService, objectTable, pluginLog);
 
         _mainWindow = new MainWindow(
@@ -81,17 +81,25 @@ public sealed class Plugin : IDalamudPlugin
 
         _pluginInterface.UiBuilder.Draw += DrawUi;
         _pluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
-        _pluginInterface.UiBuilder.OpenConfigUi += ToggleMainUi;
+        _pluginInterface.UiBuilder.OpenConfigUi += OpenSettingsUi;
         _framework.Update += OnFrameworkUpdate;
     }
 
+    private int _lastSavedDesignSyncRev = 0;
+
     private void OnCommand(string command, string args) => ToggleMainUi();
     private void ToggleMainUi() => _mainWindow.Toggle();
+    private void OpenSettingsUi() => _mainWindow.OpenSettings();
     private void DrawUi() => _windowSystem.Draw();
 
     private void OnFrameworkUpdate(IFramework framework)
     {
         _penumbraGlamourerIpc.ProcessAutoGlamourerProfiles(_objectTable, _config);
+        if (_lastSavedDesignSyncRev != _penumbraGlamourerIpc.DesignSyncRevision)
+        {
+            _lastSavedDesignSyncRev = _penumbraGlamourerIpc.DesignSyncRevision;
+            _pluginInterface.SavePluginConfig(_config);
+        }
         _boneInjector.OnFrameworkUpdate();
     }
 
@@ -100,7 +108,7 @@ public sealed class Plugin : IDalamudPlugin
         _framework.Update -= OnFrameworkUpdate;
         _pluginInterface.UiBuilder.Draw -= DrawUi;
         _pluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
-        _pluginInterface.UiBuilder.OpenConfigUi -= ToggleMainUi;
+        _pluginInterface.UiBuilder.OpenConfigUi -= OpenSettingsUi;
 
         _commandManager.RemoveHandler(CommandName);
         _windowSystem.RemoveAllWindows();

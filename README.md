@@ -12,7 +12,7 @@ BoneForge lets you preview FFXIV bosses, Demi-Humans, and story NPCs in a live 3
 
 ## Active Features
 
-- **Model Viewer & Body Swap**
+- **Model Viewer**
   - Browse live scene actors, bosses, Demi-Humans, and normal NPCs with search, category, and expansion (`ARR 2.x` – `Dawntrail 7.x`) filters.
   - Toggle individual model parts (`Body`, `Face`, `Hair`, `Head`, `Top`, `Gloves`, `Bottoms`, `Shoes`, `Accessories`) and preview Body Mods (`Bibo+`, `YAS`, `IVCS2`, `TBSE`, `Gen3`), smallclothes (`e0000`), and skin textures in real time.
   - Inspect native and injected bones (`Move`, `Rotate`, `Scale`, parent attachment, child sync) and convert Demi-Humans to playable Human bases (`c0101`–`c1801`).
@@ -26,6 +26,9 @@ BoneForge lets you preview FFXIV bosses, Demi-Humans, and story NPCs in a live 3
 
 - **Mod & Animation Diagnostics**
   - Scans enabled mods in the active or selected Penumbra collection across `.pap`, `.sklb`, `.skp`, `.mdl`, `.phyb`, `.pbd`, `.tmb`, and mod manipulations to flag missing bones, corrupt Havok/MDL data, or cross-race conflicts.
+
+- **Settings**
+  - Configure general Boneforge behavior (auto-apply, animation/facial translation, target following, bone overlay, diagnostics auto-scan) alongside Glamourer, Penumbra, and Customize+ integration toggles and IPC tools.
 
 ---
 

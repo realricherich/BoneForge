@@ -17,6 +17,7 @@ public sealed record CustomizePlusReportedProfile(
 /// </summary>
 public sealed class CustomizePlusIpc : IDisposable
 {
+    private readonly Configuration _config;
     private readonly IPluginLog _log;
     private readonly ICallGateSubscriber<(int, int)> _getApiVersion;
     private readonly ICallGateSubscriber<ushort, (int, Guid?)> _getActiveProfileId;
@@ -29,8 +30,9 @@ public sealed class CustomizePlusIpc : IDisposable
     public string ApiVersionText { get; private set; } = "Unavailable";
     public string LastError { get; private set; } = string.Empty;
 
-    public CustomizePlusIpc(IDalamudPluginInterface pluginInterface, IPluginLog log)
+    public CustomizePlusIpc(IDalamudPluginInterface pluginInterface, Configuration config, IPluginLog log)
     {
+        _config = config;
         _log = log;
         _getApiVersion = pluginInterface.GetIpcSubscriber<(int, int)>("CustomizePlus.General.GetApiVersion");
         _getActiveProfileId = pluginInterface.GetIpcSubscriber<ushort, (int, Guid?)>("CustomizePlus.Profile.GetActiveProfileIdOnCharacter");
@@ -43,6 +45,14 @@ public sealed class CustomizePlusIpc : IDisposable
     {
         _reportedCache.Clear();
         _profileMetaCache.Clear();
+
+        if (!_config.EnableCustomizePlusIntegration)
+        {
+            IsAvailable = false;
+            ApiVersionText = "Disabled in Settings";
+            LastError = string.Empty;
+            return;
+        }
 
         try
         {
@@ -61,7 +71,7 @@ public sealed class CustomizePlusIpc : IDisposable
 
     public Guid? GetActiveProfileId(ushort objectIndex)
     {
-        if (!IsAvailable) return null;
+        if (!_config.EnableCustomizePlusIntegration || !IsAvailable) return null;
         try
         {
             var (code, id) = _getActiveProfileId.InvokeFunc(objectIndex);
@@ -76,6 +86,9 @@ public sealed class CustomizePlusIpc : IDisposable
 
     public CustomizePlusReportedProfile GetReportedProfileSummary(ushort objectIndex)
     {
+        if (!_config.EnableCustomizePlusIntegration)
+            return new CustomizePlusReportedProfile(false, null, "Disabled", 0);
+
         if (!IsAvailable)
             return new CustomizePlusReportedProfile(false, null, "Not Active", 0);
 

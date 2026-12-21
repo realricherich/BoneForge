@@ -32,14 +32,14 @@ GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForg
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
 
 BUMP_TIERS: dict[str, int] = {
-    "rework": 0,
+    "rework": 2,
     "major-rework": 0,
     "major-update": 1,
-    "major-addition": 1,
+    "major-addition": 2,
     "major-fix": 2,
-    "minor-change": 2,
-    "minor-addition": 2,
-    "minor-fix": 3,
+    "minor-change": 3,
+    "minor-addition": 3,
+    "minor-fix": 4,
 }
 
 

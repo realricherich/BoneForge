@@ -85,6 +85,7 @@ public sealed class ModelViewerWidget(ITextureProvider textureProvider, GameMode
         [ClothSlotKind.Accessories] = true,
     };
 
+    public bool ShowBones { get => _showBones; set => _showBones = value; }
     public BodyModProportionPreset BodyModPreset { get; set; } = BodyModProportionPreset.Native;
     public ViewerRenderMode RenderMode { get; set; } = ViewerRenderMode.InGameTextured;
     public bool BodyModChangedThisFrame { get; private set; }

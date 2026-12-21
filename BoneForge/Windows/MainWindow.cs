@@ -65,7 +65,6 @@ public sealed class MainWindow : Window, IDisposable
     private Dictionary<string, string> _glamourCustomModFiles = new(StringComparer.OrdinalIgnoreCase);
     private List<BoneInjectionRule> _glamourMergedBones = [];
     private List<ParentBoneDatapathSwap> _glamourParentBoneDatapathSwaps = [];
-    private int _newSwapRaceIndex = 0;
     private static readonly string[] CanonicalParentBones =
     [
         "n_root", "n_throw", "n_hara",
@@ -176,6 +175,8 @@ public sealed class MainWindow : Window, IDisposable
             : $"{h.Race} {h.Gender} ({h.Code})")
         .ToArray();
 
+    private static readonly string[] SwapRaceDropdownLabels = ["None (Default)", .. SwapRaceLabels];
+
     private readonly HashSet<string> _importCategoryFilters =
     [
         "Chest", "Pelvis & Glutes", "Torso", "Limbs", "Head & Face", "Appendages",
@@ -194,7 +195,7 @@ public sealed class MainWindow : Window, IDisposable
         PenumbraAnimationDiagnostics penumbraDiagnostics,
         ITextureProvider textureProvider,
         GameModelAssetLoader assetLoader)
-        : base("BoneForge — Live Model & Skeleton Editor###BoneForgeMain")
+        : base("Boneforge###BoneForgeMain")
     {
         _config = config;
         _pluginInterface = pluginInterface;
@@ -210,11 +211,23 @@ public sealed class MainWindow : Window, IDisposable
         _modelViewer = new ModelViewerWidget(textureProvider, assetLoader);
         _demihumanDatabase = [.. DemihumanCatalog.Entries];
 
+        _overwriteOnImport = config.OverwriteOnImport;
+        _autoFollowGameTarget = config.AutoFollowGameTarget;
+        _glamourApplyEquip = config.DefaultApplyEquipment;
+        _glamourApplyCust = config.DefaultApplyCustomization;
+        _modelViewer.ShowBones = config.ShowInjectedBonesInOverlay;
+
         SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = new Vector2(1040, 660),
             MaximumSize = new Vector2(1800, 1140),
         };
+    }
+
+    public void OpenSettings()
+    {
+        IsOpen = true;
+        _requestedTab = "settings";
     }
 
     private void EnsureDemiHumanDatabasePopulated()
@@ -291,17 +304,6 @@ public sealed class MainWindow : Window, IDisposable
 
         if (ImGui.BeginTabBar("BoneForgeTabs"))
         {
-            var viewerFlags = string.Equals(_requestedTab, "viewer", StringComparison.Ordinal)
-                ? ImGuiTabItemFlags.SetSelected
-                : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem("Model Viewer & Body Swap", viewerFlags))
-            {
-                if (string.Equals(_requestedTab, "viewer", StringComparison.Ordinal))
-                    _requestedTab = null;
-                DrawModelViewerAndNpcListTab(ctx, npcTarget);
-                ImGui.EndTabItem();
-            }
-
             var glamFlags = string.Equals(_requestedTab, "glamourer", StringComparison.Ordinal)
                 ? ImGuiTabItemFlags.SetSelected
                 : ImGuiTabItemFlags.None;
@@ -313,6 +315,17 @@ public sealed class MainWindow : Window, IDisposable
                 ImGui.EndTabItem();
             }
 
+            var viewerFlags = string.Equals(_requestedTab, "viewer", StringComparison.Ordinal)
+                ? ImGuiTabItemFlags.SetSelected
+                : ImGuiTabItemFlags.None;
+            if (ImGui.BeginTabItem("Model Viewer", viewerFlags))
+            {
+                if (string.Equals(_requestedTab, "viewer", StringComparison.Ordinal))
+                    _requestedTab = null;
+                DrawModelViewerAndNpcListTab(ctx, npcTarget);
+                ImGui.EndTabItem();
+            }
+
             var diagLabel = _diagReport is { ErrorCount: > 0 }
                 ? $"Mod & Anim Diagnostics ({_diagReport.ErrorCount} err)###DiagTab"
                 : _diagReport is { WarningCount: > 0 }
@@ -321,6 +334,17 @@ public sealed class MainWindow : Window, IDisposable
             if (ImGui.BeginTabItem(diagLabel))
             {
                 DrawPenumbraDiagnosticsTab(npcTarget ?? _objectTable.LocalPlayer);
+                ImGui.EndTabItem();
+            }
+
+            var settingsFlags = string.Equals(_requestedTab, "settings", StringComparison.Ordinal)
+                ? ImGuiTabItemFlags.SetSelected
+                : ImGuiTabItemFlags.None;
+            if (ImGui.BeginTabItem("Settings###SettingsTab", settingsFlags))
+            {
+                if (string.Equals(_requestedTab, "settings", StringComparison.Ordinal))
+                    _requestedTab = null;
+                DrawSettingsTab(npcTarget ?? _objectTable.LocalPlayer);
                 ImGui.EndTabItem();
             }
 
@@ -720,7 +744,11 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.SetNextItemWidth(filterComboW);
             ImGui.Combo("##npc_cat_filter", ref _npcCategoryFilter, filterLabels, filterLabels.Length);
 
-            ImGui.Checkbox("Follow Target##mv_follow", ref _autoFollowGameTarget);
+            if (ImGui.Checkbox("Follow Target##mv_follow", ref _autoFollowGameTarget))
+            {
+                _config.AutoFollowGameTarget = _autoFollowGameTarget;
+                _pluginInterface.SavePluginConfig(_config);
+            }
             DrawHelpTooltip("Follow Game Target", "Automatically switches the viewer to whichever character or NPC you target in-game or in GPose.");
             if (ctx.IsCatalogModel && liveObj is not null)
             {
@@ -928,6 +956,11 @@ public sealed class MainWindow : Window, IDisposable
                     ctx.MergedModelCharaIds,
                     matchingGlam,
                     hasInjectedBones);
+                if (_modelViewer.ShowBones != _config.ShowInjectedBonesInOverlay)
+                {
+                    _config.ShowInjectedBonesInOverlay = _modelViewer.ShowBones;
+                    _pluginInterface.SavePluginConfig(_config);
+                }
                 if (!string.IsNullOrEmpty(clickedBone))
                 {
                     _selectedBoneName = clickedBone;
@@ -993,20 +1026,20 @@ public sealed class MainWindow : Window, IDisposable
                 ActorNamePattern = cleanName,
                 ModelId = ctx.ModelId,
                 AutoApply = true,
-                ApplyEquipment = true,
-                ApplyCustomization = true,
-                PreserveBonesAndAnimations = true,
-                CutsceneSafeMode = true,
-                ForceHumanModelIdForDemiHuman = true,
+                ApplyEquipment = _config.DefaultApplyEquipment,
+                ApplyCustomization = _config.DefaultApplyCustomization,
+                PreserveBonesAndAnimations = _config.GlamourerBoneSafeMode,
+                CutsceneSafeMode = _config.GlamourerCutsceneSafeMode,
+                ForceHumanModelIdForDemiHuman = _config.GlamourerForceHumanModelId,
                 InjectBodyModelAndBones = true,
             };
 
             profileToUse.TargetHumanBaseCode = humanBase.Code;
             profileToUse.BodyModKit = kitKey;
             profileToUse.InjectBodyModelAndBones = true;
-            profileToUse.PreserveBonesAndAnimations = true;
-            profileToUse.CutsceneSafeMode = true;
-            profileToUse.ForceHumanModelIdForDemiHuman = true;
+            profileToUse.PreserveBonesAndAnimations = _config.GlamourerBoneSafeMode;
+            profileToUse.CutsceneSafeMode = _config.GlamourerCutsceneSafeMode;
+            profileToUse.ForceHumanModelIdForDemiHuman = _config.GlamourerForceHumanModelId;
             if (string.IsNullOrWhiteSpace(profileToUse.NativeAssetDataPath) && !string.IsNullOrWhiteSpace(nativeDataPath))
                 profileToUse.NativeAssetDataPath = nativeDataPath;
             if (string.IsNullOrWhiteSpace(profileToUse.NativeSkeletonPath) && !string.IsNullOrWhiteSpace(nativeSklbPath))
@@ -1388,6 +1421,18 @@ public sealed class MainWindow : Window, IDisposable
                         _glamourDesignData = clip.Trim();
                         _glamourSourceDesignId = string.Empty;
                         _glamourSourceDesignPath = string.Empty;
+                        if (PenumbraGlamourerIpc.TryDecodeGlamourerDesign(_glamourDesignData, out var clipObj, out _) && clipObj is not null)
+                        {
+                            var clipId = clipObj["Identifier"]?.ToString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(clipId))
+                            {
+                                _glamourSourceDesignId = clipId;
+                                var matchedDesign = _savedGlamourerDesigns.FirstOrDefault(d =>
+                                    string.Equals(d.Identifier, clipId, StringComparison.OrdinalIgnoreCase));
+                                if (matchedDesign is not null)
+                                    _glamourSourceDesignPath = matchedDesign.FilePath;
+                            }
+                        }
                         var currentCode = HumanBases[Math.Clamp(_glamourHumanBaseIndex, 0, HumanBases.Length - 1)].Code;
                         var detectedBase = PenumbraGlamourerIpc.ResolveHumanBaseCodeFromGlamourerDesign(_glamourDesignData, currentCode);
                         var hbIdx = Array.FindIndex(HumanBases, h => string.Equals(h.Code, detectedBase, StringComparison.OrdinalIgnoreCase));
@@ -1409,6 +1454,18 @@ public sealed class MainWindow : Window, IDisposable
                 {
                     _glamourSourceDesignId = string.Empty;
                     _glamourSourceDesignPath = string.Empty;
+                    if (PenumbraGlamourerIpc.TryDecodeGlamourerDesign(_glamourDesignData, out var editedObj, out _) && editedObj is not null)
+                    {
+                        var editedId = editedObj["Identifier"]?.ToString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(editedId))
+                        {
+                            _glamourSourceDesignId = editedId;
+                            var matchedDesign = _savedGlamourerDesigns.FirstOrDefault(d =>
+                                string.Equals(d.Identifier, editedId, StringComparison.OrdinalIgnoreCase));
+                            if (matchedDesign is not null)
+                                _glamourSourceDesignPath = matchedDesign.FilePath;
+                        }
+                    }
                 }
             }
 
@@ -1422,18 +1479,7 @@ public sealed class MainWindow : Window, IDisposable
 
             ImGui.Separator();
 
-            // 3. Animation Mode & Apply Options (Safe Mode & Motion Translation unified into clean toggle)
-            ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Animations:");
-            ImGui.SameLine(0, 10f);
-            if (ImGui.RadioButton("Demi-Human Animations##prof_anim_demi", _glamourTranslateNativeMotions))
-                _glamourTranslateNativeMotions = true;
-            ImGui.SameLine(0, 14f);
-            if (ImGui.RadioButton("Human Animations##prof_anim_human", !_glamourTranslateNativeMotions))
-                _glamourTranslateNativeMotions = false;
-            DrawHelpTooltip(
-                "Animation Mode",
-                "Demi-Human Animations translates the NPC's native and cutscene animations onto the Human rig.\nHuman Animations uses normal Human animations during gameplay while still safely translating Demi-Human cutscene animations.");
-
+            // 3. Apply Options (Animation Mode & Datapath Race Swapper live inside each saved profile)
             ImGui.Checkbox("Auto-Apply##prof_auto", ref _glamourAutoApply);
             DrawHelpTooltip("Auto-Apply", "Automatically applies this profile when the NPC spawns, enters GPose, or appears in a cutscene, and keeps linked designs synced.");
             ImGui.SameLine(0, 10f);
@@ -1480,7 +1526,11 @@ public sealed class MainWindow : Window, IDisposable
                 }
 
                 ImGui.Spacing();
-                ImGui.Checkbox("Overwrite##prof_ovw", ref _overwriteOnImport);
+                if (ImGui.Checkbox("Overwrite##prof_ovw", ref _overwriteOnImport))
+                {
+                    _config.OverwriteOnImport = _overwriteOnImport;
+                    _pluginInterface.SavePluginConfig(_config);
+                }
                 ImGui.SameLine(0, 8f);
                 if (ImGui.SmallButton("Pull Subject Bones##prof_pull_subj"))
                 {
@@ -1595,7 +1645,9 @@ public sealed class MainWindow : Window, IDisposable
                                   entry.DesignProfile is { CustomModFileOverrides.Count: > 0 } ||
                                   (entry.DesignProfile is not null && !string.IsNullOrWhiteSpace(entry.DesignProfile.CustomSkinTexPath));
                     var hasBones = (entry.BoneProfile?.Rules.Count ?? 0) > 0 || (entry.DesignProfile?.BoneRules.Count ?? 0) > 0;
-                    var swapCount = entry.DesignProfile?.ParentBoneDatapathSwaps.Count(s => s.Enabled) ?? 0;
+                    var swapCount = entry.DesignProfile is not null && !entry.DesignProfile.TranslateNativeMotionsToHuman
+                        ? entry.DesignProfile.ParentBoneDatapathSwaps.Count(s => s.Enabled)
+                        : 0;
 
                     var badgeParts = new List<string>(4);
                     if (hasDes) badgeParts.Add("Design");
@@ -1750,9 +1802,7 @@ public sealed class MainWindow : Window, IDisposable
                             var kitDisplay = string.IsNullOrWhiteSpace(dp.BodyModKit) || string.Equals(dp.BodyModKit, "Auto", StringComparison.OrdinalIgnoreCase)
                                 ? (PenumbraGlamourerIpc.IsMaleHumanBaseCode(dp.TargetHumanBaseCode) ? "TBSE (Auto)" : "Bibo+ (Auto)")
                                 : dp.BodyModKit;
-                            ImGui.TextDisabled(
-                                $"Human Base: {dp.TargetHumanBaseCode} · Body: {kitDisplay} · " +
-                                $"Animations: {(dp.TranslateNativeMotionsToHuman ? "Demi-Human" : "Human")}");
+                            ImGui.TextDisabled($"Human Base: {dp.TargetHumanBaseCode} · Body: {kitDisplay}");
                             if (!string.IsNullOrWhiteSpace(dp.CustomSkinTexPath))
                                 ImGui.TextDisabled($"Skin .tex: {dp.CustomSkinTexPath}");
                             if (dp.CustomModFileOverrides.Count > 0)
@@ -1765,83 +1815,18 @@ public sealed class MainWindow : Window, IDisposable
                                 ImGui.TextWrapped(dSum);
                             }
 
-                            ImGui.Spacing();
-                            ImGui.TextColored(new Vector4(0.95f, 0.78f, 0.40f, 1f),
-                                $"Datapath Race Swapper ({dp.ParentBoneDatapathSwaps.Count}):");
-
-                            ImGui.SetNextItemWidth(240f);
-                            _newSwapRaceIndex = Math.Clamp(_newSwapRaceIndex, 0, SwapRaceLabels.Length - 1);
-                            ImGui.Combo("##pb_add_race", ref _newSwapRaceIndex, SwapRaceLabels, SwapRaceLabels.Length);
-
-                            ImGui.SameLine(0, 6f);
-                            if (ImGui.Button("Add Swap##pb_add", new Vector2(78f, 0f)))
+                            void SyncAndAutoRedrawProfile(string statusText)
                             {
-                                var raceEntry = HumanBases[_newSwapRaceIndex];
-                                dp.ParentBoneDatapathSwaps.Add(new ParentBoneDatapathSwap
-                                {
-                                    ParentBoneName = "j_sebo_c",
-                                    TargetRaceCode = raceEntry.Code,
-                                    Enabled = true,
-                                });
                                 dp.UpdatedAt = DateTimeOffset.UtcNow;
                                 if (string.Equals(_glamourEditingId, dp.Id, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    _glamourTranslateNativeMotions = dp.TranslateNativeMotionsToHuman;
                                     _glamourParentBoneDatapathSwaps = dp.ParentBoneDatapathSwaps.Select(s => s.Clone()).ToList();
+                                }
                                 configDirty = true;
                                 _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
-                                _statusMessage = $"Added {SwapRaceLabels[_newSwapRaceIndex]} datapath swap to '{dp.ProfileName}'.";
-                            }
 
-                            if (dp.ParentBoneDatapathSwaps.Count > 0)
-                            {
-                                var swapBoxH = MathF.Min(140f, MathF.Max(36f, dp.ParentBoneDatapathSwaps.Count * 26f + 10f));
-                                if (ImGui.BeginChild($"ParentDatapathSwaps_{entry.Key}", new Vector2(-1, swapBoxH), true))
-                                {
-                                    Guid? removeSwapId = null;
-                                    foreach (var swap in dp.ParentBoneDatapathSwaps)
-                                    {
-                                        ImGui.PushID($"pbs_{swap.Id}");
-                                        var enabled = swap.Enabled;
-                                        if (ImGui.Checkbox("##en", ref enabled))
-                                        {
-                                            swap.Enabled = enabled;
-                                            dp.UpdatedAt = DateTimeOffset.UtcNow;
-                                            configDirty = true;
-                                            _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
-                                        }
-                                        ImGui.SameLine(0, 4f);
-                                        if (ImGui.SmallButton("x##del_sw"))
-                                            removeSwapId = swap.Id;
-                                        ImGui.SameLine(0, 6f);
-                                        var raceIdx = Array.FindIndex(HumanBases, h =>
-                                            string.Equals(h.Code, swap.TargetRaceCode, StringComparison.OrdinalIgnoreCase));
-                                        if (raceIdx < 0)
-                                            raceIdx = 0;
-                                        ImGui.SetNextItemWidth(-1);
-                                        if (ImGui.Combo("##sw_race", ref raceIdx, SwapRaceLabels, SwapRaceLabels.Length))
-                                        {
-                                            swap.TargetRaceCode = HumanBases[raceIdx].Code;
-                                            swap.OriginalDataPath = string.Empty;
-                                            swap.ReplacementDataPath = string.Empty;
-                                            dp.UpdatedAt = DateTimeOffset.UtcNow;
-                                            configDirty = true;
-                                            _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
-                                        }
-                                        ImGui.PopID();
-                                    }
-
-                                    if (removeSwapId is Guid sid)
-                                    {
-                                        dp.ParentBoneDatapathSwaps.RemoveAll(s => s.Id == sid);
-                                        dp.UpdatedAt = DateTimeOffset.UtcNow;
-                                        if (string.Equals(_glamourEditingId, dp.Id, StringComparison.OrdinalIgnoreCase))
-                                            _glamourParentBoneDatapathSwaps = dp.ParentBoneDatapathSwaps.Select(s => s.Clone()).ToList();
-                                        configDirty = true;
-                                        _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
-                                    }
-                                    ImGui.EndChild();
-                                }
-
-                                if (applyTargets.Count > 0 && ImGui.SmallButton("Apply Datapath Swaps##pb_apply_now"))
+                                if (applyTargets.Count > 0)
                                 {
                                     var rulesToApply = entry.BoneProfile?.Rules is { Count: > 0 } bpRules
                                         ? bpRules
@@ -1852,11 +1837,79 @@ public sealed class MainWindow : Window, IDisposable
                                         var profileToApply = dp.Clone();
                                         if (rulesToApply is { Count: > 0 })
                                             profileToApply.BoneRules = rulesToApply.Select(r => r.Clone()).ToList();
-                                        var (_, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(target.ObjectIndex, target.Name.TextValue, profileToApply);
+                                        var (_, msg) = _penumbraGlamourerIpc.ApplyGlamourerDesignToNpc(
+                                            target.ObjectIndex,
+                                            target.Name.TextValue,
+                                            profileToApply,
+                                            forceRedraw: true);
                                         lastMsg = msg;
                                     }
-                                    _statusMessage = lastMsg;
+                                    _statusMessage = string.IsNullOrWhiteSpace(lastMsg) ? statusText : $"{statusText} — {lastMsg}";
                                 }
+                                else
+                                {
+                                    _statusMessage = statusText;
+                                }
+                            }
+
+                            ImGui.Spacing();
+                            ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Animations:");
+                            ImGui.SameLine(0, 8f);
+                            var useDemiAnims = dp.TranslateNativeMotionsToHuman;
+                            if (ImGui.RadioButton("Demi-Human Animations##sp_anim_demi", useDemiAnims) && !useDemiAnims)
+                            {
+                                dp.TranslateNativeMotionsToHuman = true;
+                                SyncAndAutoRedrawProfile($"Switched '{dp.ProfileName}' to Demi-Human Animations.");
+                            }
+                            ImGui.SameLine(0, 10f);
+                            if (ImGui.RadioButton("Human Animations##sp_anim_human", !useDemiAnims) && useDemiAnims)
+                            {
+                                dp.TranslateNativeMotionsToHuman = false;
+                                SyncAndAutoRedrawProfile($"Switched '{dp.ProfileName}' to Human Animations.");
+                            }
+                            DrawHelpTooltip(
+                                "Animation Mode",
+                                "Demi-Human Animations translates the NPC's native and cutscene animations onto the Human rig (Datapath Race Swapper disabled).\nHuman Animations uses normal Human animations and enables the Datapath Race Swapper.");
+
+                            ImGui.Spacing();
+                            var datapathDisabled = dp.TranslateNativeMotionsToHuman;
+                            ImGui.BeginDisabled(datapathDisabled);
+
+                            var activeRaceSwap = dp.ParentBoneDatapathSwaps
+                                .LastOrDefault(s => s.Enabled && !string.IsNullOrWhiteSpace(s.TargetRaceCode));
+                            var activeRaceIdx = activeRaceSwap is not null
+                                ? Array.FindIndex(HumanBases, h => string.Equals(h.Code, activeRaceSwap.TargetRaceCode, StringComparison.OrdinalIgnoreCase))
+                                : -1;
+                            var comboIdx = activeRaceIdx >= 0 ? activeRaceIdx + 1 : 0;
+
+                            ImGui.TextColored(new Vector4(0.95f, 0.78f, 0.40f, 1f), "Datapath Race Swapper:");
+                            ImGui.SetNextItemWidth(260f);
+                            if (ImGui.Combo("##pb_race_select", ref comboIdx, SwapRaceDropdownLabels, SwapRaceDropdownLabels.Length))
+                            {
+                                if (comboIdx <= 0)
+                                {
+                                    dp.ParentBoneDatapathSwaps.Clear();
+                                    SyncAndAutoRedrawProfile($"Cleared datapath race swap on '{dp.ProfileName}'.");
+                                }
+                                else
+                                {
+                                    var raceEntry = HumanBases[comboIdx - 1];
+                                    dp.ParentBoneDatapathSwaps.Clear();
+                                    dp.ParentBoneDatapathSwaps.Add(new ParentBoneDatapathSwap
+                                    {
+                                        ParentBoneName = "j_sebo_c",
+                                        TargetRaceCode = raceEntry.Code,
+                                        Enabled = true,
+                                    });
+                                    SyncAndAutoRedrawProfile($"Applied {SwapRaceDropdownLabels[comboIdx]} datapath swap on '{dp.ProfileName}'.");
+                                }
+                            }
+
+                            ImGui.EndDisabled();
+                            if (datapathDisabled)
+                            {
+                                ImGui.SameLine(0, 8f);
+                                ImGui.TextDisabled("(Select Human Animations to use)");
                             }
                         }
 
@@ -2026,8 +2079,8 @@ public sealed class MainWindow : Window, IDisposable
         _glamourSourceDesignId = string.Empty;
         _glamourSourceDesignPath = string.Empty;
         _glamourAutoApply = true;
-        _glamourApplyEquip = true;
-        _glamourApplyCust = true;
+        _glamourApplyEquip = _config.DefaultApplyEquipment;
+        _glamourApplyCust = _config.DefaultApplyCustomization;
         _glamourTranslateNativeMotions = true;
         _glamourBodyKitIndex = 0;
 
@@ -2100,11 +2153,21 @@ public sealed class MainWindow : Window, IDisposable
             return;
         }
 
+        if (!System.IO.Path.IsPathRooted(trimmedPath) && !string.IsNullOrWhiteSpace(_config.LastImportDirectory))
+            trimmedPath = System.IO.Path.Combine(_config.LastImportDirectory.Trim(), trimmedPath);
+
         var result = _importer.ImportFromFile(trimmedPath);
         if (!result.Success)
         {
             _statusMessage = result.Summary;
             return;
+        }
+
+        var parentDir = System.IO.Path.GetDirectoryName(trimmedPath);
+        if (!string.IsNullOrWhiteSpace(parentDir) && !string.Equals(_config.LastImportDirectory, parentDir, StringComparison.OrdinalIgnoreCase))
+        {
+            _config.LastImportDirectory = parentDir;
+            _pluginInterface.SavePluginConfig(_config);
         }
 
         if (result.ImportedRules.Count > 0)
@@ -2254,10 +2317,10 @@ public sealed class MainWindow : Window, IDisposable
             AutoApply = _glamourAutoApply,
             ApplyEquipment = _glamourApplyEquip,
             ApplyCustomization = _glamourApplyCust,
-            PreserveBonesAndAnimations = true,
-            CutsceneSafeMode = true,
+            PreserveBonesAndAnimations = _config.GlamourerBoneSafeMode,
+            CutsceneSafeMode = _config.GlamourerCutsceneSafeMode,
             TranslateNativeMotionsToHuman = _glamourTranslateNativeMotions,
-            ForceHumanModelIdForDemiHuman = true,
+            ForceHumanModelIdForDemiHuman = _config.GlamourerForceHumanModelId,
             InjectBodyModelAndBones = true,
             BodyModKit = kitKey,
             BodyModSourcePath = _glamourBodyModSourcePath.Trim(),
@@ -2473,7 +2536,7 @@ public sealed class MainWindow : Window, IDisposable
     private void DrawPenumbraDiagnosticsTab(IGameObject? liveObj)
     {
         var targetObjIdx = liveObj?.ObjectIndex ?? 0;
-        if (_diagReport is null)
+        if (_diagReport is null && _config.DiagnosticsAutoScan)
             _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
 
         var rep = _diagReport;
@@ -2492,6 +2555,13 @@ public sealed class MainWindow : Window, IDisposable
             var (liveCollId, _) = _penumbraGlamourerIpc.GetActiveCollectionForDiagnostics(targetObjIdx);
             _diagSelectedCollectionId = liveCollId != Guid.Empty ? liveCollId : null;
             _diagReport = _penumbraDiagnostics.RunScan(_diagSelectedCollectionId, targetObjIdx);
+        }
+
+        if (rep is null)
+        {
+            ImGui.Separator();
+            ImGui.TextDisabled("Auto-scan on tab open is disabled in Settings. Click 'Scan Collection' to run diagnostics.");
+            return;
         }
 
         if (rep.AvailableCollections.Count > 0)
@@ -2654,6 +2724,334 @@ public sealed class MainWindow : Window, IDisposable
             }
 
             ImGui.EndTable();
+        }
+    }
+
+    private void DrawSettingsTab(IGameObject? liveObj)
+    {
+        var changed = false;
+
+        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Boneforge General & Plugin Integration Settings");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Refresh All IPC##set_refresh_ipc"))
+        {
+            _penumbraGlamourerIpc.RefreshAvailability();
+            _cplusIpc.RefreshAvailability();
+            _statusMessage = "Refreshed Penumbra, Glamourer, and Customize+ IPC status.";
+        }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Reset Settings to Defaults##set_reset"))
+        {
+            _config.EnableNpcProfileAutoApply = true;
+            _config.AutoApplyEnabled = true;
+            _config.EnableDemiHumanAnimationTranslation = true;
+            _config.EnableFacialAnimationTranslation = true;
+            _config.AutoFollowGameTarget = true;
+            _config.ShowInjectedBonesInOverlay = false;
+            _config.OverwriteOnImport = true;
+            _config.DiagnosticsAutoScan = true;
+
+            _config.EnableGlamourerIntegration = true;
+            _config.SyncGlamourerDesignsLive = true;
+            _config.AutoRedrawOnDesignSync = true;
+            _config.GlamourerBoneSafeMode = true;
+            _config.GlamourerForceHumanModelId = true;
+            _config.GlamourerCutsceneSafeMode = true;
+            _config.DefaultApplyEquipment = true;
+            _config.DefaultApplyCustomization = true;
+
+            _config.EnablePenumbraTempMods = true;
+            _config.EnablePenumbraAnimPathRouting = true;
+            _config.EnableDesignModOverrides = true;
+            _config.EnableCustomizePlusIntegration = true;
+
+            _autoFollowGameTarget = _config.AutoFollowGameTarget;
+            _overwriteOnImport = _config.OverwriteOnImport;
+            _modelViewer.ShowBones = _config.ShowInjectedBonesInOverlay;
+            _glamourApplyEquip = _config.DefaultApplyEquipment;
+            _glamourApplyCust = _config.DefaultApplyCustomization;
+
+            _pluginInterface.SavePluginConfig(_config);
+            _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
+            _cplusIpc.RefreshAvailability();
+            _statusMessage = "Reset general plugin settings to defaults (saved NPC profiles preserved).";
+        }
+
+        ImGui.Separator();
+
+        if (ImGui.BeginChild("SettingsScrollRegion", new Vector2(-1, -1), false))
+        {
+            var colW = MathF.Max(340f, (ImGui.GetContentRegionAvail().X - 10f) * 0.5f);
+
+            // Left Column: BoneForge Core & UI
+            if (ImGui.BeginChild("SettingsLeftCol", new Vector2(colW, 0), true))
+            {
+                ImGui.TextColored(new Vector4(0.58f, 0.90f, 0.68f, 1f), "BoneForge Core & UI");
+                ImGui.Separator();
+
+                var enableAutoProfiles = _config.EnableNpcProfileAutoApply;
+                if (ImGui.Checkbox("Enable NPC Profile Auto-Apply##set_npc_auto", ref enableAutoProfiles))
+                {
+                    _config.EnableNpcProfileAutoApply = enableAutoProfiles;
+                    changed = true;
+                }
+                DrawHelpTooltip("NPC Profile Auto-Apply", "Master switch for automatically applying saved NPC Profiles across zones, GPose, and cutscenes.");
+
+                var autoBones = _config.AutoApplyEnabled;
+                if (ImGui.Checkbox("Enable Skeleton Bone Auto-Injection##set_bone_auto", ref autoBones))
+                {
+                    _config.AutoApplyEnabled = autoBones;
+                    changed = true;
+                }
+                DrawHelpTooltip("Bone Auto-Injection", "Automatically injects saved/profile skeleton bone rules onto live matching actors.");
+
+                var demiAnim = _config.EnableDemiHumanAnimationTranslation;
+                if (ImGui.Checkbox("Enable Demi-Human -> Human Animation Translation##set_demi_anim", ref demiAnim))
+                {
+                    _config.EnableDemiHumanAnimationTranslation = demiAnim;
+                    changed = true;
+                }
+                DrawHelpTooltip("Animation Retargeting", "Translates native Demi-Human/monster cutscene and body motions onto Human skeleton rigs so custom poses do not snap or T-pose.");
+
+                var faceAnim = _config.EnableFacialAnimationTranslation;
+                if (ImGui.Checkbox("Enable Facial Animation Bone Translation##set_face_anim", ref faceAnim))
+                {
+                    _config.EnableFacialAnimationTranslation = faceAnim;
+                    changed = true;
+                }
+                DrawHelpTooltip("Facial Bone Folding", "Folds missing facial expression bone tracks (e.g. unweighted eyelid/jaw/brow bones on modded faces) onto the nearest weighted parent bone.");
+
+                ImGui.Spacing();
+                ImGui.Separator();
+
+                var followTarget = _config.AutoFollowGameTarget;
+                if (ImGui.Checkbox("Auto-Follow In-Game / GPose Target##set_follow", ref followTarget))
+                {
+                    _config.AutoFollowGameTarget = followTarget;
+                    _autoFollowGameTarget = followTarget;
+                    changed = true;
+                }
+
+                var showBones = _config.ShowInjectedBonesInOverlay;
+                if (ImGui.Checkbox("Show Bones Overlay in Model Viewer##set_show_bones", ref showBones))
+                {
+                    _config.ShowInjectedBonesInOverlay = showBones;
+                    _modelViewer.ShowBones = showBones;
+                    changed = true;
+                }
+
+                var overwriteImport = _config.OverwriteOnImport;
+                if (ImGui.Checkbox("Overwrite Matching Rules & Files on Import##set_overwrite", ref overwriteImport))
+                {
+                    _config.OverwriteOnImport = overwriteImport;
+                    _overwriteOnImport = overwriteImport;
+                    changed = true;
+                }
+
+                var diagAuto = _config.DiagnosticsAutoScan;
+                if (ImGui.Checkbox("Auto-Scan Collection on Diagnostics Tab Open##set_diag_auto", ref diagAuto))
+                {
+                    _config.DiagnosticsAutoScan = diagAuto;
+                    changed = true;
+                }
+
+                ImGui.Spacing();
+                var lastDir = _config.LastImportDirectory;
+                ImGui.SetNextItemWidth(-70f);
+                if (ImGui.InputTextWithHint("Import Dir##set_imp_dir", "Default folder path for mod imports...", ref lastDir, 512))
+                {
+                    _config.LastImportDirectory = lastDir;
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(_config.LastImportDirectory))
+                {
+                    ImGui.SameLine(0, 6f);
+                    if (ImGui.SmallButton("Clear##set_clr_dir"))
+                    {
+                        _config.LastImportDirectory = string.Empty;
+                        changed = true;
+                    }
+                }
+
+                ImGui.EndChild();
+            }
+
+            ImGui.SameLine(0, 10f);
+
+            // Right Column: Glamourer + Penumbra + Customize+ Integrations
+            if (ImGui.BeginChild("SettingsRightCol", new Vector2(0, 0), true))
+            {
+                // Glamourer section
+                var glamStatusColor = _penumbraGlamourerIpc.IsGlamourerAvailable
+                    ? new Vector4(0.42f, 0.90f, 0.56f, 1f)
+                    : new Vector4(0.95f, 0.55f, 0.38f, 1f);
+                ImGui.TextColored(new Vector4(0.58f, 0.85f, 1.0f, 1f), "Glamourer Integration");
+                ImGui.SameLine();
+                ImGui.TextColored(glamStatusColor,
+                    _penumbraGlamourerIpc.IsGlamourerAvailable
+                        ? $"({_penumbraGlamourerIpc.GlamourerVersionText} Online)"
+                        : $"({_penumbraGlamourerIpc.GlamourerVersionText})");
+                ImGui.Separator();
+
+                var enableGlam = _config.EnableGlamourerIntegration;
+                if (ImGui.Checkbox("Enable Glamourer Integration##set_glam_enable", ref enableGlam))
+                {
+                    _config.EnableGlamourerIntegration = enableGlam;
+                    changed = true;
+                }
+                DrawHelpTooltip("Glamourer Integration", "Enables Glamourer IPC calls for applying/reverting designs, capturing current character states, and compiling design gear/appearance overrides.");
+
+                ImGui.BeginDisabled(!_config.EnableGlamourerIntegration);
+
+                var syncLive = _config.SyncGlamourerDesignsLive;
+                if (ImGui.Checkbox("Sync Linked Glamourer Designs Live##set_glam_sync", ref syncLive))
+                {
+                    _config.SyncGlamourerDesignsLive = syncLive;
+                    changed = true;
+                }
+                DrawHelpTooltip("Live Design Sync", "Watches Glamourer's design folder and automatically updates any linked Boneforge NPC Profiles when a design changes.");
+
+                var autoRedraw = _config.AutoRedrawOnDesignSync;
+                if (ImGui.Checkbox("Auto-Redraw NPCs After Live Design Sync##set_glam_redraw", ref autoRedraw))
+                {
+                    _config.AutoRedrawOnDesignSync = autoRedraw;
+                    changed = true;
+                }
+
+                var boneSafe = _config.GlamourerBoneSafeMode;
+                if (ImGui.Checkbox("Bone-Safe Mode (Strip Glamourer Parameters)##set_glam_bonesafe", ref boneSafe))
+                {
+                    _config.GlamourerBoneSafeMode = boneSafe;
+                    changed = true;
+                }
+                DrawHelpTooltip("Glamourer Bone-Safe Mode", "Strips risky Glamourer shader/scaling parameters from compiled payloads so injected skeletons and cutscenes stay stable.");
+
+                var forceHumanId = _config.GlamourerForceHumanModelId;
+                if (ImGui.Checkbox("Force Human ModelId for Demi-Humans##set_glam_humanid", ref forceHumanId))
+                {
+                    _config.GlamourerForceHumanModelId = forceHumanId;
+                    changed = true;
+                }
+
+                var cutsceneSafe = _config.GlamourerCutsceneSafeMode;
+                if (ImGui.Checkbox("Cutscene-Safe Mode on Swaps & Profiles##set_glam_cs", ref cutsceneSafe))
+                {
+                    _config.GlamourerCutsceneSafeMode = cutsceneSafe;
+                    changed = true;
+                }
+
+                var defEquip = _config.DefaultApplyEquipment;
+                if (ImGui.Checkbox("Default 'Apply Gear' on New Profiles##set_glam_defeq", ref defEquip))
+                {
+                    _config.DefaultApplyEquipment = defEquip;
+                    _glamourApplyEquip = defEquip;
+                    changed = true;
+                }
+
+                var defCust = _config.DefaultApplyCustomization;
+                if (ImGui.Checkbox("Default 'Apply Appearance' on New Profiles##set_glam_defcu", ref defCust))
+                {
+                    _config.DefaultApplyCustomization = defCust;
+                    _glamourApplyCust = defCust;
+                    changed = true;
+                }
+
+                if (ImGui.SmallButton("Sync Linked Designs Now##set_sync_now"))
+                {
+                    var count = _penumbraGlamourerIpc.ForceSyncLinkedGlamourerDesignsNow();
+                    _savedGlamourerDesigns = _penumbraGlamourerIpc.ScanSavedGlamourerDesigns();
+                    _savedGlamourDesignsLoaded = true;
+                    _statusMessage = count > 0
+                        ? $"Synced {count} linked Glamourer design update(s) and refreshed design list."
+                        : $"Checked linked designs ({_savedGlamourerDesigns.Count} design(s) scanned, already up to date).";
+                }
+                ImGui.SameLine(0, 6f);
+                if (ImGui.SmallButton("Reload Glamourer Designs##set_reload_designs"))
+                {
+                    _savedGlamourerDesigns = _penumbraGlamourerIpc.ScanSavedGlamourerDesigns();
+                    _savedGlamourDesignsLoaded = true;
+                    _statusMessage = $"Reloaded {_savedGlamourerDesigns.Count} Glamourer design(s) from disk.";
+                }
+
+                ImGui.EndDisabled();
+
+                ImGui.Spacing();
+                ImGui.Spacing();
+
+                // Penumbra & Customize+ section
+                var penColor = _penumbraGlamourerIpc.IsPenumbraAvailable
+                    ? new Vector4(0.42f, 0.90f, 0.56f, 1f)
+                    : new Vector4(0.95f, 0.55f, 0.38f, 1f);
+                ImGui.TextColored(new Vector4(0.96f, 0.78f, 0.38f, 1f), "Penumbra & Customize+ Integration");
+                ImGui.SameLine();
+                ImGui.TextColored(penColor,
+                    _penumbraGlamourerIpc.IsPenumbraAvailable
+                        ? $"(Penumbra {_penumbraGlamourerIpc.PenumbraVersionText} · Engine {(_penumbraGlamourerIpc.IsPenumbraModEngineEnabled ? "On" : "Off")})"
+                        : $"(Penumbra {_penumbraGlamourerIpc.PenumbraVersionText})");
+                ImGui.Separator();
+
+                var enableTempMods = _config.EnablePenumbraTempMods;
+                if (ImGui.Checkbox("Enable Penumbra Temporary Mod Redirects##set_pen_temp", ref enableTempMods))
+                {
+                    _config.EnablePenumbraTempMods = enableTempMods;
+                    if (!enableTempMods)
+                        _penumbraGlamourerIpc.ClearAllBoneForgeTempMods();
+                    changed = true;
+                }
+                DrawHelpTooltip("Penumbra Temp Mods", "Allows Boneforge to push temporary skeleton, datapath, and custom mod file redirects to Penumbra collections.");
+
+                var enableAnimRouting = _config.EnablePenumbraAnimPathRouting;
+                if (ImGui.Checkbox("Enable Penumbra .pap / .tmb Animation Routing##set_pen_anim", ref enableAnimRouting))
+                {
+                    _config.EnablePenumbraAnimPathRouting = enableAnimRouting;
+                    changed = true;
+                }
+                DrawHelpTooltip("Animation Path Routing", "Routes missing Human/Demi-Human animation (.pap) and timeline (.tmb) paths back to native files or Race Swapper overrides.");
+
+                var enableDesignMods = _config.EnableDesignModOverrides;
+                if (ImGui.Checkbox("Apply Design Penumbra Mod Settings to Collection##set_pen_mods", ref enableDesignMods))
+                {
+                    _config.EnableDesignModOverrides = enableDesignMods;
+                    changed = true;
+                }
+
+                var enableCplus = _config.EnableCustomizePlusIntegration;
+                if (ImGui.Checkbox("Enable Customize+ IPC Integration##set_cplus_enable", ref enableCplus))
+                {
+                    _config.EnableCustomizePlusIntegration = enableCplus;
+                    _cplusIpc.RefreshAvailability();
+                    changed = true;
+                }
+                ImGui.SameLine();
+                ImGui.TextDisabled($"[{_cplusIpc.ApiVersionText}]");
+
+                ImGui.Spacing();
+                ImGui.TextDisabled($"Active Boneforge Penumbra temp entries: {_penumbraGlamourerIpc.ActiveTempModCount}");
+                if (ImGui.SmallButton("Clear All Temp BoneForge Mods##set_clr_temp"))
+                {
+                    var removed = _penumbraGlamourerIpc.ClearAllBoneForgeTempMods();
+                    _statusMessage = $"Cleared {removed} temporary Penumbra mod redirect(s)/setting(s).";
+                }
+                if (liveObj is not null)
+                {
+                    ImGui.SameLine(0, 6f);
+                    if (ImGui.SmallButton($"Redraw Target ({liveObj.Name.TextValue})##set_redraw_tgt"))
+                    {
+                        _penumbraGlamourerIpc.RedrawObjectViaPenumbra(liveObj.ObjectIndex);
+                        _statusMessage = $"Triggered Penumbra redraw for '{liveObj.Name.TextValue}'.";
+                    }
+                }
+
+                ImGui.EndChild();
+            }
+
+            ImGui.EndChild();
+        }
+
+        if (changed)
+        {
+            _pluginInterface.SavePluginConfig(_config);
+            _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
         }
     }
 
