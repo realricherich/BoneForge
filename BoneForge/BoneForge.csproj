@@ -13,7 +13,7 @@
     <Author>richerich</Author>
     <Name>BoneForge</Name>
     <InternalName>BoneForge</InternalName>
-    <Version>1.1.8.0</Version>
+    <Version>1.1.9.2</Version>
     <Punchline>3D Model Viewer, NPC Glamourer profiles, Datapath Race Swapper &amp; Penumbra diagnostics.</Punchline>
     <Description>FFXIV 3D Model Viewer, Body Mod &amp; Human race swapper, per-NPC Glamourer profiles with Demi-Human/Human animation translation and selectable parent bones, Datapath Race Swapper, and Penumbra mod/animation diagnostics. Author: richerich.</Description>
     <DalamudApiLevel>15</DalamudApiLevel>
@@ -23,6 +23,21 @@
   <PropertyGroup Condition="'$(DALAMUD_HOME)' != ''">
     <DalamudLibPath>$(DALAMUD_HOME)</DalamudLibPath>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="Api/**;Externals/**;GameData/**;Models/**;Runtime/**;Windows/**" />
+    <EmbeddedResource Remove="Api/**;Externals/**;GameData/**;Models/**;Runtime/**;Windows/**" />
+    <None Remove="Api/**;Externals/**;GameData/**;Models/**;Runtime/**;Windows/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="Models/BoneForge.Models.csproj" />
+    <ProjectReference Include="Externals/BoneForge.Externals.csproj" />
+    <ProjectReference Include="GameData/BoneForge.GameData.csproj" />
+    <ProjectReference Include="Api/BoneForge.Api.csproj" />
+    <ProjectReference Include="Runtime/BoneForge.Runtime.csproj" />
+    <ProjectReference Include="Windows/BoneForge.Windows.csproj" />
+  </ItemGroup>
 
   <ItemGroup>
     <Reference Include="BCnEncoder">

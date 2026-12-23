@@ -47,7 +47,7 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
               <InfoTooltip
                 align="left"
                 title="Drop-In Installation"
-                text="The zip includes the compiled BoneForge folder (DLL, deps, icon, and JSON manifest) ready to drop into XIVLauncher devPlugins, plus full C# source files."
+                text="The zip includes the compiled BoneForge folder (modular DLLs, deps, icon, and JSON manifest) ready to drop into XIVLauncher devPlugins, plus full C# source files."
               />
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">

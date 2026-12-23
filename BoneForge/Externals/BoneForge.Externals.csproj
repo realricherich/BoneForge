@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../BoneForge.Module.props" />
+
+  <ItemGroup>
+    <ProjectReference Include="../Models/BoneForge.Models.csproj" />
+  </ItemGroup>
+</Project>

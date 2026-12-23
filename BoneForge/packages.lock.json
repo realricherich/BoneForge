@@ -13,6 +13,49 @@
         "requested": "[1.2.39, )",
         "resolved": "1.2.39",
         "contentHash": "fcFN01tDTIQqDuTwr1jUQK/geofiwjG5DycJQOnC72i1SsLAk1ELe+apBOuZ11UMQG8YKFZG1FgvjZPbqHyatg=="
+      },
+      "boneforge.api": {
+        "type": "Project",
+        "dependencies": {
+          "BoneForge.Externals": "[1.1.8, )",
+          "BoneForge.GameData": "[1.1.8, )",
+          "BoneForge.Models": "[1.1.8, )"
+        }
+      },
+      "boneforge.externals": {
+        "type": "Project",
+        "dependencies": {
+          "BoneForge.Models": "[1.1.8, )"
+        }
+      },
+      "boneforge.gamedata": {
+        "type": "Project",
+        "dependencies": {
+          "BoneForge.Externals": "[1.1.8, )",
+          "BoneForge.Models": "[1.1.8, )"
+        }
+      },
+      "boneforge.models": {
+        "type": "Project"
+      },
+      "boneforge.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "BoneForge.Api": "[1.1.8, )",
+          "BoneForge.Externals": "[1.1.8, )",
+          "BoneForge.GameData": "[1.1.8, )",
+          "BoneForge.Models": "[1.1.8, )"
+        }
+      },
+      "boneforge.windows": {
+        "type": "Project",
+        "dependencies": {
+          "BoneForge.Api": "[1.1.8, )",
+          "BoneForge.Externals": "[1.1.8, )",
+          "BoneForge.GameData": "[1.1.8, )",
+          "BoneForge.Models": "[1.1.8, )",
+          "BoneForge.Runtime": "[1.1.8, )"
+        }
       }
     }
   }

@@ -2,7 +2,8 @@ using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 
-namespace BoneForge.Services;
+using BoneForge.GameData;
+namespace BoneForge.Runtime;
 
 /// <summary>
 /// Coordinates skeleton bone rule storage across active actors and catalog models.

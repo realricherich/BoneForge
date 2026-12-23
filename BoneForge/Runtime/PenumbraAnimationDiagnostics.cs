@@ -1,10 +1,11 @@
 using System.Text.RegularExpressions;
-using BoneForge.Ipc;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Newtonsoft.Json.Linq;
 
-namespace BoneForge.Services;
+using BoneForge.Api;
+using BoneForge.Externals;
+namespace BoneForge.Runtime;
 
 public enum DiagnosticSeverity
 {

@@ -5,22 +5,7 @@ using System.Text.RegularExpressions;
 using BoneForge.Models;
 using Newtonsoft.Json.Linq;
 
-namespace BoneForge.Services;
-
-public sealed record BodyModAssetPayload(
-    string ModTag,
-    string? RawSkinTexSourceName,
-    byte[]? RawSkinTexBytes,
-    Dictionary<string, string> ExtractedFilePathsByGamePath,
-    Dictionary<string, byte[]> SectionMdlBytes,
-    Dictionary<string, byte[]>? EquipmentMdlBytes = null);
-
-public sealed record ModImportResult(
-    bool Success,
-    string SourceLabel,
-    string Summary,
-    List<BoneInjectionRule> ImportedRules,
-    BodyModAssetPayload? AssetPayload = null);
+namespace BoneForge.Externals;
 
 /// <summary>
 /// Imports bone definitions and body mod assets (skin textures, materials, body section .mdls) directly from:
@@ -29,8 +14,10 @@ public sealed record ModImportResult(
 /// - Penumbra modpacks (.pmp / .ttmp2 / .zip) containing .sklb, .tex, .mtrl, .mdl, and JSON profiles
 /// - CustomizePlus / Ktisis / Anamnesis / BoneForge JSON files
 /// </summary>
-public sealed partial class ModBoneImporter
+public sealed partial class ModBoneImporter(Func<string, IEnumerable<string>?, (string Name, List<BoneInjectionRule> Bones)?>? packResolver = null)
 {
+    private readonly Func<string, IEnumerable<string>?, (string Name, List<BoneInjectionRule> Bones)?>? _packResolver = packResolver;
+
     [GeneratedRegex(@"^(j_|iv_|n_|mh_|oh_|e\d{4}_)[a-zA-Z0-9_]{2,48}$", RegexOptions.Compiled)]
     private static partial Regex BoneNameRegex();
 
@@ -39,26 +26,19 @@ public sealed partial class ModBoneImporter
 
     public ModImportResult ImportFromModPack(string packId, IEnumerable<string>? categoryFilter = null)
     {
-        var pack = BodyModPacks.ModPacks.FirstOrDefault(p =>
-            string.Equals(p.Id, packId, StringComparison.OrdinalIgnoreCase));
-
-        if (pack is null)
+        var resolved = _packResolver?.Invoke(packId, categoryFilter);
+        if (resolved is null)
             return new ModImportResult(false, packId, $"Unknown body mod pack '{packId}'.", []);
 
-        var filterSet = categoryFilter?.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var rules = pack.Bones
-            .Where(b => filterSet is null || filterSet.Count == 0 || filterSet.Contains(b.Category))
-            .Select(b => b.Clone())
-            .ToList();
-
+        var (packName, rules) = resolved.Value;
         var payload = new BodyModAssetPayload(
-            pack.Name,
-            $"{pack.Name} Skin",
+            packName,
+            $"{packName} Skin",
             null,
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase));
 
-        return new ModImportResult(true, pack.Name, $"Imported {rules.Count} bones from {pack.Name}.", rules, payload);
+        return new ModImportResult(true, packName, $"Imported {rules.Count} bones from {packName}.", rules, payload);
     }
 
     public ModImportResult ImportFromFile(string filePath)

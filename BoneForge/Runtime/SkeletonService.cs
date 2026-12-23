@@ -9,24 +9,13 @@ using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using FFXIVClientStructs.Havok.Common.Base.Math.Quaternion;
 using FFXIVClientStructs.Havok.Common.Base.Math.Vector;
 
-namespace BoneForge.Services;
+namespace BoneForge.Runtime;
 
-public sealed record NativeBoneInfo(
-    int PartialSkeletonIndex,
-    int BoneIndex,
-    string Name,
-    short ParentIndex,
-    string ParentName,
-    Vector3 LocalTranslation,
-    bool IsInjected);
-
-public sealed record ActorSkeletonSnapshot(
-    uint ObjectIndex,
-    nint Address,
-    string ActorName,
-    uint ModelId,
-    int PartialSkeletonCount,
-    List<NativeBoneInfo> Bones);
+public readonly record struct CustomizePlusBoneTransform(
+    Vector3 Translation,
+    Vector3 RotationDeg,
+    Vector3 Scaling,
+    Vector3 ChildScaling);
 
 /// <summary>
 /// Interfaces with FFXIVClientStructs CharacterBase / Skeleton / PartialSkeleton / hkaSkeleton / hkaPose
@@ -41,7 +30,19 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         public List<NativeBoneInfo> InjectedBoneSnapshots { get; } = [];
     }
 
+    private struct LastWrittenBoneState
+    {
+        public Vector3 WrittenTrans;
+        public Quaternion WrittenRot;
+        public Vector3 WrittenScale;
+        public Vector3 AppliedTrans;
+        public Quaternion AppliedRot;
+        public Vector3 AppliedScale;
+    }
+
     private readonly Dictionary<nint, ActorVirtualState> _actorStates = [];
+    private readonly object _poseWriteLock = new();
+    private readonly Dictionary<(nint PosePtr, int BoneIdx), LastWrittenBoneState> _lastWrittenPoseBones = [];
 
     private static readonly Dictionary<string, (string? Parent, Vector3 LocalTrans, int Slot)> StandardBoneLayout =
         new(StringComparer.OrdinalIgnoreCase)
@@ -448,7 +449,187 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         }
     }
 
+    /// <summary>
+    /// Applies Customize+ bone transforms directly to any GameObject's CharacterBase Havok pose
+    /// when Customize+ IPC declines non-ICharacter or untargetable models.
+    /// </summary>
+    public bool ApplyCustomizePlusTransformsToObject(
+        IGameObject gameObject,
+        IReadOnlyDictionary<string, CustomizePlusBoneTransform> boneTransforms)
+    {
+        if (gameObject.Address == nint.Zero || boneTransforms.Count == 0)
+            return false;
+
+        var csObj = (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)gameObject.Address;
+        var drawObj = csObj->DrawObject;
+        if (drawObj is null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+            return false;
+
+        return ApplyCustomizePlusTransformsToCharacterBase((CharacterBase*)drawObj, boneTransforms);
+    }
+
+    public bool ApplyCustomizePlusTransformsToCharacterBase(
+        CharacterBase* charaBase,
+        IReadOnlyDictionary<string, CustomizePlusBoneTransform> boneTransforms)
+    {
+        if (charaBase is null || boneTransforms.Count == 0)
+            return false;
+
+        var skeleton = charaBase->Skeleton;
+        if (skeleton is null || skeleton->PartialSkeletons is null || skeleton->PartialSkeletonCount <= 0)
+            return false;
+
+        lock (_poseWriteLock)
+        {
+            if (_lastWrittenPoseBones.Count > 4096)
+                _lastWrittenPoseBones.Clear();
+
+            var applied = false;
+            for (var p = 0; p < skeleton->PartialSkeletonCount; p++)
+            {
+                var pose = skeleton->PartialSkeletons[p].GetHavokPose(0);
+                if (pose is null || pose->Skeleton is null)
+                    continue;
+
+                var hkaSkel = pose->Skeleton;
+                var boneCount = Math.Min(hkaSkel->Bones.Length, pose->LocalPose.Length);
+                var partialModified = false;
+
+                for (var i = 0; i < boneCount; i++)
+                {
+                    var boneName = hkaSkel->Bones[i].Name.String;
+                    if (string.IsNullOrEmpty(boneName))
+                        continue;
+                    if (!boneTransforms.TryGetValue(boneName, out var tr))
+                        continue;
+
+                    if (ApplyNonCompoundingBoneTransform(pose, i, tr.Translation, tr.RotationDeg, tr.Scaling, out var boneModified))
+                    {
+                        applied = true;
+                        if (boneModified)
+                            partialModified = true;
+                    }
+                }
+
+                if (partialModified)
+                {
+                    pose->LocalInSync = 1;
+                    pose->ModelInSync = 0;
+                }
+            }
+
+            return applied;
+        }
+    }
+
     public void ClearActorState(nint address) => _actorStates.Remove(address);
+
+    public void ClearCustomizePlusPoseCache()
+    {
+        lock (_poseWriteLock)
+            _lastWrittenPoseBones.Clear();
+    }
+
+    private bool ApplyNonCompoundingBoneTransform(
+        hkaPose* pose,
+        int boneIdx,
+        Vector3 deltaTrans,
+        Vector3 deltaRotDeg,
+        Vector3 targetScale,
+        out bool modified)
+    {
+        modified = false;
+        if (boneIdx < 0 || boneIdx >= pose->LocalPose.Length)
+            return false;
+
+        var hasTrans = deltaTrans.LengthSquared() >= 0.000001f;
+        var hasRot = deltaRotDeg.LengthSquared() >= 0.000001f;
+        var hasScale = Vector3.DistanceSquared(targetScale, Vector3.One) >= 0.000001f;
+        if (!hasTrans && !hasRot && !hasScale)
+            return false;
+
+        var local = pose->LocalPose[boneIdx];
+        var curTrans = new Vector3(local.Translation.X, local.Translation.Y, local.Translation.Z);
+        var curRot = new Quaternion(local.Rotation.X, local.Rotation.Y, local.Rotation.Z, local.Rotation.W);
+        var curScale = new Vector3(local.Scale.X, local.Scale.Y, local.Scale.Z);
+
+        var key = ((nint)pose, boneIdx);
+        var deltaQuat = hasRot
+            ? Quaternion.CreateFromYawPitchRoll(
+                DegreesToRadians(deltaRotDeg.Y),
+                DegreesToRadians(deltaRotDeg.X),
+                DegreesToRadians(deltaRotDeg.Z))
+            : Quaternion.Identity;
+
+        if (_lastWrittenPoseBones.TryGetValue(key, out var prev))
+        {
+            var untouchedByHavok =
+                Vector3.DistanceSquared(curTrans, prev.WrittenTrans) < 0.000001f &&
+                Quaternion.Dot(curRot, prev.WrittenRot) > 0.99999f &&
+                Vector3.DistanceSquared(curScale, prev.WrittenScale) < 0.000001f;
+
+            if (untouchedByHavok)
+            {
+                var sameTarget =
+                    Vector3.DistanceSquared(deltaTrans, prev.AppliedTrans) < 0.000001f &&
+                    Quaternion.Dot(deltaQuat, prev.AppliedRot) > 0.99999f &&
+                    Vector3.DistanceSquared(targetScale, prev.AppliedScale) < 0.000001f;
+
+                if (sameTarget)
+                    return true;
+
+                // Undo previous bone delta before re-applying updated sliders
+                curTrans -= prev.AppliedTrans;
+                curRot = Quaternion.Normalize(curRot * Quaternion.Inverse(prev.AppliedRot));
+                curScale = new Vector3(
+                    MathF.Abs(prev.AppliedScale.X) > 0.0001f ? curScale.X / prev.AppliedScale.X : curScale.X,
+                    MathF.Abs(prev.AppliedScale.Y) > 0.0001f ? curScale.Y / prev.AppliedScale.Y : curScale.Y,
+                    MathF.Abs(prev.AppliedScale.Z) > 0.0001f ? curScale.Z / prev.AppliedScale.Z : curScale.Z);
+            }
+        }
+
+        var finalTrans = curTrans + deltaTrans;
+        var finalRot = hasRot ? Quaternion.Normalize(curRot * deltaQuat) : curRot;
+        var finalScale = new Vector3(
+            curScale.X * targetScale.X,
+            curScale.Y * targetScale.Y,
+            curScale.Z * targetScale.Z);
+
+        local.Translation = new hkVector4f
+        {
+            X = finalTrans.X,
+            Y = finalTrans.Y,
+            Z = finalTrans.Z,
+            W = local.Translation.W,
+        };
+        local.Rotation = new hkQuaternionf
+        {
+            X = finalRot.X,
+            Y = finalRot.Y,
+            Z = finalRot.Z,
+            W = finalRot.W,
+        };
+        local.Scale = new hkVector4f
+        {
+            X = finalScale.X,
+            Y = finalScale.Y,
+            Z = finalScale.Z,
+            W = local.Scale.W,
+        };
+
+        pose->LocalPose[boneIdx] = local;
+        _lastWrittenPoseBones[key] = new LastWrittenBoneState
+        {
+            WrittenTrans = finalTrans,
+            WrittenRot = finalRot,
+            WrittenScale = finalScale,
+            AppliedTrans = deltaTrans,
+            AppliedRot = deltaQuat,
+            AppliedScale = targetScale,
+        };
+        modified = true;
+        return true;
+    }
 
     private static string ResolveParentBoneName(
         BoneInjectionRule rule,
@@ -578,6 +759,8 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     public void Dispose()
     {
         _actorStates.Clear();
+        lock (_poseWriteLock)
+            _lastWrittenPoseBones.Clear();
         log.Debug("SkeletonService disposed.");
     }
 }

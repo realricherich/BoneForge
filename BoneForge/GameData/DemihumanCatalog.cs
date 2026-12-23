@@ -1,6 +1,7 @@
 using System.Numerics;
+using BoneForge.Models;
 
-namespace BoneForge.Models;
+namespace BoneForge.GameData;
 
 public sealed record DemihumanEntry(
     string Id,

@@ -1,14 +1,16 @@
 using System.Numerics;
 using System.Text;
-using BoneForge.Ipc;
 using BoneForge.Models;
-using BoneForge.Services;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 
+using BoneForge.Api;
+using BoneForge.Externals;
+using BoneForge.GameData;
+using BoneForge.Runtime;
 namespace BoneForge.Windows;
 
 /// <summary>

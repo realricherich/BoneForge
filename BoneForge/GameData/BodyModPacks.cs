@@ -1,6 +1,7 @@
 using System.Numerics;
+using BoneForge.Models;
 
-namespace BoneForge.Models;
+namespace BoneForge.GameData;
 
 public sealed record BodyModBonePack(
     string Id,
@@ -166,6 +167,20 @@ public static class BodyModPacks
         }
 
         return GetDefaultPackForSex(1);
+    }
+
+    public static (string Name, List<BoneInjectionRule> Bones)? ResolvePack(string packId, IEnumerable<string>? categoryFilter = null)
+    {
+        var pack = ModPacks.FirstOrDefault(p => string.Equals(p.Id, packId, StringComparison.OrdinalIgnoreCase));
+        if (pack is null)
+            return null;
+
+        var filterSet = categoryFilter?.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var rules = pack.Bones
+            .Where(b => filterSet is null || filterSet.Count == 0 || filterSet.Contains(b.Category))
+            .Select(b => b.Clone())
+            .ToList();
+        return (pack.Name, rules);
     }
 
     public static readonly IReadOnlyList<BossSkeletonPreset> BossPresets =

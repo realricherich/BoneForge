@@ -22,7 +22,11 @@ BoneForge lets you preview FFXIV bosses, Demi-Humans, and story NPCs in a live 3
   - Applies saved designs across zones, GPose, and cutscenes—including Demi-Humans and NPCs missing from Glamourer's built-in list.
   - Simple **Demi-Human Animations** vs **Human Animations** toggle to translate native/cutscene motions onto Human rigs without skeleton skewing.
   - **Saved Profile View**: edit **Selectable Parent Bones** on saved bone rules via dropdown, and use the **Datapath Race Swapper** dropdown (e.g., Midlander Female, Elezen Male Child) to redirect skeleton/head datapaths cleanly through Penumbra.
-  - Supports `.pmp`, `.ttmp2`, `.zip`, `.mdl`, `.tex`, `.sklb`, and `.json` custom file imports and read-only **CustomizePlus** profile status reporting.
+  - Supports `.pmp`, `.ttmp2`, `.zip`, `.mdl`, `.tex`, `.sklb`, and `.json` custom file imports.
+
+- **Customize+ Assignments**
+  - Penumbra Collection Group Assignments-style 2-pane interface: select a Customize+ profile on the left to highlight all assigned groups in green on the right, or click/drag profiles onto any race, clan, gender, PC/NPC, Children (NPC), Elderly (NPC), Minion, Mount, Fashion Accessory, or Untargetable Model tile.
+  - Assign individual Minions, Mounts, Fashion Accessories, or Untargetable scene objects to their own Race & Gender group or Customize+ profile, with direct Havok pose fallback when Customize+ IPC declines non-character rigs.
 
 - **Mod & Animation Diagnostics**
   - Scans enabled mods in the active or selected Penumbra collection across `.pap`, `.sklb`, `.skp`, `.mdl`, `.phyb`, `.pbd`, `.tmb`, and mod manipulations to flag missing bones, corrupt Havok/MDL data, or cross-race conflicts.

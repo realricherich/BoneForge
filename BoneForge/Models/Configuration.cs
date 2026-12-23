@@ -4,7 +4,7 @@ using Dalamud.Configuration;
 namespace BoneForge;
 
 [Serializable]
-public sealed class Configuration : IPluginConfiguration
+public class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
 
@@ -29,12 +29,20 @@ public sealed class Configuration : IPluginConfiguration
     public bool DefaultApplyEquipment { get; set; } = true;
     public bool DefaultApplyCustomization { get; set; } = true;
 
-    // Penumbra & Customize+ Integration Settings
+    // Penumbra Integration Settings
     public bool EnablePenumbraTempMods { get; set; } = true;
     public bool EnablePenumbraAnimPathRouting { get; set; } = true;
     public bool EnableDesignModOverrides { get; set; } = true;
+
+    // Customize+ Integration Settings
     public bool EnableCustomizePlusIntegration { get; set; } = true;
+    public bool EnableCustomizePlusGroupInjection { get; set; } = true;
+    public bool EnableCustomizePlusLiveSync { get; set; } = true;
+    public bool CustomizePlusShowAssignedOnly { get; set; } = false;
+    public bool CustomizePlusInjectUntargetableFallback { get; set; } = true;
 
     public List<ActorBoneProfile> Profiles { get; set; } = [];
     public List<GlamourerNpcProfile> GlamourerProfiles { get; set; } = [];
+    public List<CustomizePlusGroupAssignment> CustomizePlusGroupAssignments { get; set; } = [];
+    public List<CustomizePlusModelAssignment> CustomizePlusModelAssignments { get; set; } = [];
 }

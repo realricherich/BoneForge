@@ -22,6 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CSPROJ_PATH = ROOT / "BoneForge" / "BoneForge.csproj"
+MODULE_PROPS_PATH = ROOT / "BoneForge" / "BoneForge.Module.props"
 PLUGIN_MANIFEST_PATH = ROOT / "BoneForge" / "BoneForge.json"
 PUBLIC_PLUGIN_DIR = ROOT / "public" / "devPlugin" / "BoneForge"
 PUBLIC_MANIFEST_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.json"
@@ -30,6 +31,16 @@ REPO_JSON_PATH = ROOT / "public" / "repo.json"
 LATEST_ZIP_PATH = PUBLIC_PLUGIN_DIR / "latest.zip"
 DEVPLUGIN_ZIP_PATH = ROOT / "BoneForge" / "devPlugin" / "BoneForge.zip"
 GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/repo.json"
+
+MODULAR_DLLS = [
+    "BoneForge.dll",
+    "BoneForge.Models.dll",
+    "BoneForge.Externals.dll",
+    "BoneForge.GameData.dll",
+    "BoneForge.Api.dll",
+    "BoneForge.Runtime.dll",
+    "BoneForge.Windows.dll",
+]
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
 STRICT_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
@@ -95,6 +106,13 @@ def collect_local_versions() -> dict[str, tuple[int, int, int, int] | None]:
     versions["BoneForge.csproj"] = read_current_version()
 
     try:
+        props_text = MODULE_PROPS_PATH.read_text(encoding="utf-8")
+        pm_ver = re.search(r"<Version>\s*([^<\s]+)\s*</Version>", props_text)
+        versions["BoneForge.Module.props"] = parse_version(pm_ver.group(1)) if pm_ver else None
+    except Exception:
+        versions["BoneForge.Module.props"] = None
+
+    try:
         pm = json.loads(PLUGIN_MANIFEST_PATH.read_text(encoding="utf-8"))
         versions["BoneForge/BoneForge.json"] = parse_version(str(pm.get("AssemblyVersion", "")))
     except Exception:
@@ -151,6 +169,11 @@ def check_versions() -> bool:
         print(f"  {label}: {format_version(ver) if ver else 'MISSING/INVALID'}")
     print(f"  GitHub repo.json: {format_version(gh_ver) if gh_ver else 'UNAVAILABLE'}")
 
+    missing_dlls = [d for d in MODULAR_DLLS if not (PUBLIC_PLUGIN_DIR / d).is_file()]
+    if missing_dlls:
+        print(f"Version check FAILED: missing compiled module DLLs in {PUBLIC_PLUGIN_DIR}: {missing_dlls}", file=sys.stderr)
+        return False
+
     unique = {v for v in local_map.values() if v is not None}
     has_missing = any(v is None for v in local_map.values())
     if has_missing or len(unique) != 1:
@@ -196,17 +219,18 @@ def apply_version(version: str, timestamp: int | None = None) -> None:
 
     ts = timestamp if timestamp is not None else int(time.time())
 
-    # 1. BoneForge/BoneForge.csproj
-    csproj_text = CSPROJ_PATH.read_text(encoding="utf-8")
-    new_csproj, count = re.subn(
-        r"<Version>[^<]*</Version>",
-        f"<Version>{version}</Version>",
-        csproj_text,
-        count=1,
-    )
-    if count == 0:
-        raise RuntimeError("Could not locate <Version> tag in BoneForge.csproj")
-    CSPROJ_PATH.write_text(new_csproj, encoding="utf-8")
+    # 1. BoneForge/BoneForge.csproj & BoneForge/BoneForge.Module.props
+    for proj_path in (CSPROJ_PATH, MODULE_PROPS_PATH):
+        csproj_text = proj_path.read_text(encoding="utf-8")
+        new_csproj, count = re.subn(
+            r"<Version>[^<]*</Version>",
+            f"<Version>{version}</Version>",
+            csproj_text,
+            count=1,
+        )
+        if count == 0:
+            raise RuntimeError(f"Could not locate <Version> tag in {proj_path.name}")
+        proj_path.write_text(new_csproj, encoding="utf-8")
 
     # 2. BoneForge/BoneForge.json
     plugin_manifest = json.loads(PLUGIN_MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -233,8 +257,7 @@ def apply_version(version: str, timestamp: int | None = None) -> None:
 
 
 def repack_zips() -> None:
-    files = [
-        ("BoneForge.dll", zipfile.ZIP_DEFLATED),
+    files = [(dll, zipfile.ZIP_DEFLATED) for dll in MODULAR_DLLS] + [
         ("BoneForge.deps.json", zipfile.ZIP_DEFLATED),
         ("BoneForge.json", zipfile.ZIP_DEFLATED),
         ("images/icon.png", zipfile.ZIP_STORED),
