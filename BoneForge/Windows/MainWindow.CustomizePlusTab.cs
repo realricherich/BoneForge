@@ -41,6 +41,30 @@ public sealed partial class MainWindow
             _statusMessage = $"Reverted {reverted} temporary Customize+ injection(s).";
         }
 
+        var incognito = _config.CustomizePlusIncognitoMode;
+        ImGui.SameLine(0, 6f);
+        if (incognito)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.32f, 0.24f, 0.56f, 0.95f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.40f, 0.30f, 0.68f, 1.0f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.27f, 0.20f, 0.48f, 1.0f));
+        }
+        if (ImGui.SmallButton(incognito ? "Incognito Mode: ON##cp_incognito" : "Incognito Mode: OFF##cp_incognito"))
+        {
+            _config.CustomizePlusIncognitoMode = !incognito;
+            incognito = _config.CustomizePlusIncognitoMode;
+            _pluginInterface.SavePluginConfig(_config);
+            _statusMessage = incognito
+                ? "Enabled Customize+ Incognito Mode (displaying assigned names instead of given profile names)."
+                : "Disabled Customize+ Incognito Mode.";
+        }
+        if (incognito)
+            ImGui.PopStyleColor(3);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Replaces Customize+ profile given names with their assigned group names across this tab.");
+
+        var (profileDisplayLookup, profileAssignedGroupsLookup) = BuildCustomizePlusProfileDisplayLookups(profiles, incognito);
+
         // Live target resolution preview bar
         if (liveObj is not null)
         {
@@ -52,7 +76,15 @@ public sealed partial class MainWindow
                 CustomizePlusAssignmentMode.Disable => new Vector4(0.95f, 0.45f, 0.45f, 1f),
                 _ => new Vector4(0.68f, 0.72f, 0.80f, 1f),
             };
-            ImGui.TextColored(col, $"Target [{classified.Name}] ({classified.SummaryLabel})  ->  {resolved.ProfileName}  [{resolved.ResolutionLabel}]");
+            var targetLabel = incognito && classified.IsPlayerCharacter ? "Incognito" : classified.Name;
+            var resolvedDisplay = resolved.ProfileName;
+            if (incognito && resolved.Mode == CustomizePlusAssignmentMode.Profile)
+            {
+                resolvedDisplay = resolved.ProfileId is { } rpid && profileDisplayLookup.TryGetValue(rpid, out var maskedResolved)
+                    ? maskedResolved
+                    : resolved.ResolutionLabel;
+            }
+            ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {resolvedDisplay}  [{resolved.ResolutionLabel}]");
         }
 
         ImGui.Separator();
@@ -71,6 +103,7 @@ public sealed partial class MainWindow
                 _cplusIpc.RefreshAvailability();
                 _cplusIpc.InvalidateProfilesCache();
                 profiles = _cplusIpc.GetSavedProfiles(forceRefresh: true);
+                (profileDisplayLookup, profileAssignedGroupsLookup) = BuildCustomizePlusProfileDisplayLookups(profiles, incognito);
             }
 
             ImGui.SetNextItemWidth(-1);
@@ -79,25 +112,46 @@ public sealed partial class MainWindow
 
             if (ImGui.BeginChild("CPlusProfileScroll", new Vector2(-1, -1), false))
             {
-                DrawSelectableProfileListRow("Unassigned", "Unassigned", "Clear assignment (inherit)", true, 0, true);
-                DrawSelectableProfileListRow("Disable", "Disable", "Block inherited profiles on group", true, 0, false);
+                DrawSelectableProfileListRow("Unassigned", "Unassigned", "Clear assignment (inherit)", true, 0, true, incognito);
+                DrawSelectableProfileListRow("Disable", "Disable", "Block inherited profiles on group", true, 0, false, incognito);
                 ImGui.Separator();
 
                 var pq = _cpProfileSearch.Trim();
                 foreach (var prof in profiles)
                 {
-                    if (!string.IsNullOrEmpty(pq) &&
-                        !prof.Name.Contains(pq, StringComparison.OrdinalIgnoreCase) &&
-                        !prof.VirtualPath.Contains(pq, StringComparison.OrdinalIgnoreCase))
-                        continue;
+                    var visibleName = profileDisplayLookup.TryGetValue(prof.UniqueId, out var resolvedName)
+                        ? resolvedName
+                        : prof.Name;
+
+                    if (!string.IsNullOrEmpty(pq))
+                    {
+                        var matched = incognito
+                            ? visibleName.Contains(pq, StringComparison.OrdinalIgnoreCase)
+                            : prof.Name.Contains(pq, StringComparison.OrdinalIgnoreCase) ||
+                              prof.VirtualPath.Contains(pq, StringComparison.OrdinalIgnoreCase);
+                        if (!matched)
+                            continue;
+                    }
 
                     var key = prof.UniqueId.ToString("N");
                     var badge = prof.BoneCount > 0 ? $"{prof.BoneCount}b" : string.Empty;
-                    var sub = !string.IsNullOrWhiteSpace(prof.VirtualPath)
-                        ? $"{prof.VirtualPath} {(prof.IsEnabled ? "" : "(Off)")}".Trim()
-                        : prof.IsEnabled ? $"{prof.SourceKind}" : $"{prof.SourceKind} · Disabled";
-                    var display = prof.BoneCount > 0 ? $"{prof.Name} ({badge})" : prof.Name;
-                    DrawSelectableProfileListRow(key, display, sub, prof.IsEnabled, prof.BoneCount, false, prof);
+                    string sub;
+                    if (incognito)
+                    {
+                        var assignedGroupsText = profileAssignedGroupsLookup.TryGetValue(prof.UniqueId, out var groupNames) && groupNames.Count > 0
+                            ? $"Assigned To: {string.Join(", ", groupNames)}"
+                            : "Not currently assigned to any group";
+                        sub = prof.IsEnabled ? assignedGroupsText : $"{assignedGroupsText} (Disabled)";
+                    }
+                    else
+                    {
+                        sub = !string.IsNullOrWhiteSpace(prof.VirtualPath)
+                            ? $"{prof.VirtualPath} {(prof.IsEnabled ? "" : "(Off)")}".Trim()
+                            : prof.IsEnabled ? $"{prof.SourceKind}" : $"{prof.SourceKind} · Disabled";
+                    }
+
+                    var display = prof.BoneCount > 0 ? $"{visibleName} ({badge})" : visibleName;
+                    DrawSelectableProfileListRow(key, display, sub, prof.IsEnabled, prof.BoneCount, false, incognito, visibleName, prof);
                 }
 
                 if (profiles.Count == 0)
@@ -117,9 +171,90 @@ public sealed partial class MainWindow
         // RIGHT PANE: Unified Penumbra-style Group Assignments Grid (PC, NPC, Children, Elderly, Minions, Mounts, Fashion, Untargetables)
         if (ImGui.BeginChild("CPlusAssignmentsRightPane", new Vector2(-1, -1), true))
         {
-            DrawCustomizePlusGroupGrid(profiles);
+            DrawCustomizePlusGroupGrid(profiles, profileDisplayLookup, incognito);
             ImGui.EndChild();
         }
+    }
+
+    private (Dictionary<Guid, string> DisplayNames, Dictionary<Guid, List<string>> AssignedGroups) BuildCustomizePlusProfileDisplayLookups(
+        IReadOnlyList<CustomizePlusSavedProfileInfo> profiles,
+        bool incognito)
+    {
+        var displayNames = new Dictionary<Guid, string>(profiles.Count);
+        var assignedGroups = new Dictionary<Guid, List<string>>();
+
+        if (!incognito)
+        {
+            foreach (var prof in profiles)
+                displayNames[prof.UniqueId] = prof.Name;
+            return (displayNames, assignedGroups);
+        }
+
+        var activeGroupsByProfile = new Dictionary<Guid, List<string>>();
+        var pausedGroupsByProfile = new Dictionary<Guid, List<string>>();
+
+        foreach (var assign in _config.CustomizePlusGroupAssignments)
+        {
+            if (string.IsNullOrWhiteSpace(assign.GroupKey))
+                continue;
+
+            var groupTitle = RaceGenderCatalog.GroupByKey.TryGetValue(assign.GroupKey, out var def)
+                ? def.DisplayName
+                : assign.GroupKey;
+
+            if (assign.IsTemporarilyUnassigned)
+            {
+                if (assign.StashedMode == CustomizePlusAssignmentMode.Profile &&
+                    assign.StashedProfileId is { } spid &&
+                    spid != Guid.Empty)
+                {
+                    if (!pausedGroupsByProfile.TryGetValue(spid, out var plist))
+                    {
+                        plist = [];
+                        pausedGroupsByProfile[spid] = plist;
+                    }
+                    if (!plist.Contains(groupTitle, StringComparer.OrdinalIgnoreCase))
+                        plist.Add(groupTitle);
+                }
+            }
+            else if (assign.Mode == CustomizePlusAssignmentMode.Profile &&
+                     assign.ProfileId is { } pid &&
+                     pid != Guid.Empty)
+            {
+                if (!activeGroupsByProfile.TryGetValue(pid, out var alist))
+                {
+                    alist = [];
+                    activeGroupsByProfile[pid] = alist;
+                }
+                if (!alist.Contains(groupTitle, StringComparer.OrdinalIgnoreCase))
+                    alist.Add(groupTitle);
+            }
+        }
+
+        var unassignedCounter = 1;
+        foreach (var prof in profiles)
+        {
+            if (activeGroupsByProfile.TryGetValue(prof.UniqueId, out var activeList) && activeList.Count > 0)
+            {
+                assignedGroups[prof.UniqueId] = activeList;
+                displayNames[prof.UniqueId] = activeList.Count == 1
+                    ? activeList[0]
+                    : $"{activeList[0]} (+{activeList.Count - 1})";
+            }
+            else if (pausedGroupsByProfile.TryGetValue(prof.UniqueId, out var pausedList) && pausedList.Count > 0)
+            {
+                assignedGroups[prof.UniqueId] = pausedList;
+                displayNames[prof.UniqueId] = pausedList.Count == 1
+                    ? pausedList[0]
+                    : $"{pausedList[0]} (+{pausedList.Count - 1})";
+            }
+            else
+            {
+                displayNames[prof.UniqueId] = $"Unassigned Profile #{unassignedCounter++}";
+            }
+        }
+
+        return (displayNames, assignedGroups);
     }
 
     private void DrawSelectableProfileListRow(
@@ -129,6 +264,8 @@ public sealed partial class MainWindow
         bool isEnabled,
         int boneCount,
         bool isSpecialUnassigned,
+        bool incognito,
+        string? displayNameOverride = null,
         CustomizePlusSavedProfileInfo? profileObj = null)
     {
         var isSelected = string.Equals(_cpSelectedProfileKey, key, StringComparison.OrdinalIgnoreCase);
@@ -148,24 +285,31 @@ public sealed partial class MainWindow
         if (isSelected || string.Equals(key, "Disable", StringComparison.OrdinalIgnoreCase) || isSpecialUnassigned || !isEnabled)
             ImGui.PopStyleColor();
 
+        var resolvedDragOrTipName = profileObj is not null
+            ? (incognito && !string.IsNullOrWhiteSpace(displayNameOverride) ? displayNameOverride : profileObj.Name)
+            : label;
+
         if (ImGui.BeginDragDropSource())
         {
             ImGui.SetDragDropPayload("CPLUS_PROFILE", []);
             _cpSelectedProfileKey = key;
-            ImGui.TextUnformatted(profileObj is not null ? $"Assign: {profileObj.Name}" : $"Assign: {key}");
+            ImGui.TextUnformatted(profileObj is not null ? $"Assign: {resolvedDragOrTipName}" : $"Assign: {key}");
             ImGui.EndDragDropSource();
         }
 
         if (ImGui.IsItemHovered())
         {
             var tip = profileObj is not null
-                ? $"{profileObj.Name}\nBones: {boneCount} | Priority: {profileObj.Priority}\n{tooltipSub}\n\nDrag onto any tile or Ctrl+Click a tile to assign."
+                ? $"{resolvedDragOrTipName}\nBones: {boneCount} | Priority: {profileObj.Priority}\n{tooltipSub}\n\nDrag onto any tile or Ctrl+Click a tile to assign."
                 : $"{label}\n{tooltipSub}\n\nDrag onto any tile or Ctrl+Click a tile to set.";
             ImGui.SetTooltip(tip);
         }
     }
 
-    private void DrawCustomizePlusGroupGrid(IReadOnlyList<CustomizePlusSavedProfileInfo> profiles)
+    private void DrawCustomizePlusGroupGrid(
+        IReadOnlyList<CustomizePlusSavedProfileInfo> profiles,
+        IReadOnlyDictionary<Guid, string> profileDisplayLookup,
+        bool incognito)
     {
         ImGui.SetNextItemWidth(240f);
         ImGui.InputTextWithHint("##cp_grp_filter", "Filter race, clan, gender, entity...", ref _cpGroupSearch, 64);
@@ -176,8 +320,6 @@ public sealed partial class MainWindow
         var assignmentByGroup = _config.CustomizePlusGroupAssignments
             .Where(g => !string.IsNullOrWhiteSpace(g.GroupKey))
             .ToDictionary(g => g.GroupKey, StringComparer.OrdinalIgnoreCase);
-
-        var profileNameLookup = profiles.ToDictionary(p => p.UniqueId, p => p.Name);
 
         if (!ImGui.BeginChild("CPlusGroupGridScroll", new Vector2(-1, -1), false))
         {
@@ -226,11 +368,13 @@ public sealed partial class MainWindow
             var stashedLabel = assign is not null && isPaused
                 ? (assign.StashedMode == CustomizePlusAssignmentMode.Disable
                     ? "Disable"
-                    : assign.StashedProfileId is { } spid && profileNameLookup.TryGetValue(spid, out var liveStashed)
+                    : assign.StashedProfileId is { } spid && profileDisplayLookup.TryGetValue(spid, out var liveStashed)
                         ? liveStashed
-                        : !string.IsNullOrWhiteSpace(assign.StashedProfileName)
-                            ? assign.StashedProfileName
-                            : "Profile")
+                        : incognito
+                            ? grp.DisplayName
+                            : !string.IsNullOrWhiteSpace(assign.StashedProfileName)
+                                ? assign.StashedProfileName
+                                : "Profile")
                 : string.Empty;
 
             var assignedText = isPaused
@@ -238,7 +382,8 @@ public sealed partial class MainWindow
                 : mode switch
                 {
                     CustomizePlusAssignmentMode.Disable => "Disable",
-                    CustomizePlusAssignmentMode.Profile when assignedId is { } pid && profileNameLookup.TryGetValue(pid, out var liveName) => liveName,
+                    CustomizePlusAssignmentMode.Profile when assignedId is { } pid && profileDisplayLookup.TryGetValue(pid, out var liveName) => liveName,
+                    CustomizePlusAssignmentMode.Profile when incognito => grp.DisplayName,
                     CustomizePlusAssignmentMode.Profile when !string.IsNullOrWhiteSpace(assign?.ProfileName) => assign!.ProfileName,
                     CustomizePlusAssignmentMode.Profile => "(Missing Profile)",
                     _ => "Unassigned",
@@ -336,7 +481,7 @@ public sealed partial class MainWindow
             {
                 if (io.KeyShift)
                 {
-                    ToggleTemporaryGroupUnassigned(grp.Key, profiles);
+                    ToggleTemporaryGroupUnassigned(grp.Key, profiles, profileDisplayLookup, incognito);
                 }
                 else if (io.KeyCtrl)
                 {
@@ -377,10 +522,11 @@ public sealed partial class MainWindow
                 {
                     foreach (var p in profiles)
                     {
-                        if (!string.IsNullOrEmpty(pqPop) && !p.Name.Contains(pqPop, StringComparison.OrdinalIgnoreCase))
+                        var popDisplayName = profileDisplayLookup.TryGetValue(p.UniqueId, out var dn) ? dn : p.Name;
+                        if (!string.IsNullOrEmpty(pqPop) && !popDisplayName.Contains(pqPop, StringComparison.OrdinalIgnoreCase))
                             continue;
                         var pSel = !isPaused && mode == CustomizePlusAssignmentMode.Profile && assignedId == p.UniqueId;
-                        if (ImGui.Selectable($"{p.Name}##pop_{p.UniqueId}", pSel))
+                        if (ImGui.Selectable($"{popDisplayName}##pop_{p.UniqueId}", pSel))
                         {
                             SetGroupAssignment(grp.Key, CustomizePlusAssignmentMode.Profile, p.UniqueId, p.Name);
                             ImGui.CloseCurrentPopup();
@@ -396,7 +542,11 @@ public sealed partial class MainWindow
         ImGui.EndChild();
     }
 
-    private void ToggleTemporaryGroupUnassigned(string groupKey, IReadOnlyList<CustomizePlusSavedProfileInfo> profiles)
+    private void ToggleTemporaryGroupUnassigned(
+        string groupKey,
+        IReadOnlyList<CustomizePlusSavedProfileInfo> profiles,
+        IReadOnlyDictionary<Guid, string> profileDisplayLookup,
+        bool incognito)
     {
         var idx = _config.CustomizePlusGroupAssignments.FindIndex(g =>
             string.Equals(g.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase));
@@ -429,11 +579,17 @@ public sealed partial class MainWindow
                 _config.CustomizePlusGroupAssignments.RemoveAt(idx);
 
             SaveAndInvalidateCustomizePlus();
-            _statusMessage = $"Restored '{restoredName}' on group '{grpName}'.";
+            var displayRestored = incognito
+                ? (entry.ProfileId is { } rpid && profileDisplayLookup.TryGetValue(rpid, out var maskedName) ? maskedName : grpName)
+                : restoredName;
+            _statusMessage = $"Restored '{displayRestored}' on group '{grpName}'.";
         }
         else if (entry.Mode != CustomizePlusAssignmentMode.Unassigned)
         {
             var stashedName = entry.Mode == CustomizePlusAssignmentMode.Disable ? "Disable" : entry.ProfileName;
+            var displayStashed = incognito && entry.Mode != CustomizePlusAssignmentMode.Disable
+                ? (entry.ProfileId is { } pid && profileDisplayLookup.TryGetValue(pid, out var maskedName) ? maskedName : grpName)
+                : stashedName;
             entry.StashedMode = entry.Mode;
             entry.StashedProfileId = entry.ProfileId;
             entry.StashedProfileName = entry.ProfileName;
@@ -443,7 +599,7 @@ public sealed partial class MainWindow
             entry.IsTemporarilyUnassigned = true;
 
             SaveAndInvalidateCustomizePlus();
-            _statusMessage = $"Temporarily unassigned '{grpName}' (Shift+Click again to restore '{stashedName}').";
+            _statusMessage = $"Temporarily unassigned '{grpName}' (Shift+Click again to restore '{displayStashed}').";
         }
     }
 

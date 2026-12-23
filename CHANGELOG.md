@@ -2,6 +2,9 @@
 
 Quick overview of changes across BoneForge commits and releases.
 
+## v1.1.9.3
+- **Customize+ Incognito Mode**: Added an **Incognito Mode** toggle button in the Customize+ tab to display profiles by their assigned group names instead of their given names.
+
 ## v1.1.9.2
 - **Customize+ Group Assignments**: Added a Penumbra-style two-pane tab to assign Customize+ profiles to PCs, NPCs, children, elderly, minions, mounts, fashion accessories, and untargetable models directly via groups, with live profile sync and Shift+Click pause/restore.
 - **Direct Injection & Cleanup**: Enabled Customize+ and NPC profiles to apply even on actors flagged as invalid, unloaded affected models back to default when toggling off any plugin integration, and added a hover warning + confirmation popup to **Clear All Groups**.

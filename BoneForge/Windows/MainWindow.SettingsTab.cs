@@ -49,6 +49,7 @@ public sealed partial class MainWindow
             _config.EnableCustomizePlusLiveSync = true;
             _config.CustomizePlusShowAssignedOnly = false;
             _config.CustomizePlusInjectUntargetableFallback = true;
+            _config.CustomizePlusIncognitoMode = false;
 
             _autoFollowGameTarget = _config.AutoFollowGameTarget;
             _overwriteOnImport = _config.OverwriteOnImport;

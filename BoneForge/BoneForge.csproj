@@ -13,7 +13,7 @@
     <Author>richerich</Author>
     <Name>BoneForge</Name>
     <InternalName>BoneForge</InternalName>
-    <Version>1.1.9.2</Version>
+    <Version>1.1.9.3</Version>
     <Punchline>3D Model Viewer, NPC Glamourer profiles, Datapath Race Swapper &amp; Penumbra diagnostics.</Punchline>
     <Description>FFXIV 3D Model Viewer, Body Mod &amp; Human race swapper, per-NPC Glamourer profiles with Demi-Human/Human animation translation and selectable parent bones, Datapath Race Swapper, and Penumbra mod/animation diagnostics. Author: richerich.</Description>
     <DalamudApiLevel>15</DalamudApiLevel>

@@ -40,6 +40,7 @@ public class Configuration : IPluginConfiguration
     public bool EnableCustomizePlusLiveSync { get; set; } = true;
     public bool CustomizePlusShowAssignedOnly { get; set; } = false;
     public bool CustomizePlusInjectUntargetableFallback { get; set; } = true;
+    public bool CustomizePlusIncognitoMode { get; set; } = false;
 
     public List<ActorBoneProfile> Profiles { get; set; } = [];
     public List<GlamourerNpcProfile> GlamourerProfiles { get; set; } = [];
