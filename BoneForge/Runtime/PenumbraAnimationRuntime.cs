@@ -60,6 +60,14 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         Skeleton* skeleton,
         float deltaTime);
 
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private unsafe delegate void RenderManagerRenderDelegate(
+        FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager* manager);
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private unsafe delegate void CharacterBaseDestroyDelegate(
+        CharacterBase* charaBase);
+
     private sealed class SklbSkeletonSnapshot
     {
         public required string Code { get; init; }
@@ -113,6 +121,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private Hook<ResolveTmbPathDelegate>? _resolveTmbHook;
     private Hook<CreateAnimationControlDelegate>? _createAnimControlHook;
     private Hook<FinishAnimationDelegate>? _finishAnimHook;
+    private Hook<RenderManagerRenderDelegate>? _renderManagerRenderHook;
+    private Hook<CharacterBaseDestroyDelegate>? _characterBaseDestroyHook;
     private readonly Dictionary<string, string?> _papRouteCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string?> _tmbRouteCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>?> _papClipsCache = new(StringComparer.OrdinalIgnoreCase);
@@ -150,7 +160,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private long _lastGlamourerScanTick;
     private bool _hooksSubscribed;
 
-    public Action<nint>? BeforeFinishAnimation;
+    public System.Action? BeforeRender;
+    public Action<nint>? OnCharacterBaseDestroyed;
 
     public PenumbraAnimationRuntime(
         Configuration config,
@@ -178,6 +189,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         TryEnsureHumanPathHooksFromObjectTable();
         TryEnsureCreateAnimControlHook();
         TryEnsureFinishAnimationHook();
+        TryEnsureRenderHooks();
     }
 
     private void OnAvailabilityRefreshed()
@@ -1000,6 +1012,72 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
     }
 
+    private unsafe void TryEnsureRenderHooks()
+    {
+        if (_renderManagerRenderHook is null)
+        {
+            try
+            {
+                var addr = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager.Addresses.Render.Value;
+                if (addr != nint.Zero)
+                {
+                    _renderManagerRenderHook = _gameInterop.HookFromAddress<RenderManagerRenderDelegate>(addr, RenderManagerRenderDetour);
+                    _renderManagerRenderHook.Enable();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"RenderManager.Render hook setup skipped: {ex.Message}");
+            }
+        }
+
+        if (_characterBaseDestroyHook is null)
+        {
+            try
+            {
+                var addr = CharacterBase.Addresses.Destroy.Value;
+                if (addr != nint.Zero)
+                {
+                    _characterBaseDestroyHook = _gameInterop.HookFromAddress<CharacterBaseDestroyDelegate>(addr, CharacterBaseDestroyDetour);
+                    _characterBaseDestroyHook.Enable();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"CharacterBase.Destroy hook setup skipped: {ex.Message}");
+            }
+        }
+    }
+
+    private unsafe void RenderManagerRenderDetour(FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager* manager)
+    {
+        try
+        {
+            BeforeRender?.Invoke();
+        }
+        catch
+        {
+            // Never interrupt native RenderManager.Render
+        }
+
+        _renderManagerRenderHook!.Original(manager);
+    }
+
+    private unsafe void CharacterBaseDestroyDetour(CharacterBase* charaBase)
+    {
+        try
+        {
+            if (charaBase != null)
+                OnCharacterBaseDestroyed?.Invoke((nint)charaBase);
+        }
+        catch
+        {
+            // Never interrupt CharacterBase.Destroy
+        }
+
+        _characterBaseDestroyHook!.Original(charaBase);
+    }
+
     private unsafe byte* ResolvePapPathDetour(
         CharacterBase* charaBase,
         byte* pathBuffer,
@@ -1784,8 +1862,6 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     if (_config.EnableFacialAnimationTranslation)
                         StabilizeConvertedFacePose(skel, meta);
                 }
-
-                BeforeFinishAnimation?.Invoke((nint)skel->Owner);
             }
         }
         catch
@@ -3963,6 +4039,10 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _createAnimControlHook = null;
         _finishAnimHook?.Dispose();
         _finishAnimHook = null;
+        _renderManagerRenderHook?.Dispose();
+        _renderManagerRenderHook = null;
+        _characterBaseDestroyHook?.Dispose();
+        _characterBaseDestroyHook = null;
 
         RestoreAllRemappedBindings();
 

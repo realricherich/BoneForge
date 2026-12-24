@@ -27,6 +27,12 @@ public sealed record CustomizePlusGroupDefinition(
     bool IsChild = false,
     bool IsElderly = false);
 
+public sealed record CustomizePlusCharacterTarget(
+    string Name,
+    ushort WorldId,
+    byte ObjectKind,
+    ushort DataId);
+
 public sealed record CustomizePlusSavedProfileInfo(
     Guid UniqueId,
     string Name,
@@ -35,7 +41,8 @@ public sealed record CustomizePlusSavedProfileInfo(
     bool IsEnabled,
     int CharacterCount,
     int BoneCount,
-    string SourceKind);
+    string SourceKind,
+    IReadOnlyList<CustomizePlusCharacterTarget>? Characters = null);
 
 public sealed class CustomizePlusGroupAssignment
 {

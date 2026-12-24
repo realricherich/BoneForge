@@ -55,36 +55,51 @@ public sealed partial class MainWindow
             incognito = _config.CustomizePlusIncognitoMode;
             _pluginInterface.SavePluginConfig(_config);
             _statusMessage = incognito
-                ? "Enabled Customize+ Incognito Mode (displaying assigned names instead of given profile names)."
+                ? "Enabled Customize+ Incognito Mode (renaming profiles to their short IDs)."
                 : "Disabled Customize+ Incognito Mode.";
         }
         if (incognito)
             ImGui.PopStyleColor(3);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Replaces Customize+ profile given names with their assigned group names across this tab.");
+            ImGui.SetTooltip("Renames Customize+ profiles to their short IDs across this tab.");
 
         var (profileDisplayLookup, profileAssignedGroupsLookup) = BuildCustomizePlusProfileDisplayLookups(profiles, incognito);
 
-        // Live target resolution preview bar
+        // Live target resolution preview bar (using original pre-Glamourer gender/race & respecting Customize+'s own active profiles)
         if (liveObj is not null)
         {
-            var classified = RaceGenderCatalog.ClassifyLiveActor(liveObj, _dataManager);
-            var resolved = _customizePlusRuntime.ResolveAssignmentForActor(classified);
-            var col = resolved.Mode switch
-            {
-                CustomizePlusAssignmentMode.Profile => new Vector4(0.45f, 0.92f, 0.58f, 1f),
-                CustomizePlusAssignmentMode.Disable => new Vector4(0.95f, 0.45f, 0.45f, 1f),
-                _ => new Vector4(0.68f, 0.72f, 0.80f, 1f),
-            };
+            var classified = RaceGenderCatalog.ClassifyLiveActor(liveObj, _dataManager, preferOriginalAppearance: true);
+            var yieldedNativeName = _customizePlusRuntime.GetYieldedCustomizePlusProfileName(liveObj, classified);
             var targetLabel = incognito && classified.IsPlayerCharacter ? "Incognito" : classified.Name;
-            var resolvedDisplay = resolved.ProfileName;
-            if (incognito && resolved.Mode == CustomizePlusAssignmentMode.Profile)
+
+            if (!string.IsNullOrWhiteSpace(yieldedNativeName))
             {
-                resolvedDisplay = resolved.ProfileId is { } rpid && profileDisplayLookup.TryGetValue(rpid, out var maskedResolved)
-                    ? maskedResolved
-                    : resolved.ResolutionLabel;
+                var activeNativeId = incognito ? _cplusIpc.GetActiveProfileId((ushort)liveObj.ObjectIndex) : null;
+                var nativeDisplay = incognito
+                    ? (activeNativeId is { } anid && anid != Guid.Empty ? anid.ToString("N")[..8] : "Customize+ Native")
+                    : yieldedNativeName;
+                ImGui.TextColored(
+                    new Vector4(0.55f, 0.85f, 1.0f, 1f),
+                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {nativeDisplay}  [Customize+ Priority]");
             }
-            ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {resolvedDisplay}  [{resolved.ResolutionLabel}]");
+            else
+            {
+                var resolved = _customizePlusRuntime.ResolveAssignmentForActor(classified);
+                var col = resolved.Mode switch
+                {
+                    CustomizePlusAssignmentMode.Profile => new Vector4(0.45f, 0.92f, 0.58f, 1f),
+                    CustomizePlusAssignmentMode.Disable => new Vector4(0.95f, 0.45f, 0.45f, 1f),
+                    _ => new Vector4(0.68f, 0.72f, 0.80f, 1f),
+                };
+                var resolvedDisplay = resolved.ProfileName;
+                if (incognito && resolved.Mode == CustomizePlusAssignmentMode.Profile)
+                {
+                    resolvedDisplay = resolved.ProfileId is { } rpid && rpid != Guid.Empty
+                        ? (profileDisplayLookup.TryGetValue(rpid, out var maskedResolved) ? maskedResolved : rpid.ToString("N")[..8])
+                        : resolved.ResolutionLabel;
+                }
+                ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {resolvedDisplay}  [{resolved.ResolutionLabel}]");
+            }
         }
 
         ImGui.Separator();
@@ -168,7 +183,7 @@ public sealed partial class MainWindow
 
         ImGui.SameLine(0, 6f);
 
-        // RIGHT PANE: Unified Penumbra-style Group Assignments Grid (PC, NPC, Children, Elderly, Minions, Mounts, Fashion, Untargetables)
+        // RIGHT PANE: Unified Penumbra-style Group Assignments Grid (PC, NPC, Children, Elderly, Minions, Mounts, Fashion, Others)
         if (ImGui.BeginChild("CPlusAssignmentsRightPane", new Vector2(-1, -1), true))
         {
             DrawCustomizePlusGroupGrid(profiles, profileDisplayLookup, incognito);
@@ -231,27 +246,14 @@ public sealed partial class MainWindow
             }
         }
 
-        var unassignedCounter = 1;
         foreach (var prof in profiles)
         {
             if (activeGroupsByProfile.TryGetValue(prof.UniqueId, out var activeList) && activeList.Count > 0)
-            {
                 assignedGroups[prof.UniqueId] = activeList;
-                displayNames[prof.UniqueId] = activeList.Count == 1
-                    ? activeList[0]
-                    : $"{activeList[0]} (+{activeList.Count - 1})";
-            }
             else if (pausedGroupsByProfile.TryGetValue(prof.UniqueId, out var pausedList) && pausedList.Count > 0)
-            {
                 assignedGroups[prof.UniqueId] = pausedList;
-                displayNames[prof.UniqueId] = pausedList.Count == 1
-                    ? pausedList[0]
-                    : $"{pausedList[0]} (+{pausedList.Count - 1})";
-            }
-            else
-            {
-                displayNames[prof.UniqueId] = $"Unassigned Profile #{unassignedCounter++}";
-            }
+
+            displayNames[prof.UniqueId] = prof.UniqueId.ToString("N")[..8];
         }
 
         return (displayNames, assignedGroups);
@@ -370,8 +372,8 @@ public sealed partial class MainWindow
                     ? "Disable"
                     : assign.StashedProfileId is { } spid && profileDisplayLookup.TryGetValue(spid, out var liveStashed)
                         ? liveStashed
-                        : incognito
-                            ? grp.DisplayName
+                        : incognito && assign.StashedProfileId is { } spidFallback && spidFallback != Guid.Empty
+                            ? spidFallback.ToString("N")[..8]
                             : !string.IsNullOrWhiteSpace(assign.StashedProfileName)
                                 ? assign.StashedProfileName
                                 : "Profile")
@@ -383,7 +385,7 @@ public sealed partial class MainWindow
                 {
                     CustomizePlusAssignmentMode.Disable => "Disable",
                     CustomizePlusAssignmentMode.Profile when assignedId is { } pid && profileDisplayLookup.TryGetValue(pid, out var liveName) => liveName,
-                    CustomizePlusAssignmentMode.Profile when incognito => grp.DisplayName,
+                    CustomizePlusAssignmentMode.Profile when incognito && assignedId is { } pidFallback && pidFallback != Guid.Empty => pidFallback.ToString("N")[..8],
                     CustomizePlusAssignmentMode.Profile when !string.IsNullOrWhiteSpace(assign?.ProfileName) => assign!.ProfileName,
                     CustomizePlusAssignmentMode.Profile => "(Missing Profile)",
                     _ => "Unassigned",

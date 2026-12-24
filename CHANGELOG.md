@@ -2,8 +2,13 @@
 
 Quick overview of changes across BoneForge commits and releases.
 
+## v1.1.9.4
+- **Customize+ Priority & Own Settings**: Applied BoneForge Customize+ group profiles at lower priority (`-10000`) and followed Customize+'s own settings so named character profiles and active native profiles are never overwritten.
+- **Others Fallback & Original Gender Detection**: Renamed the untargetable group to **Others**, lowered its priority beneath matching race/gender groups, and detected characters' original pre-Glamourer gender/race for Customize+ group matching.
+- **Exact ModelPose Parity & Rig Stability**: Applied fallback transforms during render on synced `ModelPose` matching Customize+'s exact math and propagation for invalid/untargetable models without touching normal IPC profiles, preventing rig skewing and eye pop-out.
+
 ## v1.1.9.3
-- **Customize+ Incognito Mode**: Added an **Incognito Mode** toggle button in the Customize+ tab to display profiles by their assigned group names instead of their given names.
+- **Customize+ Incognito Mode**: Added an **Incognito Mode** toggle button in the Customize+ tab to rename profiles to their short IDs.
 
 ## v1.1.9.2
 - **Customize+ Group Assignments**: Added a Penumbra-style two-pane tab to assign Customize+ profiles to PCs, NPCs, children, elderly, minions, mounts, fashion accessories, and untargetable models directly via groups, with live profile sync and Shift+Click pause/restore.

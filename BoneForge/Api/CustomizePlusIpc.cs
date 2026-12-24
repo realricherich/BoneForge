@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
+using BoneForge.GameData;
 using BoneForge.Models;
+using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
@@ -13,6 +15,15 @@ public sealed record CustomizePlusReportedProfile(
     Guid? ProfileId,
     string ProfileName,
     int BoneCount);
+
+public sealed record CustomizePlusOwnSettings(
+    bool PluginEnabled,
+    bool ApplyToNpcs,
+    bool ApplyToNpcsInCutscenes,
+    bool ApplyToLocalPlayer,
+    bool ApplyToOtherPlayers,
+    Guid DefaultProfileId,
+    Guid DefaultLocalPlayerProfileId);
 
 /// <summary>
 /// Full CustomizePlus IPC client (read + live change tracking + temporary profile injection + removal).
@@ -43,6 +54,10 @@ public sealed class CustomizePlusIpc : IDisposable
     private string _listSnapshotSignature = string.Empty;
     private long _lastProfileListFetchTick;
     private long _lastLiveSyncTick;
+
+    private CustomizePlusOwnSettings _ownSettings = new(true, true, true, true, true, Guid.Empty, Guid.Empty);
+    private DateTime _lastOwnConfigWriteUtc = DateTime.MinValue;
+    private long _lastOwnConfigCheckTick;
 
     private FileSystemWatcher? _profilesWatcher;
     private volatile bool _diskChangedPending;
@@ -305,15 +320,24 @@ public sealed class CustomizePlusIpc : IDisposable
                     foreach (var item in ipcList)
                     {
                         var (_, boneCount) = ResolveProfileMetadata(item.UniqueId, forceRefresh: forceRefresh && refreshAllMetadata);
+                        var chars = item.Characters?
+                            .Select(c => new CustomizePlusCharacterTarget(
+                                c.Name ?? string.Empty,
+                                c.WorldId,
+                                c.CharacterType,
+                                c.CharacterSubType))
+                            .ToList();
+
                         results.Add(new CustomizePlusSavedProfileInfo(
                             item.UniqueId,
                             string.IsNullOrWhiteSpace(item.Name) ? item.UniqueId.ToString("N")[..8] : item.Name.Trim(),
                             item.VirtualPath ?? string.Empty,
                             item.Priority,
                             item.IsEnabled,
-                            item.Characters?.Count ?? 0,
+                            chars?.Count ?? 0,
                             boneCount,
-                            "IPC"));
+                            "IPC",
+                            chars));
                     }
                 }
             }
@@ -571,7 +595,7 @@ public sealed class CustomizePlusIpc : IDisposable
                     var virtualPath = obj["VirtualPath"]?.ToString() ?? string.Empty;
                     var priority = obj["Priority"]?.Value<int>() ?? 0;
                     var isEnabled = obj["Enabled"]?.Value<bool>() ?? obj["IsEnabled"]?.Value<bool>() ?? true;
-                    var charCount = obj["Characters"] is JArray chars ? chars.Count : 0;
+                    var charTargets = ParseCharacterTargets(obj["Characters"] as JArray);
 
                     var flattened = FlattenDiskProfileToIpcJson(obj, templatesById);
                     var effectiveRaw = flattened ?? raw;
@@ -584,9 +608,10 @@ public sealed class CustomizePlusIpc : IDisposable
                         virtualPath,
                         priority,
                         isEnabled,
-                        charCount,
+                        charTargets.Count,
                         boneCount,
-                        "Disk"));
+                        "Disk",
+                        charTargets));
                 }
                 catch
                 {
@@ -600,6 +625,32 @@ public sealed class CustomizePlusIpc : IDisposable
         }
 
         return list;
+    }
+
+    private static List<CustomizePlusCharacterTarget> ParseCharacterTargets(JArray? arr)
+    {
+        var targets = new List<CustomizePlusCharacterTarget>();
+        if (arr is null)
+            return targets;
+
+        foreach (var tok in arr)
+        {
+            if (tok is not JObject cObj)
+                continue;
+
+            var cName = cObj["Name"]?.ToString()?.Trim() ?? string.Empty;
+            var worldId = cObj["WorldId"]?.Value<ushort>() ?? 0;
+            var charType = cObj["CharacterType"]?.Value<byte>()
+                ?? cObj["ObjectKind"]?.Value<byte>()
+                ?? 0;
+            var subType = cObj["CharacterSubType"]?.Value<ushort>()
+                ?? cObj["DataId"]?.Value<ushort>()
+                ?? 0;
+
+            targets.Add(new CustomizePlusCharacterTarget(cName, worldId, charType, subType));
+        }
+
+        return targets;
     }
 
     private Dictionary<Guid, JObject> LoadDiskTemplatesById()
@@ -644,18 +695,221 @@ public sealed class CustomizePlusIpc : IDisposable
             }
         }
 
+        // Preserve all top-level fork extensions (RigFixes, BoneConstraints, Constraints, ChildScaling, Armature, Priority, etc.)
+        var mergedProfile = (JObject)profileObj.DeepClone();
         var mergedBones = new JObject();
         foreach (var t in tplArr)
         {
             if (!Guid.TryParse(t.ToString(), out var tid) || disabled.Contains(tid))
                 continue;
-            if (!templatesById.TryGetValue(tid, out var tplObj) || tplObj["Bones"] is not JObject tplBones)
+            if (!templatesById.TryGetValue(tid, out var tplObj))
                 continue;
+
+            // Inherit any template-level fork settings if not explicitly set on the profile itself
+            foreach (var tplProp in tplObj.Properties())
+            {
+                if (tplProp.Name is "UniqueId" or "Name" or "VirtualPath" or "CreationDate" or "ModifiedDate" or "Bones" or "IsWriteProtected")
+                    continue;
+                mergedProfile.TryAdd(tplProp.Name, tplProp.Value.DeepClone());
+            }
+
+            if (tplObj["Bones"] is not JObject tplBones)
+                continue;
+
             foreach (var prop in tplBones.Properties())
                 mergedBones[prop.Name] = prop.Value.DeepClone();
         }
 
-        return new JObject { ["Bones"] = mergedBones }.ToString(Newtonsoft.Json.Formatting.None);
+        mergedProfile["Bones"] = mergedBones;
+        return mergedProfile.ToString(Newtonsoft.Json.Formatting.None);
+    }
+
+    public static string BuildLowPriorityTemporaryProfileJson(string profileJson, int priority = -10000)
+    {
+        if (string.IsNullOrWhiteSpace(profileJson))
+            return profileJson;
+
+        try
+        {
+            var obj = JObject.Parse(profileJson);
+            obj["Priority"] = priority;
+            return obj.ToString(Newtonsoft.Json.Formatting.None);
+        }
+        catch
+        {
+            return profileJson;
+        }
+    }
+
+    public CustomizePlusOwnSettings GetOwnSettings()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastOwnConfigCheckTick < 1500)
+            return _ownSettings;
+
+        _lastOwnConfigCheckTick = now;
+        if (string.IsNullOrWhiteSpace(_pluginConfigsDir))
+            return _ownSettings;
+
+        var cfgPath = Path.Combine(_pluginConfigsDir, "CustomizePlus.json");
+        if (!File.Exists(cfgPath))
+            return _ownSettings;
+
+        try
+        {
+            var writeUtc = File.GetLastWriteTimeUtc(cfgPath);
+            if (writeUtc == _lastOwnConfigWriteUtc)
+                return _ownSettings;
+
+            _lastOwnConfigWriteUtc = writeUtc;
+            var obj = JObject.Parse(File.ReadAllText(cfgPath));
+            var rootSettings = obj["PluginEnabled"] is not null
+                ? obj
+                : obj["Settings"] as JObject ?? obj;
+
+            var pluginEnabled = rootSettings["PluginEnabled"]?.Value<bool>()
+                ?? rootSettings["Enabled"]?.Value<bool>()
+                ?? true;
+
+            var scopeObj = rootSettings["AutomaticProfileApplication"] as JObject
+                ?? rootSettings["ProfileApplicationSettings"] as JObject
+                ?? rootSettings;
+            var applyNpcs = scopeObj["ApplyToNpcs"]?.Value<bool>() ?? true;
+            var applyCutsceneNpcs = scopeObj["ApplyToNpcsInCutscenes"]?.Value<bool>() ?? applyNpcs;
+            var applyLocal = scopeObj["ApplyToLocalPlayer"]?.Value<bool>() ?? true;
+            var applyOther = scopeObj["ApplyToOtherPlayers"]?.Value<bool>() ?? true;
+
+            Guid.TryParse(rootSettings["DefaultProfile"]?.ToString(), out var defaultProfileId);
+            Guid.TryParse(rootSettings["DefaultLocalPlayerProfile"]?.ToString(), out var defaultLocalProfileId);
+
+            _ownSettings = new CustomizePlusOwnSettings(
+                pluginEnabled,
+                applyNpcs,
+                applyCutsceneNpcs,
+                applyLocal,
+                applyOther,
+                defaultProfileId,
+                defaultLocalProfileId);
+        }
+        catch
+        {
+            // Keep last valid Customize+ settings snapshot
+        }
+
+        return _ownSettings;
+    }
+
+    public bool TryFindNativeCustomizePlusProfileForActor(
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId,
+        out string matchedProfileName)
+    {
+        matchedProfileName = string.Empty;
+        if (!_config.EnableCustomizePlusIntegration)
+            return false;
+
+        var settings = GetOwnSettings();
+        if (!settings.PluginEnabled)
+            return false;
+
+        var isCutscene = actor.ObjectIndex is >= 200 and < 244;
+        if (actor.IsLocalPlayer)
+        {
+            if (!settings.ApplyToLocalPlayer)
+                return false;
+        }
+        else if (actor.IsPlayerCharacter)
+        {
+            if (!settings.ApplyToOtherPlayers)
+                return false;
+        }
+        else
+        {
+            if (!settings.ApplyToNpcs)
+                return false;
+            if (isCutscene && !settings.ApplyToNpcsInCutscenes)
+                return false;
+        }
+
+        var profiles = GetSavedProfiles();
+        foreach (var prof in profiles)
+        {
+            if (!prof.IsEnabled || prof.Characters is null || prof.Characters.Count == 0)
+                continue;
+
+            foreach (var target in prof.Characters)
+            {
+                if (IsCharacterTargetMatch(target, actor, worldId, baseId))
+                {
+                    matchedProfileName = prof.Name;
+                    return true;
+                }
+            }
+        }
+
+        // Check Customize+ default profiles (DefaultLocalPlayerProfile / DefaultProfile)
+        if (actor.IsLocalPlayer && settings.DefaultLocalPlayerProfileId != Guid.Empty)
+        {
+            var defLocal = profiles.FirstOrDefault(p => p.UniqueId == settings.DefaultLocalPlayerProfileId && p.IsEnabled);
+            if (defLocal is not null)
+            {
+                matchedProfileName = defLocal.Name;
+                return true;
+            }
+        }
+
+        if (actor.IsPlayerCharacter && settings.DefaultProfileId != Guid.Empty)
+        {
+            var defProf = profiles.FirstOrDefault(p => p.UniqueId == settings.DefaultProfileId && p.IsEnabled);
+            if (defProf is not null)
+            {
+                matchedProfileName = defProf.Name;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsCharacterTargetMatch(
+        CustomizePlusCharacterTarget target,
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId)
+    {
+        if (string.IsNullOrWhiteSpace(target.Name))
+            return false;
+
+        if (target.Name is "Default" or "*")
+            return false;
+
+        // Customize+ GetList() exposes Penumbra's IdentifierType in CharacterType:
+        // 1 = Player, 2 = Owned (Minion/Mount/Ornament), 4 = Npc (BattleNpc/EventNpc), 5 = Retainer
+        if (target.ObjectKind != 0)
+        {
+            var kindMatched = target.ObjectKind switch
+            {
+                1 => actor.IsPlayerCharacter,
+                2 => actor.ObjectKind is ObjectKind.Companion or ObjectKind.Mount or ObjectKind.FollowMount or ObjectKind.Ornament
+                     || (target.DataId != 0 && actor.ObjectKind == ObjectKind.BattleNpc),
+                4 => actor.ObjectKind is ObjectKind.BattleNpc or ObjectKind.EventNpc,
+                5 => actor.ObjectKind == ObjectKind.Retainer,
+                _ => target.ObjectKind == (byte)actor.ObjectKind,
+            };
+
+            if (!kindMatched)
+                return false;
+        }
+
+        if (target.DataId != 0 && baseId != 0 && target.DataId != baseId)
+            return false;
+
+        // Customize+ uses WorldId == ushort.MaxValue (65535) for "Any World"
+        if (target.WorldId != 0 && target.WorldId != ushort.MaxValue && worldId != 0 && target.WorldId != worldId)
+            return false;
+
+        return string.Equals(target.Name, actor.Name, StringComparison.OrdinalIgnoreCase);
     }
 
     private string? TryFindDiskProfileJson(Guid uniqueId)

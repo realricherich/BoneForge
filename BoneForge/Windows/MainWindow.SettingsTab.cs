@@ -408,7 +408,7 @@ public sealed partial class MainWindow
                 }
 
                 var cplusFallback = _config.CustomizePlusInjectUntargetableFallback;
-                if (ImGui.Checkbox("Direct Havok Fallback for Untargetables, Mounts & Fashion##set_cplus_fb", ref cplusFallback))
+                if (ImGui.Checkbox("Direct Havok Fallback for Others, Mounts & Fashion##set_cplus_fb", ref cplusFallback))
                 {
                     _config.CustomizePlusInjectUntargetableFallback = cplusFallback;
                     if (!cplusFallback)
@@ -420,7 +420,7 @@ public sealed partial class MainWindow
                     _customizePlusRuntime.InvalidateAssignments();
                     changed = true;
                 }
-                DrawHelpTooltip("Direct Havok Fallback", "Applies Customize+ bone scaling directly via FinishAnimation Havok hooks whenever Customize+ rejects untargetable actors, mounts, minions, or fashion accessories as invalid.");
+                DrawHelpTooltip("Direct Havok Fallback", "Applies Customize+ bone transforms (including rig fixes, constraints, and child scaling) via FinishAnimation Havok hooks whenever Customize+ rejects Others, untargetable actors, mounts, minions, or fashion accessories.");
 
                 ImGui.EndDisabled();
 

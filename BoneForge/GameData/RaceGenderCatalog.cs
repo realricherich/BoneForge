@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Lumina.Excel.Sheets;
 using CSGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
@@ -34,14 +36,19 @@ public sealed record LiveActorClassification(
     bool IsChild,
     bool IsElderly,
     IReadOnlyList<string> CandidateGroupKeys,
-    string SummaryLabel);
+    string SummaryLabel,
+    bool WasAppearanceSwapped = false);
 
 /// <summary>
 /// Complete FFXIV Race / Clan / Gender / Age (Children & Elderly) / PC & NPC / Minion / Mount /
-/// Fashion Accessory / Untargetable model taxonomy & Lumina sheet catalog.
+/// Fashion Accessory / Others model taxonomy & Lumina sheet catalog.
 /// </summary>
 public static unsafe class RaceGenderCatalog
 {
+    private readonly record struct OriginalPcIdentity(byte RaceId, byte ClanId, byte Gender, bool IsChild, bool IsElderly);
+
+    private static readonly ConcurrentDictionary<uint, OriginalPcIdentity> OriginalPcIdentityByEntityId = new();
+
     public static readonly (int ClanId, string ClanName, string RaceName)[] Clans =
     [
         (1, "Midlander", "Hyur"),
@@ -82,11 +89,11 @@ public static unsafe class RaceGenderCatalog
             new("npc_m", "[M] NPC", "Male NPC", CustomizePlusGroupCategory.Generic, Gender: 0, IsNpc: true),
             new("npc_f", "[F] NPC", "Female NPC", CustomizePlusGroupCategory.Generic, Gender: 1, IsNpc: true),
 
-            // Row 3: Entities & Untargetable
+            // Row 3: Entities & Others
             new("minions", "Minions", "Companions", CustomizePlusGroupCategory.Entities),
             new("mounts", "Mounts", "All Mounts", CustomizePlusGroupCategory.Entities),
             new("ornaments", "Fashion Accessories", "Ornaments", CustomizePlusGroupCategory.Entities),
-            new("untargetable", "Untargetable Models", "Props / Cutscene", CustomizePlusGroupCategory.Entities),
+            new("untargetable", "Others", "Lowest Fallback", CustomizePlusGroupCategory.Entities),
 
             // Row 4: Children & Elderly by Gender
             new("children_m_npc", "[M] Children (NPC)", "Child Male", CustomizePlusGroupCategory.AgeGender, Gender: 0, IsNpc: true, IsChild: true),
@@ -139,7 +146,10 @@ public static unsafe class RaceGenderCatalog
         return chain.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    public static LiveActorClassification ClassifyLiveActor(IGameObject obj, IDataManager? dataManager = null)
+    public static LiveActorClassification ClassifyLiveActor(
+        IGameObject obj,
+        IDataManager? dataManager = null,
+        bool preferOriginalAppearance = false)
     {
         var kind = obj.ObjectKind;
         var isLocalPlayer = obj.ObjectIndex == 0 && kind == ObjectKind.Pc;
@@ -151,11 +161,20 @@ public static unsafe class RaceGenderCatalog
 
         var isUntargetable = !obj.IsTargetable;
         uint modelCharaId = 0;
-        byte raceId = 0;
-        byte clanId = 0;
-        byte gender = 255;
-        var isChild = false;
-        var isElderly = false;
+
+        byte visualRaceId = 0;
+        byte visualClanId = 0;
+        byte visualGender = 255;
+        var visualIsChild = false;
+        var visualIsElderly = false;
+
+        byte origRaceId = 0;
+        byte origClanId = 0;
+        byte origGender = 255;
+        var origIsChild = false;
+        var origIsElderly = false;
+        var hasOrigHumanTruth = false;
+        var isNativeNonHumanOrig = false;
 
         var csObj = (CSGameObject*)obj.Address;
         if (csObj != null)
@@ -170,13 +189,13 @@ public static unsafe class RaceGenderCatalog
                 if (cb->GetModelType() == CharacterBase.ModelType.Human)
                 {
                     var human = (Human*)cb;
-                    raceId = human->Customize.Race;
-                    clanId = human->Customize.Tribe;
-                    gender = human->Customize.Sex;
+                    visualRaceId = human->Customize.Race;
+                    visualClanId = human->Customize.Tribe;
+                    visualGender = human->Customize.Sex;
                     if (human->Customize.BodyType == 4)
-                        isChild = true;
+                        visualIsChild = true;
                     else if (IsElderlyCustomize(human->Customize.Race, human->Customize.Sex, human->Customize.BodyType, human->Customize.Face))
-                        isElderly = true;
+                        visualIsElderly = true;
                 }
             }
         }
@@ -188,25 +207,180 @@ public static unsafe class RaceGenderCatalog
                 modelCharaId = (uint)csCh->ModelContainer.ModelCharaId;
         }
 
-        if (obj is ICharacter ch && modelCharaId == 0)
+        if (obj is ICharacter ch)
         {
             var rawRace = ch.Customize[(int)CustomizeIndex.Race];
             if (rawRace is >= 1 and <= 8)
             {
-                if (raceId == 0)
-                    raceId = rawRace;
-                if (clanId == 0)
-                    clanId = ch.Customize[(int)CustomizeIndex.Tribe];
-                if (gender == 255)
-                    gender = ch.Customize[(int)CustomizeIndex.Gender];
+                if (visualRaceId == 0)
+                    visualRaceId = rawRace;
+                if (visualClanId == 0)
+                    visualClanId = ch.Customize[(int)CustomizeIndex.Tribe];
+                if (visualGender == 255)
+                    visualGender = ch.Customize[(int)CustomizeIndex.Gender];
 
                 var bodyType = ch.Customize[(int)CustomizeIndex.ModelType];
                 var faceType = ch.Customize[(int)CustomizeIndex.FaceType];
                 if (bodyType == 4)
-                    isChild = true;
-                else if (!isChild && IsElderlyCustomize(raceId, gender, bodyType, faceType))
-                    isElderly = true;
+                    visualIsChild = true;
+                else if (!visualIsChild && IsElderlyCustomize(visualRaceId, visualGender, bodyType, faceType))
+                    visualIsElderly = true;
             }
+        }
+
+        // Resolve original pre-Glamourer identity from authoritative game/Lumina state when requested
+        if (preferOriginalAppearance)
+        {
+            if (isLocalPlayer)
+            {
+                var ps = PlayerState.Instance();
+                if (ps != null && ps->Race is >= 1 and <= 8 && ps->Sex <= 1)
+                {
+                    origRaceId = ps->Race;
+                    origClanId = ps->Tribe;
+                    origGender = ps->Sex;
+                    hasOrigHumanTruth = true;
+                }
+            }
+            else if (isPc)
+            {
+                // Character/GameObject.Sex holds the true server-synced sex even when Glamourer swaps DrawObject/DrawData
+                byte? serverSex = csObj != null && csObj->Sex <= 1 ? csObj->Sex : null;
+
+                if (obj.EntityId != 0 && OriginalPcIdentityByEntityId.TryGetValue(obj.EntityId, out var cachedPc))
+                {
+                    origRaceId = cachedPc.RaceId;
+                    origClanId = cachedPc.ClanId;
+                    origGender = serverSex ?? cachedPc.Gender;
+                    origIsChild = cachedPc.IsChild;
+                    origIsElderly = cachedPc.IsElderly;
+                    hasOrigHumanTruth = origRaceId is >= 1 and <= 8 && origGender <= 1;
+                }
+                else if (serverSex is { } sx)
+                {
+                    origGender = sx;
+                    if (visualGender == sx && visualRaceId is >= 1 and <= 8)
+                    {
+                        origRaceId = visualRaceId;
+                        origClanId = visualClanId;
+                        origIsChild = visualIsChild;
+                        origIsElderly = visualIsElderly;
+                        if (obj.EntityId != 0)
+                        {
+                            if (OriginalPcIdentityByEntityId.Count > 512)
+                                OriginalPcIdentityByEntityId.Clear();
+                            OriginalPcIdentityByEntityId[obj.EntityId] =
+                                new OriginalPcIdentity(origRaceId, origClanId, origGender, origIsChild, origIsElderly);
+                        }
+                    }
+                    hasOrigHumanTruth = true;
+                }
+            }
+            else if (isNpc && dataManager is not null && obj.BaseId > 0)
+            {
+                if (kind == ObjectKind.EventNpc)
+                {
+                    var enpcSheet = dataManager.GetExcelSheet<ENpcBase>();
+                    if (enpcSheet is not null && enpcSheet.TryGetRow(obj.BaseId, out var enpc))
+                    {
+                        if (enpc.Race.RowId is >= 1 and <= 8 && enpc.Gender <= 1)
+                        {
+                            origRaceId = (byte)enpc.Race.RowId;
+                            origClanId = (byte)enpc.Tribe.RowId;
+                            origGender = enpc.Gender;
+                            origIsChild = enpc.BodyType == 4;
+                            origIsElderly = !origIsChild && IsElderlyCustomize(origRaceId, origGender, enpc.BodyType, enpc.Face);
+                            hasOrigHumanTruth = true;
+                        }
+                        else if (enpc.ModelChara.RowId > 0)
+                        {
+                            var mc = enpc.ModelChara.ValueNullable;
+                            if (mc is { Type: 1, Model: > 0 } && enpc.Gender <= 1)
+                            {
+                                origGender = enpc.Gender;
+                                origIsChild = enpc.BodyType == 4;
+                                hasOrigHumanTruth = true;
+                            }
+                            else if (mc is { Type: > 1 })
+                            {
+                                isNativeNonHumanOrig = true;
+                            }
+                        }
+                    }
+                }
+                else if (kind == ObjectKind.BattleNpc)
+                {
+                    var bnpcSheet = dataManager.GetExcelSheet<BNpcBase>();
+                    if (bnpcSheet is not null && bnpcSheet.TryGetRow(obj.BaseId, out var bnpc))
+                    {
+                        if (bnpc.BNpcCustomize.RowId > 0 &&
+                            bnpc.BNpcCustomize.ValueNullable is { } bCust &&
+                            bCust.Race.RowId is >= 1 and <= 8 &&
+                            bCust.Gender <= 1)
+                        {
+                            origRaceId = (byte)bCust.Race.RowId;
+                            origClanId = (byte)bCust.Tribe.RowId;
+                            origGender = bCust.Gender;
+                            origIsChild = bCust.BodyType == 4;
+                            origIsElderly = !origIsChild && IsElderlyCustomize(origRaceId, origGender, bCust.BodyType, bCust.Face);
+                            hasOrigHumanTruth = true;
+                        }
+                        else if (bnpc.ModelChara.RowId > 0 && bnpc.ModelChara.ValueNullable is { Type: > 1 })
+                        {
+                            isNativeNonHumanOrig = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        byte raceId;
+        byte clanId;
+        byte gender;
+        bool isChild;
+        bool isElderly;
+        var wasAppearanceSwapped = false;
+
+        if (preferOriginalAppearance && isNativeNonHumanOrig && visualRaceId > 0)
+        {
+            // Non-human model Glamourer/BoneForge-swapped into a Human rig: preserve non-human classification
+            raceId = 0;
+            clanId = 0;
+            gender = 255;
+            isChild = false;
+            isElderly = false;
+            wasAppearanceSwapped = true;
+        }
+        else if (preferOriginalAppearance && hasOrigHumanTruth)
+        {
+            gender = origGender;
+            if (visualGender <= 1 && origGender <= 1 && visualGender != origGender)
+            {
+                // Glamourer swapped gender: use original pre-swap Race/Clan if recorded, otherwise drop swapped cross-gender Clan
+                // so a swapped Viera/Miqo/Hyur won't hit the wrong clan while original gender (e.g. [M] Player / [M] NPC) still applies cleanly.
+                raceId = origRaceId;
+                clanId = origClanId;
+                isChild = origIsChild;
+                isElderly = origIsElderly;
+                wasAppearanceSwapped = true;
+            }
+            else
+            {
+                raceId = origRaceId != 0 ? origRaceId : visualRaceId;
+                clanId = origClanId != 0 ? origClanId : visualClanId;
+                isChild = origIsChild || visualIsChild;
+                isElderly = origIsElderly || visualIsElderly;
+                if (origRaceId != 0 && visualRaceId != 0 && origRaceId != visualRaceId)
+                    wasAppearanceSwapped = true;
+            }
+        }
+        else
+        {
+            raceId = visualRaceId;
+            clanId = visualClanId;
+            gender = visualGender;
+            isChild = visualIsChild;
+            isElderly = visualIsElderly;
         }
 
         // Check known child/elderly Demi-Human or story ENpc entries if Customize bytes weren't populated
@@ -233,20 +407,14 @@ public static unsafe class RaceGenderCatalog
         if (isMinion)
         {
             chain.Add("minions");
-            if (isUntargetable)
-                chain.Add("untargetable");
         }
         else if (isMount)
         {
             chain.Add("mounts");
-            if (isUntargetable)
-                chain.Add("untargetable");
         }
         else if (isOrnament)
         {
             chain.Add("ornaments");
-            if (isUntargetable)
-                chain.Add("untargetable");
         }
         else if (isPc)
         {
@@ -257,7 +425,7 @@ public static unsafe class RaceGenderCatalog
         }
         else
         {
-            // NPC / Retainer / Cutscene / Untargetable model
+            // NPC / Retainer / Cutscene / Demi-Human
             if (isChild)
             {
                 if (gender <= 1)
@@ -274,12 +442,14 @@ public static unsafe class RaceGenderCatalog
             if (clanId is >= 1 and <= 16 && gender <= 1)
                 chain.Add($"clan_{clanId}_{(gender == 0 ? "m" : "f")}_npc");
 
-            if (isUntargetable)
-                chain.Add("untargetable");
-
             if (gender <= 1)
                 chain.Add(gender == 0 ? "npc_m" : "npc_f");
         }
+
+        // "Others" (key "untargetable") is placed at the lowest priority beneath all matching
+        // entity, age, clan, and gender groups — only matching if nothing else matched above "base".
+        if (isUntargetable || (raceId == 0 && !isPc && !isMinion && !isMount && !isOrnament))
+            chain.Add("untargetable");
 
         chain.Add("base");
 
@@ -301,7 +471,8 @@ public static unsafe class RaceGenderCatalog
         }
         if (isChild) summaryParts.Add("Child");
         if (isElderly) summaryParts.Add("Elderly");
-        if (isUntargetable) summaryParts.Add("Untargetable");
+        if (isUntargetable) summaryParts.Add("Others");
+        if (wasAppearanceSwapped) summaryParts.Add("Orig Gender/Race");
 
         return new LiveActorClassification(
             obj.ObjectIndex,
@@ -322,7 +493,8 @@ public static unsafe class RaceGenderCatalog
             isChild,
             isElderly,
             chain.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            string.Join(" · ", summaryParts));
+            string.Join(" · ", summaryParts),
+            wasAppearanceSwapped);
     }
 
     private static bool IsElderlyCustomize(byte raceId, byte gender, byte bodyType, byte faceType)
