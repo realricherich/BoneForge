@@ -382,6 +382,22 @@ public sealed partial class MainWindow
                 ImGui.TextDisabled("· Auto-syncing design");
             }
 
+            ImGui.TextDisabled("Applies To:");
+            ImGui.SameLine(0, 8f);
+            ImGui.Checkbox("Event NPC##prof_evnpc", ref _glamourApplyEventNpcs);
+            ImGui.SameLine(0, 8f);
+            ImGui.Checkbox("Battle NPC##prof_bnpc", ref _glamourApplyBattleNpcs);
+            ImGui.SameLine(0, 8f);
+            ImGui.Checkbox("Cutscene##prof_cut", ref _glamourApplyCutsceneActors);
+            ImGui.SameLine(0, 8f);
+            ImGui.Checkbox("Player##prof_pc", ref _glamourApplyPlayers);
+            ImGui.SameLine(0, 10f);
+            ImGui.SetNextItemWidth(138f);
+            ImGui.Combo("Forms##prof_fscope", ref _glamourFormScopeIdx, GlamourerFormScopeLabels, GlamourerFormScopeLabels.Length);
+            DrawHelpTooltip(
+                "Actor Type & Form Scope",
+                "Restrict which actor types (Event NPC, Battle NPC, Cutscene, Player) and model forms receive this profile.\nFor example, select 'Humanoid Only' so a human Glamourer profile affects Meteion's human girl form without overwriting her bird/monster form.");
+
             // 4. Optional Custom Mod Files, Skin .tex & Bone Overrides (Collapsed by default)
             if (ImGui.CollapsingHeader($"Custom Files, Skin .tex & Bones ({_glamourMergedBones.Count} bones)##prof_adv_hdr"))
             {
@@ -615,6 +631,22 @@ public sealed partial class MainWindow
                             summaryParts.Add($"{swapCount} datapath swap(s)");
                         if (!string.IsNullOrWhiteSpace(entry.DesignProfile.CustomSkinTexPath))
                             summaryParts.Add("Custom .tex");
+                        if (entry.DesignProfile.FormScope == GlamourerFormScope.HumanoidOnly)
+                            summaryParts.Add("Humanoid Only");
+                        else if (entry.DesignProfile.FormScope == GlamourerFormScope.NonHumanoidOnly)
+                            summaryParts.Add("Non-Humanoid Only");
+                        if (!entry.DesignProfile.ApplyToEventNpcs ||
+                            !entry.DesignProfile.ApplyToBattleNpcs ||
+                            !entry.DesignProfile.ApplyToCutsceneActors ||
+                            !entry.DesignProfile.ApplyToPlayers)
+                        {
+                            var allowedTypes = new List<string>(4);
+                            if (entry.DesignProfile.ApplyToEventNpcs) allowedTypes.Add("Event");
+                            if (entry.DesignProfile.ApplyToBattleNpcs) allowedTypes.Add("Battle");
+                            if (entry.DesignProfile.ApplyToCutsceneActors) allowedTypes.Add("Cutscene");
+                            if (entry.DesignProfile.ApplyToPlayers) allowedTypes.Add("Player");
+                            summaryParts.Add(allowedTypes.Count > 0 ? string.Join("/", allowedTypes) : "No Actor Types");
+                        }
                     }
                     ImGui.TextDisabled(string.Join(" · ", summaryParts));
 
@@ -710,6 +742,11 @@ public sealed partial class MainWindow
                                 dp.UpdatedAt = DateTimeOffset.UtcNow;
                                 if (string.Equals(_glamourEditingId, dp.Id, StringComparison.OrdinalIgnoreCase))
                                 {
+                                    _glamourApplyEventNpcs = dp.ApplyToEventNpcs;
+                                    _glamourApplyBattleNpcs = dp.ApplyToBattleNpcs;
+                                    _glamourApplyCutsceneActors = dp.ApplyToCutsceneActors;
+                                    _glamourApplyPlayers = dp.ApplyToPlayers;
+                                    _glamourFormScopeIdx = Math.Clamp((int)dp.FormScope, 0, GlamourerFormScopeLabels.Length - 1);
                                     _glamourTranslateNativeMotions = dp.TranslateNativeMotionsToHuman;
                                     _glamourParentBoneDatapathSwaps = dp.ParentBoneDatapathSwaps.Select(s => s.Clone()).ToList();
                                 }
@@ -724,6 +761,14 @@ public sealed partial class MainWindow
                                     var lastMsg = string.Empty;
                                     foreach (var target in applyTargets)
                                     {
+                                        var (_, liveMc) = _penumbraGlamourerIpc.GetLiveActorIdentity(target);
+                                        if (!IsLiveObjectAllowedByGlamourerScope(target, liveMc, dp))
+                                        {
+                                            var (_, revMsg) = _penumbraGlamourerIpc.RevertDemiHumanToNative(target.ObjectIndex, target.Name.TextValue);
+                                            lastMsg = revMsg;
+                                            continue;
+                                        }
+
                                         var profileToApply = dp.Clone();
                                         if (rulesToApply is { Count: > 0 })
                                             profileToApply.BoneRules = rulesToApply.Select(r => r.Clone()).ToList();
@@ -740,6 +785,47 @@ public sealed partial class MainWindow
                                 {
                                     _statusMessage = statusText;
                                 }
+                            }
+
+                            ImGui.Spacing();
+                            ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Applies To:");
+                            ImGui.SameLine(0, 8f);
+                            var evNpc = dp.ApplyToEventNpcs;
+                            if (ImGui.Checkbox("Event NPC##sp_ev", ref evNpc))
+                            {
+                                dp.ApplyToEventNpcs = evNpc;
+                                SyncAndAutoRedrawProfile($"Updated Event NPC filter on '{dp.ProfileName}'.");
+                            }
+                            ImGui.SameLine(0, 8f);
+                            var btNpc = dp.ApplyToBattleNpcs;
+                            if (ImGui.Checkbox("Battle NPC##sp_bt", ref btNpc))
+                            {
+                                dp.ApplyToBattleNpcs = btNpc;
+                                SyncAndAutoRedrawProfile($"Updated Battle NPC filter on '{dp.ProfileName}'.");
+                            }
+                            ImGui.SameLine(0, 8f);
+                            var cutNpc = dp.ApplyToCutsceneActors;
+                            if (ImGui.Checkbox("Cutscene##sp_cut", ref cutNpc))
+                            {
+                                dp.ApplyToCutsceneActors = cutNpc;
+                                SyncAndAutoRedrawProfile($"Updated Cutscene filter on '{dp.ProfileName}'.");
+                            }
+                            ImGui.SameLine(0, 8f);
+                            var pcNpc = dp.ApplyToPlayers;
+                            if (ImGui.Checkbox("Player##sp_pc", ref pcNpc))
+                            {
+                                dp.ApplyToPlayers = pcNpc;
+                                SyncAndAutoRedrawProfile($"Updated Player filter on '{dp.ProfileName}'.");
+                            }
+
+                            var scopeIdx = Math.Clamp((int)dp.FormScope, 0, GlamourerFormScopeLabels.Length - 1);
+                            ImGui.TextColored(new Vector4(0.55f, 0.82f, 1f, 1f), "Form Scope:");
+                            ImGui.SameLine(0, 8f);
+                            ImGui.SetNextItemWidth(160f);
+                            if (ImGui.Combo("##sp_fscope", ref scopeIdx, GlamourerFormScopeLabels, GlamourerFormScopeLabels.Length))
+                            {
+                                dp.FormScope = (GlamourerFormScope)scopeIdx;
+                                SyncAndAutoRedrawProfile($"Set form scope to {GlamourerFormScopeLabels[scopeIdx]} on '{dp.ProfileName}'.");
                             }
 
                             ImGui.Spacing();
@@ -969,6 +1055,11 @@ public sealed partial class MainWindow
         _glamourSourceDesignId = string.Empty;
         _glamourSourceDesignPath = string.Empty;
         _glamourAutoApply = true;
+        _glamourApplyEventNpcs = true;
+        _glamourApplyBattleNpcs = true;
+        _glamourApplyCutsceneActors = true;
+        _glamourApplyPlayers = true;
+        _glamourFormScopeIdx = 0;
         _glamourApplyEquip = _config.DefaultApplyEquipment;
         _glamourApplyCust = _config.DefaultApplyCustomization;
         _glamourTranslateNativeMotions = true;
@@ -1205,6 +1296,11 @@ public sealed partial class MainWindow
             NativeSkeletonPath = nativeSk,
             DesignData = _glamourDesignData.Trim(),
             AutoApply = _glamourAutoApply,
+            ApplyToEventNpcs = _glamourApplyEventNpcs,
+            ApplyToBattleNpcs = _glamourApplyBattleNpcs,
+            ApplyToCutsceneActors = _glamourApplyCutsceneActors,
+            ApplyToPlayers = _glamourApplyPlayers,
+            FormScope = (GlamourerFormScope)Math.Clamp(_glamourFormScopeIdx, 0, GlamourerFormScopeLabels.Length - 1),
             ApplyEquipment = _glamourApplyEquip,
             ApplyCustomization = _glamourApplyCust,
             PreserveBonesAndAnimations = _config.GlamourerBoneSafeMode,
@@ -1263,7 +1359,7 @@ public sealed partial class MainWindow
                 matched = string.Equals(liveCode, profileAssetCode, StringComparison.OrdinalIgnoreCase);
             }
 
-            if (!matched)
+            if (!matched || !IsLiveObjectAllowedByGlamourerScope(obj, mcId, profile))
                 return;
 
             // Prioritize cutscene/GPose actors (ObjectIndex >= 200) over duplicate zone instances
@@ -1382,6 +1478,11 @@ public sealed partial class MainWindow
         _glamourSourceDesignId = profile.SourceDesignIdentifier;
         _glamourSourceDesignPath = profile.SourceDesignFilePath;
         _glamourAutoApply = profile.AutoApply;
+        _glamourApplyEventNpcs = profile.ApplyToEventNpcs;
+        _glamourApplyBattleNpcs = profile.ApplyToBattleNpcs;
+        _glamourApplyCutsceneActors = profile.ApplyToCutsceneActors;
+        _glamourApplyPlayers = profile.ApplyToPlayers;
+        _glamourFormScopeIdx = Math.Clamp((int)profile.FormScope, 0, GlamourerFormScopeLabels.Length - 1);
         _glamourApplyEquip = profile.ApplyEquipment;
         _glamourApplyCust = profile.ApplyCustomization;
         _glamourTranslateNativeMotions = profile.TranslateNativeMotionsToHuman;

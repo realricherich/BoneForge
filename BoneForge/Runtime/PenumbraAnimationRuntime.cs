@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using BoneForge.Api;
 using BoneForge.Externals;
 using BoneForge.Models;
+using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
@@ -161,6 +162,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private bool _hooksSubscribed;
 
     public System.Action? BeforeRender;
+    public System.Action? AfterRender;
     public Action<nint>? OnCharacterBaseDestroyed;
 
     public PenumbraAnimationRuntime(
@@ -330,13 +332,80 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         return false;
     }
 
+    private bool IsNativeHumanoidForm(uint incomingModelId, uint mc1, uint mc2, CharacterBase.ModelType? drawModelType = null)
+    {
+        var mcId = incomingModelId > 0 ? incomingModelId : (mc2 > 0 ? mc2 : mc1);
+        if (mcId > 0)
+        {
+            var mcSheet = _dataManager.GetExcelSheet<ModelChara>();
+            if (mcSheet is not null && mcSheet.TryGetRow(mcId, out var row))
+                return row.Type is 1 or 2;
+        }
+
+        if (drawModelType is { } dmt)
+            return dmt is CharacterBase.ModelType.Human or CharacterBase.ModelType.DemiHuman;
+
+        return true;
+    }
+
+    private bool DoesActorMatchProfileScope(
+        GlamourerNpcProfile profile,
+        ObjectKind objKind,
+        ushort objectIndex,
+        uint mc1,
+        uint mc2,
+        uint incomingModelId,
+        CharacterBase.ModelType? drawModelType = null)
+    {
+        if (objectIndex >= 200 && !profile.ApplyToCutsceneActors)
+            return false;
+
+        switch (objKind)
+        {
+            case ObjectKind.EventNpc:
+            case ObjectKind.Retainer:
+                if (!profile.ApplyToEventNpcs)
+                    return false;
+                break;
+            case ObjectKind.BattleNpc:
+                if (!profile.ApplyToBattleNpcs)
+                    return false;
+                break;
+            case ObjectKind.Pc:
+                if (!profile.ApplyToPlayers)
+                    return false;
+                break;
+            case ObjectKind.Cutscene:
+                if (!profile.ApplyToCutsceneActors)
+                    return false;
+                break;
+        }
+
+        if (profile.FormScope != GlamourerFormScope.AllForms)
+        {
+            var isHumanoid = IsNativeHumanoidForm(incomingModelId, mc1, mc2, drawModelType);
+            if (profile.FormScope == GlamourerFormScope.HumanoidOnly && !isHumanoid)
+                return false;
+            if (profile.FormScope == GlamourerFormScope.NonHumanoidOnly && isHumanoid)
+                return false;
+        }
+
+        return true;
+    }
+
     private bool MatchesGlamourerProfile(
         GlamourerNpcProfile profile,
         string actorName,
+        ObjectKind objKind,
+        ushort objectIndex,
         uint mc1,
         uint mc2,
-        uint incomingModelId)
+        uint incomingModelId,
+        CharacterBase.ModelType? drawModelType = null)
     {
+        if (!DoesActorMatchProfileScope(profile, objKind, objectIndex, mc1, mc2, incomingModelId, drawModelType))
+            return false;
+
         if (DoesModelIdMatch(profile.ModelId, mc1, mc2, incomingModelId))
             return true;
 
@@ -372,6 +441,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
         // Inherit manual overrides onto cutscene clone actors via Penumbra's CutsceneParentIndex
         var objIdx = chara->GameObject.ObjectIndex;
+        var objKind = (ObjectKind)(byte)chara->GameObject.ObjectKind;
         if (objIdx >= 200 && _ipc.IsPenumbraAvailable && _ipc.ManualOverridesByAddress.Count > 0)
         {
             try
@@ -404,7 +474,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (!p.AutoApply || !PenumbraGlamourerIpc.HasAnyProfileEffect(p))
                     continue;
 
-                if (MatchesGlamourerProfile(p, resolvedName, mc1, mc2, incomingModelId))
+                if (MatchesGlamourerProfile(p, resolvedName, objKind, objIdx, mc1, mc2, incomingModelId))
                 {
                     matchedProfileModelId = p.ModelId;
                     return _ipc.GetOrCompileProfile(p);
@@ -684,6 +754,9 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             var chara = (Character*)actorAddr;
             var (actorName, mc1, mc2) = _ipc.ExtractActorIdentity(chara);
             var effMc = mc2 > 0 ? mc2 : mc1;
+            var drawModelType = drawObj->GetObjectType() == ObjectType.CharacterBase
+                ? ((CharacterBase*)drawObj)->GetModelType()
+                : (CharacterBase.ModelType?)null;
 
             GlamourerNpcProfile? matched = null;
             if (_ipc.ManualOverridesByAddress.TryGetValue(actorAddr, out var manual))
@@ -694,7 +767,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             {
                 for (var i = 0; i < activeProfiles.Count; i++)
                 {
-                    if (MatchesGlamourerProfile(activeProfiles[i], actorName, mc1, mc2, 0))
+                    if (MatchesGlamourerProfile(activeProfiles[i], actorName, obj.ObjectKind, (ushort)obj.ObjectIndex, mc1, mc2, 0, drawModelType))
                     {
                         matched = activeProfiles[i];
                         break;
@@ -706,9 +779,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 continue;
 
             var signature = _ipc.BuildProfileSignature(matched);
-            var currentModelType = drawObj->GetObjectType() == ObjectType.CharacterBase
-                ? ((CharacterBase*)drawObj)->GetModelType()
-                : 0;
+            var currentModelType = drawModelType ?? 0;
             var isNativeNonHuman = effMc != 0 || (currentModelType != 0 && currentModelType != CharacterBase.ModelType.Human);
 
             var hasPendingSyncRedraw = _ipc.PendingSyncRedrawProfileIds.Contains(matched.Id) && config.AutoRedrawOnDesignSync;
@@ -1060,7 +1131,21 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             // Never interrupt native RenderManager.Render
         }
 
-        _renderManagerRenderHook!.Original(manager);
+        try
+        {
+            _renderManagerRenderHook!.Original(manager);
+        }
+        finally
+        {
+            try
+            {
+                AfterRender?.Invoke();
+            }
+            catch
+            {
+                // Never interrupt native RenderManager.Render
+            }
+        }
     }
 
     private unsafe void CharacterBaseDestroyDetour(CharacterBase* charaBase)

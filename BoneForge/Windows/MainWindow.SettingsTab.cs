@@ -19,50 +19,6 @@ public sealed partial class MainWindow
             _cplusIpc.RefreshAvailability();
             _statusMessage = "Refreshed Penumbra, Glamourer, and Customize+ IPC status.";
         }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Reset Settings to Defaults##set_reset"))
-        {
-            _config.EnableNpcProfileAutoApply = true;
-            _config.AutoApplyEnabled = true;
-            _config.EnableDemiHumanAnimationTranslation = true;
-            _config.EnableFacialAnimationTranslation = true;
-            _config.AutoFollowGameTarget = true;
-            _config.ShowInjectedBonesInOverlay = false;
-            _config.OverwriteOnImport = true;
-            _config.DiagnosticsAutoScan = true;
-
-            _config.EnableGlamourerIntegration = true;
-            _config.SyncGlamourerDesignsLive = true;
-            _config.AutoRedrawOnDesignSync = true;
-            _config.GlamourerBoneSafeMode = true;
-            _config.GlamourerForceHumanModelId = true;
-            _config.GlamourerCutsceneSafeMode = true;
-            _config.DefaultApplyEquipment = true;
-            _config.DefaultApplyCustomization = true;
-
-            _config.EnablePenumbraTempMods = true;
-            _config.EnablePenumbraAnimPathRouting = true;
-            _config.EnableDesignModOverrides = true;
-
-            _config.EnableCustomizePlusIntegration = true;
-            _config.EnableCustomizePlusGroupInjection = true;
-            _config.EnableCustomizePlusLiveSync = true;
-            _config.CustomizePlusShowAssignedOnly = false;
-            _config.CustomizePlusInjectUntargetableFallback = true;
-            _config.CustomizePlusIncognitoMode = false;
-
-            _autoFollowGameTarget = _config.AutoFollowGameTarget;
-            _overwriteOnImport = _config.OverwriteOnImport;
-            _modelViewer.ShowBones = _config.ShowInjectedBonesInOverlay;
-            _glamourApplyEquip = _config.DefaultApplyEquipment;
-            _glamourApplyCust = _config.DefaultApplyCustomization;
-
-            _pluginInterface.SavePluginConfig(_config);
-            _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
-            _cplusIpc.RefreshAvailability();
-            _customizePlusRuntime.InvalidateAssignments();
-            _statusMessage = "Reset general plugin settings to defaults (saved NPC profiles & Customize+ groups preserved).";
-        }
 
         ImGui.Separator();
 
@@ -159,6 +115,24 @@ public sealed partial class MainWindow
                         changed = true;
                     }
                 }
+
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+                if (ImGui.SmallButton("Reset Settings to Default##set_reset"))
+                    ImGui.OpenPopup("Confirm Reset Settings##set_reset_defaults_modal");
+
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.PushTextWrapPos(ImGui.GetFontSize() * 26f);
+                    ImGui.TextColored(new Vector4(1.0f, 0.52f, 0.32f, 1f), "Warning: Resets all BoneForge settings back to default");
+                    ImGui.TextUnformatted("Clicking this will prompt to reset all general and integration settings back to default (saved NPC profiles & Customize+ groups are preserved).");
+                    ImGui.PopTextWrapPos();
+                    ImGui.EndTooltip();
+                }
+
+                DrawResetSettingsToDefaultsModal();
 
                 ImGui.EndChild();
             }
@@ -422,6 +396,15 @@ public sealed partial class MainWindow
                 }
                 DrawHelpTooltip("Direct Havok Fallback", "Applies Customize+ bone transforms (including rig fixes, constraints, and child scaling) via FinishAnimation Havok hooks whenever Customize+ rejects Others, untargetable actors, mounts, minions, or fashion accessories.");
 
+                var cplusPreserveOrigGender = _config.CustomizePlusPreserveOriginalGender;
+                if (ImGui.Checkbox("Preserve Original Pre-Glamourer Gender##set_cplus_orig_gender", ref cplusPreserveOrigGender))
+                {
+                    _config.CustomizePlusPreserveOriginalGender = cplusPreserveOrigGender;
+                    _customizePlusRuntime.InvalidateAssignments();
+                    changed = true;
+                }
+                DrawHelpTooltip("Preserve Original Gender", "When enabled, Glamourer-swapped subjects match Customize+ groups using their original pre-Glamourer gender (and original race/clan when known). Disable to match their current Glamourer-swapped appearance instead.");
+
                 ImGui.EndDisabled();
 
                 ImGui.Spacing();
@@ -476,6 +459,76 @@ public sealed partial class MainWindow
                 SaveAndInvalidateCustomizePlus();
                 _customizePlusRuntime.RevertAllTemporaryProfiles();
                 _statusMessage = "Cleared all Customize+ group assignments and reset groups back to default.";
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel", new Vector2(105f, 0f)))
+                ImGui.CloseCurrentPopup();
+
+            ImGui.EndPopup();
+        }
+    }
+
+    private void DrawResetSettingsToDefaultsModal()
+    {
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        var open = true;
+        if (ImGui.BeginPopupModal("Confirm Reset Settings##set_reset_defaults_modal", ref open, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            ImGui.TextColored(new Vector4(1.0f, 0.65f, 0.35f, 1f), "Warning: Reset All Settings to Default");
+            ImGui.Separator();
+            ImGui.PushTextWrapPos(390f);
+            ImGui.TextWrapped(
+                "This will reset all general, UI, Glamourer, Penumbra, and Customize+ settings back to default (saved NPC profiles & Customize+ groups are preserved).\n\nDo you want to continue?");
+            ImGui.PopTextWrapPos();
+            ImGui.Spacing();
+            ImGui.Separator();
+
+            if (ImGui.Button("Reset Settings to Default", new Vector2(195f, 0f)))
+            {
+                _config.EnableNpcProfileAutoApply = true;
+                _config.AutoApplyEnabled = true;
+                _config.EnableDemiHumanAnimationTranslation = true;
+                _config.EnableFacialAnimationTranslation = true;
+                _config.AutoFollowGameTarget = true;
+                _config.ShowInjectedBonesInOverlay = false;
+                _config.OverwriteOnImport = true;
+                _config.DiagnosticsAutoScan = true;
+
+                _config.EnableGlamourerIntegration = true;
+                _config.SyncGlamourerDesignsLive = true;
+                _config.AutoRedrawOnDesignSync = true;
+                _config.GlamourerBoneSafeMode = true;
+                _config.GlamourerForceHumanModelId = true;
+                _config.GlamourerCutsceneSafeMode = true;
+                _config.DefaultApplyEquipment = true;
+                _config.DefaultApplyCustomization = true;
+
+                _config.EnablePenumbraTempMods = true;
+                _config.EnablePenumbraAnimPathRouting = true;
+                _config.EnableDesignModOverrides = true;
+
+                _config.EnableCustomizePlusIntegration = true;
+                _config.EnableCustomizePlusGroupInjection = true;
+                _config.EnableCustomizePlusLiveSync = true;
+                _config.CustomizePlusShowAssignedOnly = false;
+                _config.CustomizePlusInjectUntargetableFallback = true;
+                _config.CustomizePlusIncognitoMode = false;
+                _config.CustomizePlusPreserveOriginalGender = true;
+
+                _autoFollowGameTarget = _config.AutoFollowGameTarget;
+                _overwriteOnImport = _config.OverwriteOnImport;
+                _modelViewer.ShowBones = _config.ShowInjectedBonesInOverlay;
+                _glamourApplyEquip = _config.DefaultApplyEquipment;
+                _glamourApplyCust = _config.DefaultApplyCustomization;
+
+                _pluginInterface.SavePluginConfig(_config);
+                _penumbraGlamourerIpc.InvalidateGlamourerProfileCache();
+                _cplusIpc.RefreshAvailability();
+                _customizePlusRuntime.InvalidateAssignments();
+                _statusMessage = "Reset general plugin settings to defaults (saved NPC profiles & Customize+ groups preserved).";
                 ImGui.CloseCurrentPopup();
             }
 

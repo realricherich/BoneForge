@@ -29,7 +29,8 @@ public readonly record struct CustomizePlusBoneTransform(
     bool PropagateScale = false,
     bool ChildScalingIndependent = false,
     bool RigFixEnabled = true,
-    CustomizePlusBoneConstraint? Constraint = null);
+    CustomizePlusBoneConstraint? Constraint = null,
+    float PropagationFalloff = 1.0f);
 
 /// <summary>
 /// Interfaces with FFXIVClientStructs CharacterBase / Skeleton / PartialSkeleton / hkaSkeleton / hkaPose
@@ -62,10 +63,41 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         public long LastSeenFrame;
     }
 
+    private struct LastWrittenDrawPositionState
+    {
+        public Vector3 BasePos;
+        public Vector3 WrittenPos;
+        public long LastSeenFrame;
+    }
+
+    private struct PendingPoseRestore
+    {
+        public nint CharaBasePtr;
+        public nint PosePtr;
+        public int BoneIdx;
+        public hkQsTransformf OriginalTransform;
+    }
+
+    private struct PendingScaleRestore
+    {
+        public nint CharaBasePtr;
+        public Vector3 OriginalScale;
+    }
+
+    private struct PendingPositionRestore
+    {
+        public nint CharaBasePtr;
+        public Vector3 OriginalPosition;
+    }
+
     private readonly Dictionary<nint, ActorVirtualState> _actorStates = [];
     private readonly object _poseWriteLock = new();
     private readonly Dictionary<(nint PosePtr, int BoneIdx), LastWrittenBoneState> _lastWrittenPoseBones = [];
     private readonly Dictionary<nint, LastWrittenDrawScaleState> _lastWrittenDrawObjScales = [];
+    private readonly Dictionary<nint, LastWrittenDrawPositionState> _lastWrittenDrawObjPositions = [];
+    private readonly List<PendingPoseRestore> _pendingPoseRestores = [];
+    private readonly List<PendingScaleRestore> _pendingScaleRestores = [];
+    private readonly List<PendingPositionRestore> _pendingPositionRestores = [];
 
     private Vector3[] _cpBaseTrans = [];
     private Quaternion[] _cpBaseRot = [];
@@ -79,7 +111,8 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     private List<int>[] _cpChildLists = [];
     private readonly List<int> _cpTopoOrder = [];
     private readonly Queue<int> _cpBfsQueue = new();
-    private readonly Stack<int> _cpPropStack = new();
+    private readonly Stack<(int BoneIdx, int Depth)> _cpPropStack = new();
+
     private long _poseFrameCounter;
 
     private static readonly Dictionary<string, (string? Parent, Vector3 LocalTrans, int Slot)> StandardBoneLayout =
@@ -495,7 +528,8 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         IGameObject gameObject,
         IReadOnlyDictionary<string, CustomizePlusBoneTransform> boneTransforms,
         bool applyBaseTransforms = true,
-        bool applyForkExtensions = true)
+        bool applyForkExtensions = true,
+        bool recordForPostRenderRestore = false)
     {
         if (gameObject.Address == nint.Zero || boneTransforms.Count == 0)
             return false;
@@ -509,14 +543,62 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             (CharacterBase*)drawObj,
             boneTransforms,
             applyBaseTransforms,
-            applyForkExtensions);
+            applyForkExtensions,
+            recordForPostRenderRestore);
+    }
+
+    public void BeginDirectFallbackRenderFrame()
+    {
+        RestorePendingDirectFallbackPoses();
+    }
+
+    public void RestorePendingDirectFallbackPoses()
+    {
+        lock (_poseWriteLock)
+        {
+            for (var i = _pendingPoseRestores.Count - 1; i >= 0; i--)
+            {
+                var entry = _pendingPoseRestores[i];
+                if (entry.PosePtr == nint.Zero)
+                    continue;
+                var pose = (hkaPose*)entry.PosePtr;
+                if (entry.BoneIdx >= 0 && entry.BoneIdx < pose->ModelPose.Length)
+                    pose->ModelPose[entry.BoneIdx] = entry.OriginalTransform;
+            }
+            _pendingPoseRestores.Clear();
+
+            for (var i = _pendingScaleRestores.Count - 1; i >= 0; i--)
+            {
+                var entry = _pendingScaleRestores[i];
+                if (entry.CharaBasePtr == nint.Zero)
+                    continue;
+                var cb = (CharacterBase*)entry.CharaBasePtr;
+                cb->DrawObject.Object.Scale.X = entry.OriginalScale.X;
+                cb->DrawObject.Object.Scale.Y = entry.OriginalScale.Y;
+                cb->DrawObject.Object.Scale.Z = entry.OriginalScale.Z;
+            }
+            _pendingScaleRestores.Clear();
+
+            for (var i = _pendingPositionRestores.Count - 1; i >= 0; i--)
+            {
+                var entry = _pendingPositionRestores[i];
+                if (entry.CharaBasePtr == nint.Zero)
+                    continue;
+                var cb = (CharacterBase*)entry.CharaBasePtr;
+                cb->DrawObject.Object.Position.X = entry.OriginalPosition.X;
+                cb->DrawObject.Object.Position.Y = entry.OriginalPosition.Y;
+                cb->DrawObject.Object.Position.Z = entry.OriginalPosition.Z;
+            }
+            _pendingPositionRestores.Clear();
+        }
     }
 
     public bool ApplyCustomizePlusTransformsToCharacterBase(
         CharacterBase* charaBase,
         IReadOnlyDictionary<string, CustomizePlusBoneTransform> boneTransforms,
         bool applyBaseTransforms = true,
-        bool applyForkExtensions = true)
+        bool applyForkExtensions = true,
+        bool recordForPostRenderRestore = false)
     {
         if (charaBase is null || boneTransforms.Count == 0)
             return false;
@@ -529,26 +611,38 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         {
             _poseFrameCounter++;
 
-            if (_lastWrittenPoseBones.Count > 8192)
+            if (!recordForPostRenderRestore)
             {
-                var cutoff = _poseFrameCounter - 600;
-                foreach (var k in _lastWrittenPoseBones.Where(kv => kv.Value.LastSeenFrame < cutoff).Select(kv => kv.Key).ToList())
-                    _lastWrittenPoseBones.Remove(k);
-            }
-            if (_lastWrittenDrawObjScales.Count > 1024)
-            {
-                var cutoff = _poseFrameCounter - 600;
-                foreach (var k in _lastWrittenDrawObjScales.Where(kv => kv.Value.LastSeenFrame < cutoff).Select(kv => kv.Key).ToList())
-                    _lastWrittenDrawObjScales.Remove(k);
+                if (_lastWrittenPoseBones.Count > 8192)
+                {
+                    var cutoff = _poseFrameCounter - 600;
+                    foreach (var k in _lastWrittenPoseBones.Where(kv => kv.Value.LastSeenFrame < cutoff).Select(kv => kv.Key).ToList())
+                        _lastWrittenPoseBones.Remove(k);
+                }
+                if (_lastWrittenDrawObjScales.Count > 1024)
+                {
+                    var cutoff = _poseFrameCounter - 600;
+                    foreach (var k in _lastWrittenDrawObjScales.Where(kv => kv.Value.LastSeenFrame < cutoff).Select(kv => kv.Key).ToList())
+                        _lastWrittenDrawObjScales.Remove(k);
+                }
+                if (_lastWrittenDrawObjPositions.Count > 1024)
+                {
+                    var cutoff = _poseFrameCounter - 600;
+                    foreach (var k in _lastWrittenDrawObjPositions.Where(kv => kv.Value.LastSeenFrame < cutoff).Select(kv => kv.Key).ToList())
+                        _lastWrittenDrawObjPositions.Remove(k);
+                }
             }
 
             var applied = false;
             var rootScaleApplied = false;
+            var rootPosApplied = false;
+            var cbPtr = (nint)charaBase;
             var partialCount = skeleton->PartialSkeletonCount;
 
             for (var p = 0; p < partialCount; p++)
             {
-                var pose = skeleton->PartialSkeletons[p].GetHavokPose(0);
+                var partial = &skeleton->PartialSkeletons[p];
+                var pose = partial->GetHavokPose(0);
                 if (pose is null || pose->Skeleton is null || pose->LocalPose.Length <= 0 || pose->ModelPose.Length <= 0)
                     continue;
 
@@ -577,11 +671,11 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                         _cpEdits[i] = tr;
                         anyMatch = true;
 
-                        if (applyForkExtensions &&
-                            (tr.PropagateTranslation ||
-                             tr.PropagateRotation ||
-                             tr.PropagateScale ||
-                             (tr.ChildScalingIndependent && Vector3.DistanceSquared(tr.ChildScaling, Vector3.One) >= 1e-6f)))
+                        // Customize+ MainRootBone (p == 0 && i == 0) never propagates into ModelPose;
+                        // propagation only triggers inside each PartialSkeleton when Propagate* flags are set.
+                        if (!(p == 0 && i == 0) &&
+                            applyForkExtensions &&
+                            (tr.PropagateTranslation || tr.PropagateRotation || tr.PropagateScale))
                         {
                             anyPropagation = true;
                         }
@@ -592,21 +686,24 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     }
                 }
 
-                // Customize+ MainRootBone: n_root (partial == 0 && bone == 0) drives DrawObject.Object.Scale
+                // Customize+ MainRootBone: n_root (partial == 0 && bone == 0) drives DrawObject.Object.Scale & DrawObject.Object.Position (never ModelPose[0])
                 if (p == 0 && _cpHasEdit[0] && applyBaseTransforms)
                 {
                     var rootTr = _cpEdits[0];
-                    var rootScale = SanitizeScale(rootTr.Scaling, !applyForkExtensions || rootTr.RigFixEnabled);
+                    var rootRigFix = applyForkExtensions && rootTr.RigFixEnabled;
+                    var rootScale = SanitizeScale(rootTr.Scaling, rootRigFix);
+                    var rootTrans = IsFinite(rootTr.Translation) ? rootTr.Translation : Vector3.Zero;
                     if (applyForkExtensions && rootTr.Constraint is { } rc)
                     {
+                        if (rc.MinTranslation is { } minT) rootTrans = Vector3.Max(rootTrans, minT);
+                        if (rc.MaxTranslation is { } maxT) rootTrans = Vector3.Min(rootTrans, maxT);
                         if (rc.MinScaling is { } minS) rootScale = Vector3.Max(rootScale, minS);
                         if (rc.MaxScaling is { } maxS) rootScale = Vector3.Min(rootScale, maxS);
-                        if (rootTr.RigFixEnabled) rootScale = ClampRigFixScale(rootScale);
+                        if (rootRigFix) rootScale = ClampRigFixScale(rootScale);
                     }
 
                     if (Vector3.DistanceSquared(rootScale, Vector3.One) >= 1e-6f)
                     {
-                        var cbPtr = (nint)charaBase;
                         var curDrawScale = new Vector3(
                             charaBase->DrawObject.Object.Scale.X,
                             charaBase->DrawObject.Object.Scale.Y,
@@ -615,44 +712,103 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                             curDrawScale = Vector3.One;
 
                         var baseDrawScale = curDrawScale;
-                        if (_lastWrittenDrawObjScales.TryGetValue(cbPtr, out var prevDraw) &&
+                        if (!recordForPostRenderRestore &&
+                            _lastWrittenDrawObjScales.TryGetValue(cbPtr, out var prevDraw) &&
                             Vector3.DistanceSquared(curDrawScale, prevDraw.WrittenScale) < 1e-5f)
                         {
                             baseDrawScale = prevDraw.BaseScale;
                         }
 
                         var targetDrawScale = baseDrawScale * rootScale;
-                        if (applyForkExtensions && rootTr.RigFixEnabled)
+                        if (rootRigFix)
                             targetDrawScale = ClampRigFixScale(targetDrawScale);
+
+                        if (recordForPostRenderRestore)
+                        {
+                            _pendingScaleRestores.Add(new PendingScaleRestore
+                            {
+                                CharaBasePtr = cbPtr,
+                                OriginalScale = baseDrawScale,
+                            });
+                        }
+                        else
+                        {
+                            _lastWrittenDrawObjScales[cbPtr] = new LastWrittenDrawScaleState
+                            {
+                                BaseScale = baseDrawScale,
+                                WrittenScale = targetDrawScale,
+                                LastSeenFrame = _poseFrameCounter,
+                            };
+                        }
 
                         charaBase->DrawObject.Object.Scale.X = targetDrawScale.X;
                         charaBase->DrawObject.Object.Scale.Y = targetDrawScale.Y;
                         charaBase->DrawObject.Object.Scale.Z = targetDrawScale.Z;
 
-                        _lastWrittenDrawObjScales[cbPtr] = new LastWrittenDrawScaleState
-                        {
-                            BaseScale = baseDrawScale,
-                            WrittenScale = targetDrawScale,
-                            LastSeenFrame = _poseFrameCounter,
-                        };
                         rootScaleApplied = true;
                         applied = true;
+                    }
+
+                    if (rootTrans.LengthSquared() >= 1e-8f)
+                    {
+                        var curDrawPos = new Vector3(
+                            charaBase->DrawObject.Object.Position.X,
+                            charaBase->DrawObject.Object.Position.Y,
+                            charaBase->DrawObject.Object.Position.Z);
+                        if (IsFinite(curDrawPos))
+                        {
+                            var baseDrawPos = curDrawPos;
+                            if (!recordForPostRenderRestore &&
+                                _lastWrittenDrawObjPositions.TryGetValue(cbPtr, out var prevPos) &&
+                                Vector3.DistanceSquared(curDrawPos, prevPos.WrittenPos) < 1e-5f)
+                            {
+                                baseDrawPos = prevPos.BasePos;
+                            }
+
+                            var targetDrawPos = baseDrawPos + rootTrans;
+                            if (recordForPostRenderRestore)
+                            {
+                                _pendingPositionRestores.Add(new PendingPositionRestore
+                                {
+                                    CharaBasePtr = cbPtr,
+                                    OriginalPosition = baseDrawPos,
+                                });
+                            }
+                            else
+                            {
+                                _lastWrittenDrawObjPositions[cbPtr] = new LastWrittenDrawPositionState
+                                {
+                                    BasePos = baseDrawPos,
+                                    WrittenPos = targetDrawPos,
+                                    LastSeenFrame = _poseFrameCounter,
+                                };
+                            }
+
+                            charaBase->DrawObject.Object.Position.X = targetDrawPos.X;
+                            charaBase->DrawObject.Object.Position.Y = targetDrawPos.Y;
+                            charaBase->DrawObject.Object.Position.Z = targetDrawPos.Z;
+
+                            rootPosApplied = true;
+                            applied = true;
+                        }
                     }
                 }
 
                 if (!anyMatch)
                 {
-                    // Revert any stale ModelPose edits on this partial if user cleared all bone edits live
-                    var posePtrStale = (nint)pose;
-                    for (var i = 0; i < boneCount; i++)
+                    if (!recordForPostRenderRestore)
                     {
-                        if (_lastWrittenPoseBones.Remove((posePtrStale, i), out var stale))
-                            RestoreModelPoseIfWritten(pose, i, stale);
+                        var posePtrStale = (nint)pose;
+                        for (var i = 0; i < boneCount; i++)
+                        {
+                            if (_lastWrittenPoseBones.Remove((posePtrStale, i), out var stale))
+                                RestoreModelPoseIfWritten(pose, i, stale);
+                        }
                     }
                     continue;
                 }
 
-                // Build base & working ModelPose snapshots (restoring base on paused frames so edits never compound)
+                // Read pristine ModelPose (exact native Havok pose when using Pre/Post render restore)
                 var posePtr = (nint)pose;
                 for (var i = 0; i < boneCount; i++)
                 {
@@ -668,7 +824,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     var baseR = curR;
                     var baseS = curS;
 
-                    if (_lastWrittenPoseBones.TryGetValue((posePtr, i), out var prev))
+                    if (!recordForPostRenderRestore && _lastWrittenPoseBones.TryGetValue((posePtr, i), out var prev))
                     {
                         if (Vector3.DistanceSquared(curT, prev.WrittenTrans) < 1e-5f)
                             baseT = prev.BaseTrans;
@@ -686,18 +842,19 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     _cpWorkScale[i] = baseS;
                 }
 
-                // Traverse bones in strict parent-before-child topological order when propagation is used
+                // Traverse bones in strict parent-before-child topological order within this PartialSkeleton (matching Customize+ ModelBone)
                 BuildTopologicalOrder(hkaSkel, boneCount, anyPropagation);
 
                 for (var tIdx = 0; tIdx < _cpTopoOrder.Count; tIdx++)
                 {
                     var i = _cpTopoOrder[tIdx];
+
                     if (!_cpHasEdit[i])
                         continue;
 
                     var tr = _cpEdits[i];
                     var isMainRoot = p == 0 && i == 0;
-                    var rigFix = !applyForkExtensions || tr.RigFixEnabled;
+                    var rigFix = applyForkExtensions && tr.RigFixEnabled;
                     var constraint = applyForkExtensions ? tr.Constraint : null;
 
                     var beforePos = _cpWorkTrans[i];
@@ -708,45 +865,47 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     var afterRot = beforeRot;
                     var afterScale = beforeScale;
 
-                    if (applyBaseTransforms)
+                    if (!isMainRoot && applyBaseTransforms)
                     {
-                        // Customize+ BoneTransform.ModifyExistingTransform order:
-                        // 1) Scale *= Scaling (skipped on MainRootBone ModelPose[0]; handled via DrawObject.Scale)
-                        // 2) Rotation = Rotation * ToQuaternion(RotationDeg)  [(X,Y,Z) YawPitchRoll]
-                        // 3) Translation += Vector3.Transform(TranslationOffset, NEW Rotation)
-                        if (!isMainRoot && Vector3.DistanceSquared(tr.Scaling, Vector3.One) >= 1e-6f)
-                        {
-                            var safeScale = SanitizeScale(tr.Scaling, rigFix);
-                            afterScale = new Vector3(
-                                afterScale.X * safeScale.X,
-                                afterScale.Y * safeScale.Y,
-                                afterScale.Z * safeScale.Z);
-                        }
-
-                        if (IsFinite(tr.RotationDeg) && tr.RotationDeg.LengthSquared() >= 1e-6f)
-                        {
-                            var qDelta = CustomizePlusEulerToQuaternion(tr.RotationDeg);
-                            afterRot = SafeNormalize(Quaternion.Multiply(afterRot, qDelta));
-                        }
-
-                        if (IsFinite(tr.Translation) && tr.Translation.LengthSquared() >= 1e-6f)
-                        {
-                            afterPos += Vector3.Transform(tr.Translation, afterRot);
-                        }
+                        var effScale = SanitizeScale(tr.Scaling, rigFix);
+                        var effRotDeg = IsFinite(tr.RotationDeg) ? tr.RotationDeg : Vector3.Zero;
+                        var effTrans = IsFinite(tr.Translation) ? tr.Translation : Vector3.Zero;
 
                         if (constraint is { } c)
                         {
-                            if (c.MinTranslation is { } minT)
-                                afterPos = Vector3.Max(afterPos, beforePos + minT);
-                            if (c.MaxTranslation is { } maxT)
-                                afterPos = Vector3.Min(afterPos, beforePos + maxT);
-                            if (!isMainRoot && c.MinScaling is { } minS)
-                                afterScale = Vector3.Max(afterScale, minS);
-                            if (!isMainRoot && c.MaxScaling is { } maxS)
-                                afterScale = Vector3.Min(afterScale, maxS);
+                            if (c.MinTranslation is { } minT) effTrans = Vector3.Max(effTrans, minT);
+                            if (c.MaxTranslation is { } maxT) effTrans = Vector3.Min(effTrans, maxT);
+                            if (c.MinRotationDeg is { } minR) effRotDeg = Vector3.Max(effRotDeg, minR);
+                            if (c.MaxRotationDeg is { } maxR) effRotDeg = Vector3.Min(effRotDeg, maxR);
+                            if (c.MinScaling is { } minS) effScale = Vector3.Max(effScale, minS);
+                            if (c.MaxScaling is { } maxS) effScale = Vector3.Min(effScale, maxS);
+                            if (rigFix) effScale = ClampRigFixScale(effScale);
                         }
 
-                        if (rigFix && !isMainRoot)
+                        // Customize+ BoneTransform.ModifyExistingTransform order:
+                        // 1) Scale *= Scaling (MainRootBone ModelPose[0] never modified; uses DrawObject.Scale & Position)
+                        // 2) Rotation = Rotation * ToQuaternion(RotationDeg)  [CreateFromYawPitchRoll(X, Y, Z)]
+                        // 3) Translation += Vector3.Transform(TranslationOffset, NEW Rotation)
+                        if (Vector3.DistanceSquared(effScale, Vector3.One) >= 1e-6f)
+                        {
+                            afterScale = new Vector3(
+                                afterScale.X * effScale.X,
+                                afterScale.Y * effScale.Y,
+                                afterScale.Z * effScale.Z);
+                        }
+
+                        if (effRotDeg.LengthSquared() >= 1e-6f)
+                        {
+                            var qDelta = CustomizePlusEulerToQuaternion(effRotDeg);
+                            afterRot = SafeNormalize(Quaternion.Multiply(afterRot, qDelta));
+                        }
+
+                        if (effTrans.LengthSquared() >= 1e-6f)
+                        {
+                            afterPos += Vector3.Transform(effTrans, afterRot);
+                        }
+
+                        if (rigFix)
                             afterScale = ClampRigFixScale(afterScale);
                     }
 
@@ -764,31 +923,31 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                         applied = true;
                     }
 
-                    if (anyPropagation && applyForkExtensions)
+                    if (!isMainRoot && anyPropagation && applyForkExtensions)
                     {
                         var propTrans = tr.PropagateTranslation && Vector3.DistanceSquared(afterPos, beforePos) >= 1e-8f;
                         var propRot = tr.PropagateRotation && MathF.Abs(Quaternion.Dot(afterRot, beforeRot)) < 0.999998f;
 
-                        Vector3 deltaScale;
-                        bool propScale;
-                        if (tr.ChildScalingIndependent)
+                        // Customize+ ModelBone parity: ChildScaling is ONLY applied when BOTH PropagateScale && ChildScalingIndependent are true.
+                        var deltaScale = Vector3.One;
+                        var propScale = false;
+                        if (tr.PropagateScale)
                         {
-                            deltaScale = SanitizeScale(tr.ChildScaling, rigFix);
+                            if (tr.ChildScalingIndependent)
+                            {
+                                deltaScale = SanitizeScale(tr.ChildScaling, rigFix);
+                            }
+                            else
+                            {
+                                deltaScale = new Vector3(
+                                    MathF.Abs(beforeScale.X) > 1e-4f ? afterScale.X / beforeScale.X : 1f,
+                                    MathF.Abs(beforeScale.Y) > 1e-4f ? afterScale.Y / beforeScale.Y : 1f,
+                                    MathF.Abs(beforeScale.Z) > 1e-4f ? afterScale.Z / beforeScale.Z : 1f);
+                            }
+
+                            if (rigFix)
+                                deltaScale = ClampRigFixScale(deltaScale);
                             propScale = Vector3.DistanceSquared(deltaScale, Vector3.One) >= 1e-6f;
-                        }
-                        else if (tr.PropagateScale && !isMainRoot)
-                        {
-                            deltaScale = new Vector3(
-                                MathF.Abs(beforeScale.X) > 1e-4f ? afterScale.X / beforeScale.X : 1f,
-                                MathF.Abs(beforeScale.Y) > 1e-4f ? afterScale.Y / beforeScale.Y : 1f,
-                                MathF.Abs(beforeScale.Z) > 1e-4f ? afterScale.Z / beforeScale.Z : 1f);
-                            if (rigFix) deltaScale = ClampRigFixScale(deltaScale);
-                            propScale = Vector3.DistanceSquared(deltaScale, Vector3.One) >= 1e-6f;
-                        }
-                        else
-                        {
-                            deltaScale = Vector3.One;
-                            propScale = false;
                         }
 
                         if (propTrans || propRot || propScale)
@@ -797,54 +956,72 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                                 i,
                                 boneCount,
                                 beforePos,
-                                beforeRot,
                                 afterPos,
+                                beforeRot,
                                 afterRot,
                                 deltaScale,
                                 propTrans,
                                 propRot,
                                 propScale,
+                                tr.PropagationFalloff,
                                 rigFix);
                             applied = true;
                         }
                     }
                 }
 
-                // Write dirty bones into ModelPose and clean up any previously written bones that are no longer edited
+                // Write dirty bones into ModelPose and record exact restore data
                 for (var i = 0; i < boneCount; i++)
                 {
                     if (_cpDirty[i])
                     {
-                        var mp = pose->ModelPose[i];
+                        var origMp = pose->ModelPose[i];
                         var wt = _cpWorkTrans[i];
                         var wr = _cpWorkRot[i];
                         var ws = _cpWorkScale[i];
 
+                        if (recordForPostRenderRestore)
+                        {
+                            _pendingPoseRestores.Add(new PendingPoseRestore
+                            {
+                                CharaBasePtr = cbPtr,
+                                PosePtr = posePtr,
+                                BoneIdx = i,
+                                OriginalTransform = origMp,
+                            });
+                        }
+                        else
+                        {
+                            _lastWrittenPoseBones[(posePtr, i)] = new LastWrittenBoneState
+                            {
+                                BaseTrans = _cpBaseTrans[i],
+                                BaseRot = _cpBaseRot[i],
+                                BaseScale = _cpBaseScale[i],
+                                WrittenTrans = wt,
+                                WrittenRot = wr,
+                                WrittenScale = ws,
+                                LastSeenFrame = _poseFrameCounter,
+                            };
+                        }
+
+                        var mp = origMp;
                         mp.Translation = new hkVector4f { X = wt.X, Y = wt.Y, Z = wt.Z, W = mp.Translation.W };
                         mp.Rotation = new hkQuaternionf { X = wr.X, Y = wr.Y, Z = wr.Z, W = wr.W };
                         mp.Scale = new hkVector4f { X = ws.X, Y = ws.Y, Z = ws.Z, W = mp.Scale.W };
                         pose->ModelPose[i] = mp;
-
-                        _lastWrittenPoseBones[(posePtr, i)] = new LastWrittenBoneState
-                        {
-                            BaseTrans = _cpBaseTrans[i],
-                            BaseRot = _cpBaseRot[i],
-                            BaseScale = _cpBaseScale[i],
-                            WrittenTrans = wt,
-                            WrittenRot = wr,
-                            WrittenScale = ws,
-                            LastSeenFrame = _poseFrameCounter,
-                        };
                     }
-                    else if (_lastWrittenPoseBones.Remove((posePtr, i), out var prevUnedited))
+                    else if (!recordForPostRenderRestore && _lastWrittenPoseBones.Remove((posePtr, i), out var prevUnedited))
                     {
                         RestoreModelPoseIfWritten(pose, i, prevUnedited);
                     }
                 }
             }
 
-            if (!rootScaleApplied && _lastWrittenDrawObjScales.Remove((nint)charaBase, out var oldDraw))
+            if (!recordForPostRenderRestore && !rootScaleApplied && _lastWrittenDrawObjScales.Remove(cbPtr, out var oldDraw))
                 RestoreDrawObjectScaleIfWritten(charaBase, oldDraw);
+
+            if (!recordForPostRenderRestore && !rootPosApplied && _lastWrittenDrawObjPositions.Remove(cbPtr, out var oldPos))
+                RestoreDrawObjectPositionIfWritten(charaBase, oldPos);
 
             return applied;
         }
@@ -857,8 +1034,45 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         lock (_poseWriteLock)
         {
-            if (_lastWrittenDrawObjScales.Remove((nint)charaBase, out var prevDraw))
+            var cbPtr = (nint)charaBase;
+            for (var i = _pendingPoseRestores.Count - 1; i >= 0; i--)
+            {
+                if (_pendingPoseRestores[i].CharaBasePtr != cbPtr)
+                    continue;
+                var entry = _pendingPoseRestores[i];
+                if (entry.PosePtr != nint.Zero)
+                {
+                    var pose = (hkaPose*)entry.PosePtr;
+                    if (entry.BoneIdx >= 0 && entry.BoneIdx < pose->ModelPose.Length)
+                        pose->ModelPose[entry.BoneIdx] = entry.OriginalTransform;
+                }
+                _pendingPoseRestores.RemoveAt(i);
+            }
+            for (var i = _pendingScaleRestores.Count - 1; i >= 0; i--)
+            {
+                if (_pendingScaleRestores[i].CharaBasePtr != cbPtr)
+                    continue;
+                var entry = _pendingScaleRestores[i];
+                charaBase->DrawObject.Object.Scale.X = entry.OriginalScale.X;
+                charaBase->DrawObject.Object.Scale.Y = entry.OriginalScale.Y;
+                charaBase->DrawObject.Object.Scale.Z = entry.OriginalScale.Z;
+                _pendingScaleRestores.RemoveAt(i);
+            }
+            for (var i = _pendingPositionRestores.Count - 1; i >= 0; i--)
+            {
+                if (_pendingPositionRestores[i].CharaBasePtr != cbPtr)
+                    continue;
+                var entry = _pendingPositionRestores[i];
+                charaBase->DrawObject.Object.Position.X = entry.OriginalPosition.X;
+                charaBase->DrawObject.Object.Position.Y = entry.OriginalPosition.Y;
+                charaBase->DrawObject.Object.Position.Z = entry.OriginalPosition.Z;
+                _pendingPositionRestores.RemoveAt(i);
+            }
+
+            if (_lastWrittenDrawObjScales.Remove(cbPtr, out var prevDraw))
                 RestoreDrawObjectScaleIfWritten(charaBase, prevDraw);
+            if (_lastWrittenDrawObjPositions.Remove(cbPtr, out var prevPos))
+                RestoreDrawObjectPositionIfWritten(charaBase, prevPos);
 
             var skeleton = charaBase->Skeleton;
             if (skeleton is null || skeleton->PartialSkeletons is null || skeleton->PartialSkeletonCount <= 0)
@@ -890,7 +1104,12 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         lock (_poseWriteLock)
         {
-            _lastWrittenDrawObjScales.Remove((nint)charaBase);
+            var cbPtr = (nint)charaBase;
+            _pendingPoseRestores.RemoveAll(r => r.CharaBasePtr == cbPtr);
+            _pendingScaleRestores.RemoveAll(r => r.CharaBasePtr == cbPtr);
+            _pendingPositionRestores.RemoveAll(r => r.CharaBasePtr == cbPtr);
+            _lastWrittenDrawObjScales.Remove(cbPtr);
+            _lastWrittenDrawObjPositions.Remove(cbPtr);
             var skeleton = charaBase->Skeleton;
             if (skeleton is null || skeleton->PartialSkeletons is null || skeleton->PartialSkeletonCount <= 0)
                 return;
@@ -910,10 +1129,12 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
     public void ClearCustomizePlusPoseCache()
     {
+        RestorePendingDirectFallbackPoses();
         lock (_poseWriteLock)
         {
             _lastWrittenPoseBones.Clear();
             _lastWrittenDrawObjScales.Clear();
+            _lastWrittenDrawObjPositions.Clear();
         }
     }
 
@@ -986,89 +1207,154 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     private void PropagateSubtreeModelPose(
         int rootBoneIdx,
         int boneCount,
-        Vector3 initialPos,
-        Quaternion initialRot,
-        Vector3 finalPos,
-        Quaternion finalRot,
+        Vector3 beforePos,
+        Vector3 afterPos,
+        Quaternion beforeRot,
+        Quaternion afterRot,
         Vector3 deltaScale,
         bool propTrans,
         bool propRot,
         bool propScale,
+        float falloff,
         bool rigFix)
     {
-        var deltaPos = finalPos - initialPos;
-        var deltaRot = propRot ? SafeNormalize(finalRot * Quaternion.Inverse(initialRot)) : Quaternion.Identity;
-        var targetFrameRot = propRot ? finalRot : initialRot;
-        var pivotPos = propTrans ? finalPos : initialPos;
-
-        Matrix4x4 scaleSpaceMatrix = default;
-        if (propScale)
-        {
-            scaleSpaceMatrix =
-                Matrix4x4.CreateFromQuaternion(Quaternion.Inverse(initialRot)) *
-                Matrix4x4.CreateScale(deltaScale) *
-                Matrix4x4.CreateFromQuaternion(targetFrameRot);
-        }
+        var deltaPos = afterPos - beforePos;
+        var deltaRot = propRot ? SafeNormalize(Quaternion.Multiply(afterRot, Quaternion.Inverse(beforeRot))) : Quaternion.Identity;
+        var hasAttenuation = float.IsFinite(falloff) && falloff >= 0f && falloff < 0.9999f;
 
         _cpPropStack.Clear();
         var rootChildren = _cpChildLists[rootBoneIdx];
-        for (var i = 0; i < rootChildren.Count; i++)
-            _cpPropStack.Push(rootChildren[i]);
+        for (var i = rootChildren.Count - 1; i >= 0; i--)
+            _cpPropStack.Push((rootChildren[i], 1));
 
         while (_cpPropStack.Count > 0)
         {
-            var c = _cpPropStack.Pop();
+            var (c, depth) = _cpPropStack.Pop();
             if (c < 0 || c >= boneCount)
                 continue;
 
-            var childPos = _cpWorkTrans[c];
-            var childRot = _cpWorkRot[c];
-            var childScale = _cpWorkScale[c];
+            var attenuation = hasAttenuation ? Math.Clamp(MathF.Pow(falloff, depth), 0f, 1f) : 1f;
+            if (attenuation <= 0f)
+                continue;
 
-            var offset = childPos - initialPos;
+            TransformPropagatedBoneState(
+                c,
+                beforePos,
+                deltaPos,
+                deltaRot,
+                deltaScale,
+                propTrans,
+                propRot,
+                propScale,
+                attenuation,
+                rigFix);
+
+            var grandChildren = _cpChildLists[c];
+            for (var g = grandChildren.Count - 1; g >= 0; g--)
+                _cpPropStack.Push((grandChildren[g], depth + 1));
+        }
+    }
+
+    private void TransformPropagatedBoneState(
+        int c,
+        Vector3 pivotPos,
+        Vector3 deltaPos,
+        Quaternion deltaRot,
+        Vector3 deltaScale,
+        bool propTrans,
+        bool propRot,
+        bool propScale,
+        float attenuation,
+        bool rigFix)
+    {
+        var childPos = _cpWorkTrans[c];
+        var childRot = _cpWorkRot[c];
+        var childScale = _cpWorkScale[c];
+
+        var effDeltaScale = propScale
+            ? (attenuation < 0.9999f ? Vector3.Lerp(Vector3.One, deltaScale, attenuation) : deltaScale)
+            : Vector3.One;
+        var effDeltaRot = propRot
+            ? (attenuation < 0.9999f ? SafeNormalize(Quaternion.Slerp(Quaternion.Identity, deltaRot, attenuation)) : deltaRot)
+            : Quaternion.Identity;
+
+        // Match Customize+ ModelBone.PropagateChildren: transform offset & 3x3 basis directly in Model Space (no parent bind-pose rotation swap).
+        var offset = childPos - pivotPos;
+        if (propScale)
+            offset = new Vector3(offset.X * effDeltaScale.X, offset.Y * effDeltaScale.Y, offset.Z * effDeltaScale.Z);
+        if (propRot)
+            offset = Vector3.Transform(offset, effDeltaRot);
+
+        childPos = pivotPos + offset;
+        if (propTrans)
+            childPos += deltaPos * attenuation;
+
+        if (propScale || propRot)
+        {
+            var b0 = Vector3.Transform(Vector3.UnitX, childRot) * childScale.X;
+            var b1 = Vector3.Transform(Vector3.UnitY, childRot) * childScale.Y;
+            var b2 = Vector3.Transform(Vector3.UnitZ, childRot) * childScale.Z;
+
             if (propScale)
             {
-                childPos = pivotPos + Vector3.Transform(offset, scaleSpaceMatrix);
-                var childMat = Matrix4x4.CreateScale(childScale) * Matrix4x4.CreateFromQuaternion(childRot) * scaleSpaceMatrix;
-                if (Matrix4x4.Decompose(childMat, out var decScale, out var decRot, out _) &&
-                    IsFinite(decScale) &&
-                    decScale.X > 1e-4f && decScale.Y > 1e-4f && decScale.Z > 1e-4f)
+                b0 = new Vector3(b0.X * effDeltaScale.X, b0.Y * effDeltaScale.Y, b0.Z * effDeltaScale.Z);
+                b1 = new Vector3(b1.X * effDeltaScale.X, b1.Y * effDeltaScale.Y, b1.Z * effDeltaScale.Z);
+                b2 = new Vector3(b2.X * effDeltaScale.X, b2.Y * effDeltaScale.Y, b2.Z * effDeltaScale.Z);
+            }
+
+            if (propRot)
+            {
+                b0 = Vector3.Transform(b0, effDeltaRot);
+                b1 = Vector3.Transform(b1, effDeltaRot);
+                b2 = Vector3.Transform(b2, effDeltaRot);
+            }
+
+            var sx = b0.Length();
+            var sy = b1.Length();
+            var sz = b2.Length();
+
+            if (float.IsFinite(sx) && float.IsFinite(sy) && float.IsFinite(sz) &&
+                sx > 1e-5f && sy > 1e-5f && sz > 1e-5f)
+            {
+                var u0 = b0 / sx;
+                var u2Raw = Vector3.Cross(u0, b1);
+                var negDet = Vector3.Dot(Vector3.Cross(u0, b1), b2) < 0f;
+                if (negDet)
+                    sz = -sz;
+
+                childScale = new Vector3(sx, sy, sz);
+                if (rigFix)
+                    childScale = ClampRigFixScale(childScale);
+
+                if (u2Raw.LengthSquared() > 1e-8f)
                 {
-                    childScale = rigFix ? ClampRigFixScale(decScale) : decScale;
-                    if (propRot)
-                        childRot = SafeNormalize(decRot);
+                    var u2 = Vector3.Normalize(u2Raw);
+                    var u1 = Vector3.Cross(u2, u0);
+                    var rotMat = new Matrix4x4(
+                        u0.X, u0.Y, u0.Z, 0f,
+                        u1.X, u1.Y, u1.Z, 0f,
+                        u2.X, u2.Y, u2.Z, 0f,
+                        0f, 0f, 0f, 1f);
+                    var nextRot = SafeNormalize(Quaternion.CreateFromRotationMatrix(rotMat));
+                    if (Quaternion.Dot(nextRot, childRot) < 0f)
+                        nextRot = -nextRot;
+                    childRot = nextRot;
                 }
-                else
+                else if (propRot)
                 {
-                    childScale = new Vector3(
-                        childScale.X * deltaScale.X,
-                        childScale.Y * deltaScale.Y,
-                        childScale.Z * deltaScale.Z);
-                    if (rigFix)
-                        childScale = ClampRigFixScale(childScale);
-                    if (propRot)
-                        childRot = SafeNormalize(deltaRot * childRot);
+                    childRot = SafeNormalize(Quaternion.Multiply(effDeltaRot, childRot));
                 }
             }
             else if (propRot)
             {
-                childPos = pivotPos + Vector3.Transform(offset, deltaRot);
-                childRot = SafeNormalize(deltaRot * childRot);
+                childRot = SafeNormalize(Quaternion.Multiply(effDeltaRot, childRot));
             }
-            else if (propTrans)
-            {
-                childPos += deltaPos;
-            }
-
-            _cpWorkTrans[c] = childPos;
-            _cpWorkRot[c] = childRot;
-            _cpWorkScale[c] = childScale;
-            _cpDirty[c] = true;
-
-            var grandChildren = _cpChildLists[c];
-            for (var g = 0; g < grandChildren.Count; g++)
-                _cpPropStack.Push(grandChildren[g]);
         }
+
+        _cpWorkTrans[c] = childPos;
+        _cpWorkRot[c] = childRot;
+        _cpWorkScale[c] = childScale;
+        _cpDirty[c] = true;
     }
 
     private static void RestoreModelPoseIfWritten(hkaPose* pose, int boneIdx, in LastWrittenBoneState prev)
@@ -1110,6 +1396,20 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             charaBase->DrawObject.Object.Scale.X = prev.BaseScale.X;
             charaBase->DrawObject.Object.Scale.Y = prev.BaseScale.Y;
             charaBase->DrawObject.Object.Scale.Z = prev.BaseScale.Z;
+        }
+    }
+
+    private static void RestoreDrawObjectPositionIfWritten(CharacterBase* charaBase, in LastWrittenDrawPositionState prev)
+    {
+        var cur = new Vector3(
+            charaBase->DrawObject.Object.Position.X,
+            charaBase->DrawObject.Object.Position.Y,
+            charaBase->DrawObject.Object.Position.Z);
+        if (Vector3.DistanceSquared(cur, prev.WrittenPos) < 1e-5f)
+        {
+            charaBase->DrawObject.Object.Position.X = prev.BasePos.X;
+            charaBase->DrawObject.Object.Position.Y = prev.BasePos.Y;
+            charaBase->DrawObject.Object.Position.Z = prev.BasePos.Z;
         }
     }
 

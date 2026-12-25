@@ -22,6 +22,11 @@ public sealed record CustomizePlusOwnSettings(
     bool ApplyToNpcsInCutscenes,
     bool ApplyToLocalPlayer,
     bool ApplyToOtherPlayers,
+    bool ApplyInCharacterWindow,
+    bool ApplyInTryOn,
+    bool ApplyInCards,
+    bool ApplyInInspect,
+    bool ApplyInLobby,
     Guid DefaultProfileId,
     Guid DefaultLocalPlayerProfileId);
 
@@ -48,14 +53,26 @@ public sealed class CustomizePlusIpc : IDisposable
     private readonly Dictionary<ushort, (long Tick, CustomizePlusReportedProfile Summary)> _reportedCache = [];
     private readonly Dictionary<Guid, (string Name, int BoneCount)> _profileMetaCache = [];
     private readonly Dictionary<Guid, string> _profileJsonCache = [];
+    private readonly Dictionary<Guid, string> _rawIpcJsonCache = [];
+    private readonly Dictionary<Guid, long> _enrichedDiskVersionById = [];
     private readonly Dictionary<Guid, string> _profileHashById = [];
     private readonly Dictionary<Guid, long> _profileRevisionById = [];
+    private readonly Dictionary<Guid, JObject> _diskTemplatesCache = [];
+    private readonly Dictionary<Guid, string> _diskFlattenedProfileJsonCache = [];
+    private readonly Dictionary<Guid, JObject> _diskForkProfilePropsCache = [];
+    private readonly Dictionary<Guid, Dictionary<string, JObject>> _diskForkBonePropsCache = [];
+    private readonly List<CustomizePlusSavedProfileInfo> _diskSavedProfilesCache = [];
     private List<CustomizePlusSavedProfileInfo> _savedProfilesCache = [];
     private string _listSnapshotSignature = string.Empty;
     private long _lastProfileListFetchTick;
     private long _lastLiveSyncTick;
+    private long _diskCacheVersion = 1;
+    private long _loadedDiskCacheVersion;
 
-    private CustomizePlusOwnSettings _ownSettings = new(true, true, true, true, true, Guid.Empty, Guid.Empty);
+    private CustomizePlusOwnSettings _ownSettings = new(
+        true, true, true, true, true,
+        true, true, true, true, true,
+        Guid.Empty, Guid.Empty);
     private DateTime _lastOwnConfigWriteUtc = DateTime.MinValue;
     private long _lastOwnConfigCheckTick;
 
@@ -138,10 +155,10 @@ public sealed class CustomizePlusIpc : IDisposable
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.CreationTime,
             };
-            watcher.Changed += (_, _) => _diskChangedPending = true;
-            watcher.Created += (_, _) => _diskChangedPending = true;
-            watcher.Deleted += (_, _) => _diskChangedPending = true;
-            watcher.Renamed += (_, _) => _diskChangedPending = true;
+            watcher.Changed += OnDiskProfileFilesChanged;
+            watcher.Created += OnDiskProfileFilesChanged;
+            watcher.Deleted += OnDiskProfileFilesChanged;
+            watcher.Renamed += OnDiskProfileFilesChanged;
             watcher.EnableRaisingEvents = true;
             _profilesWatcher = watcher;
         }
@@ -151,12 +168,21 @@ public sealed class CustomizePlusIpc : IDisposable
         }
     }
 
+    private void OnDiskProfileFilesChanged(object sender, FileSystemEventArgs e)
+    {
+        Interlocked.Increment(ref _diskCacheVersion);
+        _diskChangedPending = true;
+    }
+
     public void RefreshAvailability()
     {
         _reportedCache.Clear();
         _profileMetaCache.Clear();
         _profileJsonCache.Clear();
+        _rawIpcJsonCache.Clear();
+        _enrichedDiskVersionById.Clear();
         _lastProfileListFetchTick = 0;
+        Interlocked.Increment(ref _diskCacheVersion);
 
         TrySubscribeEvents();
         TryEnsureProfilesWatcher();
@@ -207,8 +233,8 @@ public sealed class CustomizePlusIpc : IDisposable
         if (!_config.EnableCustomizePlusLiveSync && !eventTriggered)
             return false;
 
-        // Avoid heavy IPC calls on every frame; debounce events to 250ms and background polls to 2500ms
-        var minIntervalMs = eventTriggered ? 250 : 2500;
+        // Avoid heavy IPC calls on every frame; debounce events to 250ms and background polls to 1500ms
+        var minIntervalMs = eventTriggered ? 250 : 1500;
         if (now - _lastLiveSyncTick < minIntervalMs)
             return false;
 
@@ -387,13 +413,29 @@ public sealed class CustomizePlusIpc : IDisposable
 
     private string? FetchProfileJsonRaw(Guid uniqueId)
     {
+        var diskVer = EnsureDiskCachesLoaded();
+
         if (_config.EnableCustomizePlusIntegration && IsAvailable)
         {
             try
             {
                 var (code, json) = _getProfileByUniqueId.InvokeFunc(uniqueId);
                 if (code == 0 && !string.IsNullOrWhiteSpace(json))
-                    return json;
+                {
+                    if (_rawIpcJsonCache.TryGetValue(uniqueId, out var prevRawIpc) &&
+                        string.Equals(prevRawIpc, json, StringComparison.Ordinal) &&
+                        _enrichedDiskVersionById.TryGetValue(uniqueId, out var prevDiskVer) &&
+                        prevDiskVer == diskVer &&
+                        _profileJsonCache.TryGetValue(uniqueId, out var cachedFinal))
+                    {
+                        return cachedFinal;
+                    }
+
+                    var enriched = EnrichIpcJsonWithDiskForkExtensions(uniqueId, json);
+                    _rawIpcJsonCache[uniqueId] = json;
+                    _enrichedDiskVersionById[uniqueId] = diskVer;
+                    return enriched;
+                }
             }
             catch (Exception ex)
             {
@@ -514,25 +556,35 @@ public sealed class CustomizePlusIpc : IDisposable
 
         try
         {
-            var (code, json) = _getProfileByUniqueId.InvokeFunc(uniqueId);
-            if (code == 0 && !string.IsNullOrWhiteSpace(json))
+            string? json = null;
+            if (!forceRefresh && _profileJsonCache.TryGetValue(uniqueId, out var cachedJson) && !string.IsNullOrWhiteSpace(cachedJson))
             {
-                _profileJsonCache[uniqueId] = json;
-                var hash = ComputeStableHash(json);
-                if (!_profileHashById.TryGetValue(uniqueId, out var prevHash) || !string.Equals(prevHash, hash, StringComparison.Ordinal))
-                {
-                    _profileHashById[uniqueId] = hash;
-                    _profileRevisionById[uniqueId] = (_profileRevisionById.TryGetValue(uniqueId, out var cur) ? cur : 0L) + 1L;
-                }
-                (name, boneCount) = ParseMetaFromJson(uniqueId, json);
+                json = cachedJson;
             }
+            else
+            {
+                json = FetchProfileJsonRaw(uniqueId);
+                if (!string.IsNullOrWhiteSpace(json))
+                {
+                    _profileJsonCache[uniqueId] = json;
+                    var hash = ComputeStableHash(json);
+                    if (!_profileHashById.TryGetValue(uniqueId, out var prevHash) || !string.Equals(prevHash, hash, StringComparison.Ordinal))
+                    {
+                        _profileHashById[uniqueId] = hash;
+                        _profileRevisionById[uniqueId] = (_profileRevisionById.TryGetValue(uniqueId, out var cur) ? cur : 0L) + 1L;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(json))
+                (name, boneCount) = ParseMetaFromJson(uniqueId, json);
         }
         catch
         {
             // Fall back to short GUID if CustomizePlus profile details aren't exposed
         }
 
-        if (_profileMetaCache.Count > 256)
+        if (_profileMetaCache.Count > 1024)
             _profileMetaCache.Clear();
         var meta = (name, boneCount);
         _profileMetaCache[uniqueId] = meta;
@@ -542,7 +594,7 @@ public sealed class CustomizePlusIpc : IDisposable
     private void UpdateMetaFromJson(Guid uniqueId, string json)
     {
         var meta = ParseMetaFromJson(uniqueId, json);
-        if (_profileMetaCache.Count > 256)
+        if (_profileMetaCache.Count > 1024)
             _profileMetaCache.Clear();
         _profileMetaCache[uniqueId] = meta;
     }
@@ -567,64 +619,139 @@ public sealed class CustomizePlusIpc : IDisposable
         return (name, boneCount);
     }
 
-    private List<CustomizePlusSavedProfileInfo> LoadSavedProfilesFromDisk()
+    private long EnsureDiskCachesLoaded()
     {
-        var list = new List<CustomizePlusSavedProfileInfo>();
-        if (string.IsNullOrWhiteSpace(_pluginConfigsDir))
-            return list;
+        var targetVer = Volatile.Read(ref _diskCacheVersion);
+        if (_loadedDiskCacheVersion == targetVer)
+            return targetVer;
 
-        var profilesDir = Path.Combine(_pluginConfigsDir, "CustomizePlus", "profiles");
-        if (!Directory.Exists(profilesDir))
-            return list;
+        _diskTemplatesCache.Clear();
+        _diskFlattenedProfileJsonCache.Clear();
+        _diskForkProfilePropsCache.Clear();
+        _diskForkBonePropsCache.Clear();
+        _diskSavedProfilesCache.Clear();
 
-        var templatesById = LoadDiskTemplatesById();
-
-        try
+        if (!string.IsNullOrWhiteSpace(_pluginConfigsDir))
         {
-            foreach (var file in Directory.EnumerateFiles(profilesDir, "*.json", SearchOption.AllDirectories).Take(400))
+            LoadDiskTemplatesIntoCache();
+
+            var profilesDir = Path.Combine(_pluginConfigsDir, "CustomizePlus", "profiles");
+            if (Directory.Exists(profilesDir))
             {
                 try
                 {
-                    var raw = File.ReadAllText(file);
-                    var obj = JObject.Parse(raw);
-                    if (!Guid.TryParse(obj["UniqueId"]?.ToString(), out var uid) || uid == Guid.Empty)
-                        continue;
-                    var name = obj["Name"]?.ToString()?.Trim();
-                    if (string.IsNullOrWhiteSpace(name))
-                        name = Path.GetFileNameWithoutExtension(file);
-                    var virtualPath = obj["VirtualPath"]?.ToString() ?? string.Empty;
-                    var priority = obj["Priority"]?.Value<int>() ?? 0;
-                    var isEnabled = obj["Enabled"]?.Value<bool>() ?? obj["IsEnabled"]?.Value<bool>() ?? true;
-                    var charTargets = ParseCharacterTargets(obj["Characters"] as JArray);
+                    foreach (var file in Directory.EnumerateFiles(profilesDir, "*.json", SearchOption.AllDirectories).Take(400))
+                    {
+                        try
+                        {
+                            var raw = File.ReadAllText(file);
+                            var obj = JObject.Parse(raw);
+                            if (!Guid.TryParse(obj["UniqueId"]?.ToString(), out var uid) || uid == Guid.Empty)
+                                continue;
 
-                    var flattened = FlattenDiskProfileToIpcJson(obj, templatesById);
-                    var effectiveRaw = flattened ?? raw;
-                    var boneCount = JObject.Parse(effectiveRaw)["Bones"] is JObject bones ? bones.Count : 0;
+                            var name = obj["Name"]?.ToString()?.Trim();
+                            if (string.IsNullOrWhiteSpace(name))
+                                name = Path.GetFileNameWithoutExtension(file);
+                            var virtualPath = obj["VirtualPath"]?.ToString() ?? string.Empty;
+                            var priority = obj["Priority"]?.Value<int>() ?? 0;
+                            var isEnabled = obj["Enabled"]?.Value<bool>() ?? obj["IsEnabled"]?.Value<bool>() ?? true;
+                            var charTargets = ParseCharacterTargets(obj["Characters"] as JArray);
 
-                    _profileJsonCache[uid] = effectiveRaw;
-                    list.Add(new CustomizePlusSavedProfileInfo(
-                        uid,
-                        name,
-                        virtualPath,
-                        priority,
-                        isEnabled,
-                        charTargets.Count,
-                        boneCount,
-                        "Disk",
-                        charTargets));
+                            var flattenedObj = FlattenDiskProfileToObject(obj, _diskTemplatesCache);
+                            var effectiveObj = flattenedObj ?? obj;
+                            var effectiveRaw = flattenedObj is not null
+                                ? flattenedObj.ToString(Newtonsoft.Json.Formatting.None)
+                                : raw;
+                            var boneCount = effectiveObj["Bones"] is JObject bones ? bones.Count : 0;
+
+                            _diskFlattenedProfileJsonCache[uid] = effectiveRaw;
+                            CacheDiskForkExtensions(uid, effectiveObj);
+
+                            _diskSavedProfilesCache.Add(new CustomizePlusSavedProfileInfo(
+                                uid,
+                                name,
+                                virtualPath,
+                                priority,
+                                isEnabled,
+                                charTargets.Count,
+                                boneCount,
+                                "Disk",
+                                charTargets));
+                        }
+                        catch
+                        {
+                            // Skip unreadable disk profile
+                        }
+                    }
                 }
                 catch
                 {
-                    // Skip unreadable disk profile
+                    // Ignore directory errors
                 }
             }
         }
-        catch
+
+        _loadedDiskCacheVersion = targetVer;
+        return targetVer;
+    }
+
+    private void CacheDiskForkExtensions(Guid uid, JObject diskObj)
+    {
+        JObject? topProps = null;
+        foreach (var prop in diskObj.Properties())
         {
-            // Ignore directory errors
+            if (prop.Name is "RigFixes" or "EnableRigFixes" or "ApplyRigFixes" or "BoneConstraints" or "Constraints" or "PropagationFalloff" or "Armature")
+            {
+                topProps ??= new JObject();
+                topProps[prop.Name] = prop.Value.DeepClone();
+            }
         }
 
-        return list;
+        if (topProps is not null)
+            _diskForkProfilePropsCache[uid] = topProps;
+
+        if (diskObj["Bones"] is JObject diskBones)
+        {
+            Dictionary<string, JObject>? boneExtMap = null;
+            foreach (var boneProp in diskBones.Properties())
+            {
+                if (boneProp.Value is not JObject diskBone)
+                    continue;
+
+                JObject? extraProps = null;
+                foreach (var extProp in diskBone.Properties())
+                {
+                    if (extProp.Name is "Translation" or "Rotation" or "Scaling" or "ChildScaling" or "ChildScaleIndependent" or "ChildScalingIndependent" or "PropagateTranslation" or "PropagateRotation" or "PropagateScale" or "PropagateScaling")
+                        continue;
+
+                    extraProps ??= new JObject();
+                    extraProps[extProp.Name] = extProp.Value.DeepClone();
+                }
+
+                if (extraProps is not null)
+                {
+                    boneExtMap ??= new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
+                    boneExtMap[boneProp.Name] = extraProps;
+                }
+            }
+
+            if (boneExtMap is not null)
+                _diskForkBonePropsCache[uid] = boneExtMap;
+        }
+    }
+
+    private List<CustomizePlusSavedProfileInfo> LoadSavedProfilesFromDisk()
+    {
+        EnsureDiskCachesLoaded();
+        foreach (var item in _diskSavedProfilesCache)
+        {
+            if (!_profileJsonCache.ContainsKey(item.UniqueId) &&
+                _diskFlattenedProfileJsonCache.TryGetValue(item.UniqueId, out var raw))
+            {
+                _profileJsonCache[item.UniqueId] = raw;
+            }
+        }
+        return [.. _diskSavedProfilesCache];
     }
 
     private static List<CustomizePlusCharacterTarget> ParseCharacterTargets(JArray? arr)
@@ -639,12 +766,35 @@ public sealed class CustomizePlusIpc : IDisposable
                 continue;
 
             var cName = cObj["Name"]?.ToString()?.Trim() ?? string.Empty;
-            var worldId = cObj["WorldId"]?.Value<ushort>() ?? 0;
-            var charType = cObj["CharacterType"]?.Value<byte>()
-                ?? cObj["ObjectKind"]?.Value<byte>()
+            var worldId = cObj["WorldId"]?.Value<ushort>()
+                ?? cObj["HomeWorld"]?.Value<ushort>()
                 ?? 0;
+
+            byte charType = 0;
+            var typeTok = cObj["CharacterType"] ?? cObj["Type"] ?? cObj["ObjectKind"];
+            if (typeTok is not null)
+            {
+                if (typeTok.Type == JTokenType.Integer)
+                {
+                    charType = typeTok.Value<byte>();
+                }
+                else
+                {
+                    charType = typeTok.ToString().Trim().ToLowerInvariant() switch
+                    {
+                        "player" => 1,
+                        "owned" or "companion" or "mount" or "ornament" => 2,
+                        "special" or "screenactor" => 3,
+                        "npc" or "battlenpc" or "eventnpc" => 4,
+                        "retainer" => 5,
+                        _ => byte.TryParse(typeTok.ToString(), out var parsedType) ? parsedType : (byte)0,
+                    };
+                }
+            }
+
             var subType = cObj["CharacterSubType"]?.Value<ushort>()
                 ?? cObj["DataId"]?.Value<ushort>()
+                ?? cObj["Kind"]?.Value<ushort>()
                 ?? 0;
 
             targets.Add(new CustomizePlusCharacterTarget(cName, worldId, charType, subType));
@@ -653,12 +803,11 @@ public sealed class CustomizePlusIpc : IDisposable
         return targets;
     }
 
-    private Dictionary<Guid, JObject> LoadDiskTemplatesById()
+    private void LoadDiskTemplatesIntoCache()
     {
-        var map = new Dictionary<Guid, JObject>();
         var templatesDir = Path.Combine(_pluginConfigsDir, "CustomizePlus", "templates");
         if (!Directory.Exists(templatesDir))
-            return map;
+            return;
 
         try
         {
@@ -668,18 +817,17 @@ public sealed class CustomizePlusIpc : IDisposable
                 {
                     var obj = JObject.Parse(File.ReadAllText(file));
                     if (Guid.TryParse(obj["UniqueId"]?.ToString(), out var tid) && tid != Guid.Empty)
-                        map[tid] = obj;
+                        _diskTemplatesCache[tid] = obj;
                 }
                 catch { /* ignore */ }
             }
         }
         catch { /* ignore */ }
-        return map;
     }
 
-    private static string? FlattenDiskProfileToIpcJson(JObject profileObj, Dictionary<Guid, JObject> templatesById)
+    private static JObject? FlattenDiskProfileToObject(JObject profileObj, Dictionary<Guid, JObject> templatesById)
     {
-        if (profileObj["Bones"] is JObject)
+        if (profileObj["Bones"] is JObject existingBones && existingBones.Count > 0)
             return null;
 
         if (profileObj["Templates"] is not JArray tplArr)
@@ -717,11 +865,76 @@ public sealed class CustomizePlusIpc : IDisposable
                 continue;
 
             foreach (var prop in tplBones.Properties())
-                mergedBones[prop.Name] = prop.Value.DeepClone();
+            {
+                if (prop.Value is JObject bv)
+                {
+                    var clonedBone = (JObject)bv.DeepClone();
+                    var indepTok = clonedBone["ChildScalingIndependent"] ?? clonedBone["ChildScaleIndependent"];
+                    if (indepTok is not null)
+                        clonedBone["ChildScaleIndependent"] = indepTok.DeepClone();
+                    mergedBones[prop.Name] = clonedBone;
+                }
+                else
+                {
+                    mergedBones[prop.Name] = prop.Value.DeepClone();
+                }
+            }
         }
 
         mergedProfile["Bones"] = mergedBones;
-        return mergedProfile.ToString(Newtonsoft.Json.Formatting.None);
+        return mergedProfile;
+    }
+
+    private string EnrichIpcJsonWithDiskForkExtensions(Guid uniqueId, string ipcJson)
+    {
+        var hasTopProps = _diskForkProfilePropsCache.TryGetValue(uniqueId, out var topProps) && topProps.Count > 0;
+        var hasBoneProps = _diskForkBonePropsCache.TryGetValue(uniqueId, out var boneExtMap) && boneExtMap.Count > 0;
+        if (!hasTopProps && !hasBoneProps)
+            return ipcJson;
+
+        try
+        {
+            var ipcObj = JObject.Parse(ipcJson);
+            var modified = false;
+
+            if (hasTopProps && topProps is not null)
+            {
+                foreach (var prop in topProps.Properties())
+                {
+                    if (ipcObj.GetValue(prop.Name, StringComparison.OrdinalIgnoreCase) is null)
+                    {
+                        ipcObj[prop.Name] = prop.Value.DeepClone();
+                        modified = true;
+                    }
+                }
+            }
+
+            if (hasBoneProps && boneExtMap is not null && ipcObj["Bones"] is JObject ipcBones)
+            {
+                foreach (var ipcBoneProp in ipcBones.Properties())
+                {
+                    if (ipcBoneProp.Value is not JObject ipcBone)
+                        continue;
+                    if (!boneExtMap.TryGetValue(ipcBoneProp.Name, out var extraProps))
+                        continue;
+
+                    foreach (var extProp in extraProps.Properties())
+                    {
+                        if (ipcBone.GetValue(extProp.Name, StringComparison.OrdinalIgnoreCase) is null)
+                        {
+                            ipcBone[extProp.Name] = extProp.Value.DeepClone();
+                            modified = true;
+                        }
+                    }
+                }
+            }
+
+            return modified ? ipcObj.ToString(Newtonsoft.Json.Formatting.None) : ipcJson;
+        }
+        catch
+        {
+            return ipcJson;
+        }
     }
 
     public static string BuildLowPriorityTemporaryProfileJson(string profileJson, int priority = -10000)
@@ -744,7 +957,7 @@ public sealed class CustomizePlusIpc : IDisposable
     public CustomizePlusOwnSettings GetOwnSettings()
     {
         var now = Environment.TickCount64;
-        if (now - _lastOwnConfigCheckTick < 1500)
+        if (!_ipcEventPending && !_diskChangedPending && now - _lastOwnConfigCheckTick < 1000)
             return _ownSettings;
 
         _lastOwnConfigCheckTick = now;
@@ -771,16 +984,28 @@ public sealed class CustomizePlusIpc : IDisposable
                 ?? rootSettings["Enabled"]?.Value<bool>()
                 ?? true;
 
-            var scopeObj = rootSettings["AutomaticProfileApplication"] as JObject
-                ?? rootSettings["ProfileApplicationSettings"] as JObject
-                ?? rootSettings;
-            var applyNpcs = scopeObj["ApplyToNpcs"]?.Value<bool>() ?? true;
-            var applyCutsceneNpcs = scopeObj["ApplyToNpcsInCutscenes"]?.Value<bool>() ?? applyNpcs;
-            var applyLocal = scopeObj["ApplyToLocalPlayer"]?.Value<bool>() ?? true;
-            var applyOther = scopeObj["ApplyToOtherPlayers"]?.Value<bool>() ?? true;
+            var profAppObj = rootSettings["ProfileApplicationSettings"] as JObject;
+            var autoAppObj = rootSettings["AutomaticProfileApplication"] as JObject;
+            bool ReadSettingBool(string key, bool fallback) =>
+                profAppObj?[key]?.Value<bool>()
+                ?? autoAppObj?[key]?.Value<bool>()
+                ?? rootSettings[key]?.Value<bool>()
+                ?? fallback;
 
-            Guid.TryParse(rootSettings["DefaultProfile"]?.ToString(), out var defaultProfileId);
-            Guid.TryParse(rootSettings["DefaultLocalPlayerProfile"]?.ToString(), out var defaultLocalProfileId);
+            var applyNpcs = ReadSettingBool("ApplyToNpcs", true);
+            var applyCutsceneNpcs = ReadSettingBool("ApplyToNpcsInCutscenes", applyNpcs);
+            var applyLocal = ReadSettingBool("ApplyToLocalPlayer", true);
+            var applyOther = ReadSettingBool("ApplyToOtherPlayers", true);
+            var applyCharWin = ReadSettingBool("ApplyInCharacterWindow", true);
+            var applyTryOn = ReadSettingBool("ApplyInTryOn", true);
+            var applyCards = ReadSettingBool("ApplyInCards", true);
+            var applyInspect = ReadSettingBool("ApplyInInspect", true);
+            var applyLobby = ReadSettingBool("ApplyInLobby", true);
+
+            var defaultProfileRaw = (rootSettings["DefaultProfile"] ?? profAppObj?["DefaultProfile"] ?? autoAppObj?["DefaultProfile"])?.ToString();
+            var defaultLocalRaw = (rootSettings["DefaultLocalPlayerProfile"] ?? profAppObj?["DefaultLocalPlayerProfile"] ?? autoAppObj?["DefaultLocalPlayerProfile"])?.ToString();
+            Guid.TryParse(defaultProfileRaw, out var defaultProfileId);
+            Guid.TryParse(defaultLocalRaw, out var defaultLocalProfileId);
 
             _ownSettings = new CustomizePlusOwnSettings(
                 pluginEnabled,
@@ -788,6 +1013,11 @@ public sealed class CustomizePlusIpc : IDisposable
                 applyCutsceneNpcs,
                 applyLocal,
                 applyOther,
+                applyCharWin,
+                applyTryOn,
+                applyCards,
+                applyInspect,
+                applyLobby,
                 defaultProfileId,
                 defaultLocalProfileId);
         }
@@ -799,13 +1029,8 @@ public sealed class CustomizePlusIpc : IDisposable
         return _ownSettings;
     }
 
-    public bool TryFindNativeCustomizePlusProfileForActor(
-        LiveActorClassification actor,
-        ushort worldId,
-        uint baseId,
-        out string matchedProfileName)
+    public bool IsActorAllowedByCustomizePlusSettings(LiveActorClassification actor)
     {
-        matchedProfileName = string.Empty;
         if (!_config.EnableCustomizePlusIntegration)
             return false;
 
@@ -813,26 +1038,70 @@ public sealed class CustomizePlusIpc : IDisposable
         if (!settings.PluginEnabled)
             return false;
 
-        var isCutscene = actor.ObjectIndex is >= 200 and < 244;
-        if (actor.IsLocalPlayer)
+        switch (actor.SpecialScreen)
         {
-            if (!settings.ApplyToLocalPlayer)
-                return false;
-        }
-        else if (actor.IsPlayerCharacter)
-        {
-            if (!settings.ApplyToOtherPlayers)
-                return false;
-        }
-        else
-        {
-            if (!settings.ApplyToNpcs)
-                return false;
-            if (isCutscene && !settings.ApplyToNpcsInCutscenes)
-                return false;
+            case SpecialScreenKind.Lobby:
+                if (!settings.ApplyInLobby)
+                    return false;
+                break;
+            case SpecialScreenKind.CharacterWindow:
+                if (!settings.ApplyInCharacterWindow)
+                    return false;
+                break;
+            case SpecialScreenKind.TryOn:
+                if (!settings.ApplyInTryOn)
+                    return false;
+                break;
+            case SpecialScreenKind.Cards:
+                if (!settings.ApplyInCards)
+                    return false;
+                break;
+            case SpecialScreenKind.Inspect:
+                if (!settings.ApplyInInspect)
+                    return false;
+                break;
         }
 
+        if (actor.IsLocalPlayer)
+            return settings.ApplyToLocalPlayer;
+
+        if (actor.IsPlayerCharacter)
+            return settings.ApplyToOtherPlayers;
+
+        if (!settings.ApplyToNpcs)
+            return false;
+
+        var isCutscene = !actor.IsClientObject && actor.ObjectIndex is >= 200 and < 240;
+        if (isCutscene && !settings.ApplyToNpcsInCutscenes)
+            return false;
+
+        return true;
+    }
+
+    public bool TryFindNativeCustomizePlusProfileForActor(
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId,
+        out string matchedProfileName) =>
+        TryFindNativeCustomizePlusProfileForActor(actor, worldId, baseId, out matchedProfileName, out _, rawActorName: null);
+
+    public bool TryFindNativeCustomizePlusProfileForActor(
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId,
+        out string matchedProfileName,
+        out Guid matchedProfileId,
+        string? rawActorName = null)
+    {
+        matchedProfileName = string.Empty;
+        matchedProfileId = Guid.Empty;
+        if (!IsActorAllowedByCustomizePlusSettings(actor))
+            return false;
+
+        var settings = GetOwnSettings();
         var profiles = GetSavedProfiles();
+
+        // Pass 1: Highest-priority enabled explicit named-character targets always win over wildcards/defaults/groups.
         foreach (var prof in profiles)
         {
             if (!prof.IsEnabled || prof.Characters is null || prof.Characters.Count == 0)
@@ -840,21 +1109,23 @@ public sealed class CustomizePlusIpc : IDisposable
 
             foreach (var target in prof.Characters)
             {
-                if (IsCharacterTargetMatch(target, actor, worldId, baseId))
+                if (IsCharacterTargetMatch(target, actor, worldId, baseId, rawActorName, allowWildcards: false))
                 {
                     matchedProfileName = prof.Name;
+                    matchedProfileId = prof.UniqueId;
                     return true;
                 }
             }
         }
 
-        // Check Customize+ default profiles (DefaultLocalPlayerProfile / DefaultProfile)
+        // Pass 2: Customize+ default profiles (DefaultLocalPlayerProfile / DefaultProfile) and wildcard targets.
         if (actor.IsLocalPlayer && settings.DefaultLocalPlayerProfileId != Guid.Empty)
         {
             var defLocal = profiles.FirstOrDefault(p => p.UniqueId == settings.DefaultLocalPlayerProfileId && p.IsEnabled);
             if (defLocal is not null)
             {
                 matchedProfileName = defLocal.Name;
+                matchedProfileId = defLocal.UniqueId;
                 return true;
             }
         }
@@ -865,7 +1136,24 @@ public sealed class CustomizePlusIpc : IDisposable
             if (defProf is not null)
             {
                 matchedProfileName = defProf.Name;
+                matchedProfileId = defProf.UniqueId;
                 return true;
+            }
+        }
+
+        foreach (var prof in profiles)
+        {
+            if (!prof.IsEnabled || prof.Characters is null || prof.Characters.Count == 0)
+                continue;
+
+            foreach (var target in prof.Characters)
+            {
+                if (IsCharacterTargetMatch(target, actor, worldId, baseId, rawActorName, allowWildcards: true))
+                {
+                    matchedProfileName = prof.Name;
+                    matchedProfileId = prof.UniqueId;
+                    return true;
+                }
             }
         }
 
@@ -876,24 +1164,40 @@ public sealed class CustomizePlusIpc : IDisposable
         CustomizePlusCharacterTarget target,
         LiveActorClassification actor,
         ushort worldId,
-        uint baseId)
+        uint baseId,
+        string? rawActorName,
+        bool allowWildcards)
     {
         if (string.IsNullOrWhiteSpace(target.Name))
             return false;
 
-        if (target.Name is "Default" or "*")
-            return false;
+        var cleanTargetName = target.Name.Trim();
+        var atIdx = cleanTargetName.IndexOf('@');
+        if (atIdx > 0)
+            cleanTargetName = cleanTargetName[..atIdx].Trim();
+
+        var isWildcard = cleanTargetName is "Default" or "*" or "(All Players)" or "(All NPCs)";
+        if (isWildcard)
+        {
+            if (!allowWildcards)
+                return false;
+            if (cleanTargetName.Equals("(All Players)", StringComparison.OrdinalIgnoreCase) && !actor.IsPlayerCharacter)
+                return false;
+            if (cleanTargetName.Equals("(All NPCs)", StringComparison.OrdinalIgnoreCase) && !actor.IsNpc)
+                return false;
+        }
 
         // Customize+ GetList() exposes Penumbra's IdentifierType in CharacterType:
-        // 1 = Player, 2 = Owned (Minion/Mount/Ornament), 4 = Npc (BattleNpc/EventNpc), 5 = Retainer
-        if (target.ObjectKind != 0)
+        // 1 = Player, 2 = Owned (Minion/Mount/Ornament), 3 = Special (UI/ScreenActor), 4 = Npc (BattleNpc/EventNpc/Cutscene), 5 = Retainer
+        if (target.ObjectKind is not 0 and not 255)
         {
             var kindMatched = target.ObjectKind switch
             {
                 1 => actor.IsPlayerCharacter,
-                2 => actor.ObjectKind is ObjectKind.Companion or ObjectKind.Mount or ObjectKind.FollowMount or ObjectKind.Ornament
-                     || (target.DataId != 0 && actor.ObjectKind == ObjectKind.BattleNpc),
-                4 => actor.ObjectKind is ObjectKind.BattleNpc or ObjectKind.EventNpc,
+                2 => actor.IsMinion || actor.IsMount || actor.IsFashionAccessory
+                     || actor.ObjectKind == ObjectKind.BattleNpc,
+                3 => actor.SpecialScreen != SpecialScreenKind.None || actor.IsUntargetable || actor.IsPlayerCharacter,
+                4 => actor.IsNpc || actor.ObjectKind is ObjectKind.BattleNpc or ObjectKind.EventNpc or ObjectKind.Cutscene,
                 5 => actor.ObjectKind == ObjectKind.Retainer,
                 _ => target.ObjectKind == (byte)actor.ObjectKind,
             };
@@ -902,62 +1206,41 @@ public sealed class CustomizePlusIpc : IDisposable
                 return false;
         }
 
-        if (target.DataId != 0 && baseId != 0 && target.DataId != baseId)
-            return false;
+        // CharacterSubType from IPC carries ObjectKind byte (e.g. BattleNpc=2, EventNpc=3) or ushort.MaxValue (Any),
+        // whereas disk JSON may carry a specific numeric DataId (> 20). Match accordingly without falsely rejecting named NPCs.
+        if (target.DataId != 0 && target.DataId != ushort.MaxValue)
+        {
+            var actorKindByte = (ushort)(byte)actor.ObjectKind;
+            var subMatchesKind = target.DataId == actorKindByte ||
+                                 (actor.ObjectKind == ObjectKind.Cutscene && target.DataId is (ushort)ObjectKind.EventNpc or (ushort)ObjectKind.BattleNpc);
+            var subMatchesBaseId = baseId != 0 && target.DataId == baseId;
+            if (target.DataId <= 20)
+            {
+                if (!subMatchesKind && !subMatchesBaseId)
+                    return false;
+            }
+            else if (baseId != 0 && !subMatchesBaseId)
+            {
+                return false;
+            }
+        }
 
         // Customize+ uses WorldId == ushort.MaxValue (65535) for "Any World"
         if (target.WorldId != 0 && target.WorldId != ushort.MaxValue && worldId != 0 && target.WorldId != worldId)
             return false;
 
-        return string.Equals(target.Name, actor.Name, StringComparison.OrdinalIgnoreCase);
+        if (isWildcard)
+            return true;
+
+        return string.Equals(cleanTargetName, actor.Name, StringComparison.OrdinalIgnoreCase) ||
+               (!string.IsNullOrWhiteSpace(rawActorName) &&
+                string.Equals(cleanTargetName, rawActorName.Trim(), StringComparison.OrdinalIgnoreCase));
     }
 
     private string? TryFindDiskProfileJson(Guid uniqueId)
     {
-        if (string.IsNullOrWhiteSpace(_pluginConfigsDir))
-            return null;
-
-        var profilesDir = Path.Combine(_pluginConfigsDir, "CustomizePlus", "profiles");
-        if (!Directory.Exists(profilesDir))
-            return null;
-
-        var templatesById = LoadDiskTemplatesById();
-
-        var directFile = Path.Combine(profilesDir, $"{uniqueId}.json");
-        if (File.Exists(directFile))
-        {
-            try
-            {
-                var raw = File.ReadAllText(directFile);
-                var obj = JObject.Parse(raw);
-                return FlattenDiskProfileToIpcJson(obj, templatesById) ?? raw;
-            }
-            catch { /* fall through */ }
-        }
-
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(profilesDir, "*.json", SearchOption.AllDirectories).Take(400))
-            {
-                try
-                {
-                    var raw = File.ReadAllText(file);
-                    var obj = JObject.Parse(raw);
-                    if (Guid.TryParse(obj["UniqueId"]?.ToString(), out var parsed) && parsed == uniqueId)
-                        return FlattenDiskProfileToIpcJson(obj, templatesById) ?? raw;
-                }
-                catch
-                {
-                    // Ignore malformed json
-                }
-            }
-        }
-        catch
-        {
-            // Ignore IO errors
-        }
-
-        return null;
+        EnsureDiskCachesLoaded();
+        return _diskFlattenedProfileJsonCache.TryGetValue(uniqueId, out var json) ? json : null;
     }
 
     private static string ComputeStableHash(string text)
@@ -971,6 +1254,9 @@ public sealed class CustomizePlusIpc : IDisposable
         _lastProfileListFetchTick = 0;
         _profileMetaCache.Clear();
         _profileJsonCache.Clear();
+        _rawIpcJsonCache.Clear();
+        _enrichedDiskVersionById.Clear();
+        Interlocked.Increment(ref _diskCacheVersion);
         _ipcEventPending = true;
     }
 
@@ -993,8 +1279,15 @@ public sealed class CustomizePlusIpc : IDisposable
         _reportedCache.Clear();
         _profileMetaCache.Clear();
         _profileJsonCache.Clear();
+        _rawIpcJsonCache.Clear();
+        _enrichedDiskVersionById.Clear();
         _profileHashById.Clear();
         _profileRevisionById.Clear();
+        _diskTemplatesCache.Clear();
+        _diskFlattenedProfileJsonCache.Clear();
+        _diskForkProfilePropsCache.Clear();
+        _diskForkBonePropsCache.Clear();
+        _diskSavedProfilesCache.Clear();
         _savedProfilesCache.Clear();
     }
 }

@@ -85,7 +85,13 @@ public sealed partial class MainWindow : Window, IDisposable
     private string _glamourDesignData = string.Empty;
     private string _glamourSourceDesignId = string.Empty;
     private string _glamourSourceDesignPath = string.Empty;
-    private bool _glamourAutoApply = true;
+        private bool _glamourAutoApply = true;
+    private bool _glamourApplyEventNpcs = true;
+    private bool _glamourApplyBattleNpcs = true;
+    private bool _glamourApplyCutsceneActors = true;
+    private bool _glamourApplyPlayers = true;
+    private int _glamourFormScopeIdx = 0;
+    private static readonly string[] GlamourerFormScopeLabels = ["All Forms", "Humanoid Only", "Non-Humanoid Only"];
     private bool _glamourApplyEquip = true;
     private bool _glamourApplyCust = true;
     private bool _glamourTranslateNativeMotions = true;
@@ -743,6 +749,51 @@ public sealed partial class MainWindow : Window, IDisposable
         => (profile.ModelId > 0 && profile.ModelId == modelId) ||
            (!string.IsNullOrWhiteSpace(profile.ActorNamePattern) &&
             actorName.Contains(profile.ActorNamePattern, StringComparison.OrdinalIgnoreCase));
+
+    private bool IsLiveObjectAllowedByGlamourerScope(IGameObject obj, uint modelCharaId, GlamourerNpcProfile profile)
+    {
+        if (obj.ObjectIndex >= 200 && !profile.ApplyToCutsceneActors)
+            return false;
+
+        switch (obj.ObjectKind)
+        {
+            case ObjectKind.EventNpc:
+            case ObjectKind.Retainer:
+                if (!profile.ApplyToEventNpcs)
+                    return false;
+                break;
+            case ObjectKind.BattleNpc:
+                if (!profile.ApplyToBattleNpcs)
+                    return false;
+                break;
+            case ObjectKind.Pc:
+                if (!profile.ApplyToPlayers)
+                    return false;
+                break;
+            case ObjectKind.Cutscene:
+                if (!profile.ApplyToCutsceneActors)
+                    return false;
+                break;
+        }
+
+        if (profile.FormScope != GlamourerFormScope.AllForms)
+        {
+            var isHumanoid = true;
+            if (modelCharaId > 0)
+            {
+                var mcSheet = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.ModelChara>();
+                if (mcSheet is not null && mcSheet.TryGetRow(modelCharaId, out var row))
+                    isHumanoid = row.Type is 1 or 2;
+            }
+
+            if (profile.FormScope == GlamourerFormScope.HumanoidOnly && !isHumanoid)
+                return false;
+            if (profile.FormScope == GlamourerFormScope.NonHumanoidOnly && isHumanoid)
+                return false;
+        }
+
+        return true;
+    }
 
     private static bool IsDemiHumanOrNonHumanContext(InspectionContext ctx)
         => ctx.DemihumanEntry is not null

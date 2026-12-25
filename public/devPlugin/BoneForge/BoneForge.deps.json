@@ -6,126 +6,126 @@
   "compilationOptions": {},
   "targets": {
     ".NETCoreApp,Version=v10.0": {
-      "BoneForge/1.1.9.4": {
+      "BoneForge/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Api": "1.1.9.4",
-          "BoneForge.Externals": "1.1.9.4",
-          "BoneForge.GameData": "1.1.9.4",
-          "BoneForge.Models": "1.1.9.4",
-          "BoneForge.Runtime": "1.1.9.4",
-          "BoneForge.Windows": "1.1.9.4"
+          "BoneForge.Api": "1.1.9.5",
+          "BoneForge.Externals": "1.1.9.5",
+          "BoneForge.GameData": "1.1.9.5",
+          "BoneForge.Models": "1.1.9.5",
+          "BoneForge.Runtime": "1.1.9.5",
+          "BoneForge.Windows": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.dll": {}
         }
       },
-      "BoneForge.Api/1.1.9.4": {
+      "BoneForge.Api/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Externals": "1.1.9.4",
-          "BoneForge.GameData": "1.1.9.4",
-          "BoneForge.Models": "1.1.9.4"
+          "BoneForge.Externals": "1.1.9.5",
+          "BoneForge.GameData": "1.1.9.5",
+          "BoneForge.Models": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.Api.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       },
-      "BoneForge.Externals/1.1.9.4": {
+      "BoneForge.Externals/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Models": "1.1.9.4"
+          "BoneForge.Models": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.Externals.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       },
-      "BoneForge.GameData/1.1.9.4": {
+      "BoneForge.GameData/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Externals": "1.1.9.4",
-          "BoneForge.Models": "1.1.9.4"
+          "BoneForge.Externals": "1.1.9.5",
+          "BoneForge.Models": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.GameData.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       },
-      "BoneForge.Models/1.1.9.4": {
+      "BoneForge.Models/1.1.9.5": {
         "runtime": {
           "BoneForge.Models.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       },
-      "BoneForge.Runtime/1.1.9.4": {
+      "BoneForge.Runtime/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Api": "1.1.9.4",
-          "BoneForge.Externals": "1.1.9.4",
-          "BoneForge.GameData": "1.1.9.4",
-          "BoneForge.Models": "1.1.9.4"
+          "BoneForge.Api": "1.1.9.5",
+          "BoneForge.Externals": "1.1.9.5",
+          "BoneForge.GameData": "1.1.9.5",
+          "BoneForge.Models": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.Runtime.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       },
-      "BoneForge.Windows/1.1.9.4": {
+      "BoneForge.Windows/1.1.9.5": {
         "dependencies": {
-          "BoneForge.Api": "1.1.9.4",
-          "BoneForge.Externals": "1.1.9.4",
-          "BoneForge.GameData": "1.1.9.4",
-          "BoneForge.Models": "1.1.9.4",
-          "BoneForge.Runtime": "1.1.9.4"
+          "BoneForge.Api": "1.1.9.5",
+          "BoneForge.Externals": "1.1.9.5",
+          "BoneForge.GameData": "1.1.9.5",
+          "BoneForge.Models": "1.1.9.5",
+          "BoneForge.Runtime": "1.1.9.5"
         },
         "runtime": {
           "BoneForge.Windows.dll": {
-            "assemblyVersion": "1.1.9.4",
-            "fileVersion": "1.1.9.4"
+            "assemblyVersion": "1.1.9.5",
+            "fileVersion": "1.1.9.5"
           }
         }
       }
     }
   },
   "libraries": {
-    "BoneForge/1.1.9.4": {
+    "BoneForge/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.Api/1.1.9.4": {
+    "BoneForge.Api/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.Externals/1.1.9.4": {
+    "BoneForge.Externals/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.GameData/1.1.9.4": {
+    "BoneForge.GameData/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.Models/1.1.9.4": {
+    "BoneForge.Models/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.Runtime/1.1.9.4": {
+    "BoneForge.Runtime/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
     },
-    "BoneForge.Windows/1.1.9.4": {
+    "BoneForge.Windows/1.1.9.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""

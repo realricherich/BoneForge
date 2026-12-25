@@ -27,6 +27,11 @@ public sealed partial class MainWindow
             ImGui.SameLine(0, 10f);
             ImGui.TextColored(new Vector4(0.95f, 0.62f, 0.34f, 1f), "(Injection disabled in Settings)");
         }
+        else if (_customizePlusRuntime.IsTemporarilyUnloaded)
+        {
+            ImGui.SameLine(0, 10f);
+            ImGui.TextColored(new Vector4(0.95f, 0.78f, 0.34f, 1f), "(Temporarily unloaded — click Apply Now)");
+        }
 
         ImGui.SameLine(0, 12f);
         if (ImGui.SmallButton("Apply Now##cp_apply_now"))
@@ -37,13 +42,18 @@ public sealed partial class MainWindow
         ImGui.SameLine(0, 6f);
         if (ImGui.SmallButton("Revert All##cp_revert_all"))
         {
-            var reverted = _customizePlusRuntime.RevertAllTemporaryProfiles();
-            _statusMessage = $"Reverted {reverted} temporary Customize+ injection(s).";
+            var reverted = _customizePlusRuntime.TemporarilyUnloadAllProfiles();
+            _statusMessage = reverted > 0
+                ? $"Temporarily unloaded {reverted} active Customize+ profile injection(s). Click Apply Now to re-apply."
+                : "Temporarily unloaded all Customize+ profile injections. Click Apply Now to re-apply.";
         }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Temporarily unloads all Customize+ profile injections without clearing your group assignments.\nClick Apply Now to re-apply them.");
 
         var incognito = _config.CustomizePlusIncognitoMode;
+        var pushedIncognitoStyle = incognito;
         ImGui.SameLine(0, 6f);
-        if (incognito)
+        if (pushedIncognitoStyle)
         {
             ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.32f, 0.24f, 0.56f, 0.95f));
             ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.40f, 0.30f, 0.68f, 1.0f));
@@ -58,28 +68,58 @@ public sealed partial class MainWindow
                 ? "Enabled Customize+ Incognito Mode (renaming profiles to their short IDs)."
                 : "Disabled Customize+ Incognito Mode.";
         }
-        if (incognito)
+        if (pushedIncognitoStyle)
             ImGui.PopStyleColor(3);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Renames Customize+ profiles to their short IDs across this tab.");
 
         var (profileDisplayLookup, profileAssignedGroupsLookup) = BuildCustomizePlusProfileDisplayLookups(profiles, incognito);
 
-        // Live target resolution preview bar (using original pre-Glamourer gender/race & respecting Customize+'s own active profiles)
+        // Live target resolution preview bar (using original pre-Glamourer gender/race when enabled & respecting Customize+'s own active profiles)
         if (liveObj is not null)
         {
-            var classified = RaceGenderCatalog.ClassifyLiveActor(liveObj, _dataManager, preferOriginalAppearance: true);
+            IGameObject? cutsceneParent = null;
+            if (liveObj.ObjectIndex >= 200)
+            {
+                var pIdx = _penumbraGlamourerIpc.GetCutsceneParentIndex(liveObj.ObjectIndex);
+                if (pIdx >= 0 && pIdx < _objectTable.Length && pIdx != liveObj.ObjectIndex)
+                    cutsceneParent = _objectTable[pIdx];
+            }
+
+            var classified = RaceGenderCatalog.ClassifyLiveActor(
+                liveObj,
+                _dataManager,
+                preferOriginalAppearance: _config.CustomizePlusPreserveOriginalGender,
+                cutsceneParentObj: cutsceneParent);
             var yieldedNativeName = _customizePlusRuntime.GetYieldedCustomizePlusProfileName(liveObj, classified);
             var targetLabel = incognito && classified.IsPlayerCharacter ? "Incognito" : classified.Name;
 
-            if (!string.IsNullOrWhiteSpace(yieldedNativeName))
+            if (_cplusIpc.IsAvailable && !_cplusIpc.GetOwnSettings().PluginEnabled)
+            {
+                ImGui.TextColored(
+                    new Vector4(0.95f, 0.56f, 0.56f, 1f),
+                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  Disabled  [Customize+ Paused]");
+            }
+            else if (!_cplusIpc.IsActorAllowedByCustomizePlusSettings(classified))
+            {
+                ImGui.TextColored(
+                    new Vector4(0.95f, 0.72f, 0.40f, 1f),
+                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  Skipped  [Customize+ Settings]");
+            }
+            else if (_customizePlusRuntime.IsTemporarilyUnloaded)
+            {
+                ImGui.TextColored(
+                    new Vector4(0.95f, 0.78f, 0.34f, 1f),
+                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  Unloaded  [Temporarily Reverted]");
+            }
+            else if (!string.IsNullOrWhiteSpace(yieldedNativeName))
             {
                 var activeNativeId = incognito ? _cplusIpc.GetActiveProfileId((ushort)liveObj.ObjectIndex) : null;
                 var nativeDisplay = incognito
                     ? (activeNativeId is { } anid && anid != Guid.Empty ? anid.ToString("N")[..8] : "Customize+ Native")
                     : yieldedNativeName;
                 ImGui.TextColored(
-                    new Vector4(0.55f, 0.85f, 1.0f, 1f),
+                    new Vector4(0.55f, 0.85f, 1f, 1f),
                     $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {nativeDisplay}  [Customize+ Priority]");
             }
             else
@@ -356,6 +396,8 @@ public sealed partial class MainWindow
         var io = ImGui.GetIO();
         var drawList = ImGui.GetWindowDrawList();
 
+        var enabledById = profiles.ToDictionary(p => p.UniqueId, p => p.IsEnabled);
+
         for (var i = 0; i < filtered.Count; i++)
         {
             var grp = filtered[i];
@@ -366,6 +408,11 @@ public sealed partial class MainWindow
             var mode = assign?.Mode ?? CustomizePlusAssignmentMode.Unassigned;
             var assignedId = assign?.ProfileId;
             var isPaused = assign?.IsTemporarilyUnassigned == true;
+            var isDisabledInCPlus = !isPaused &&
+                                    mode == CustomizePlusAssignmentMode.Profile &&
+                                    assignedId is { } cpid &&
+                                    enabledById.TryGetValue(cpid, out var cplusEnabled) &&
+                                    !cplusEnabled;
 
             var stashedLabel = assign is not null && isPaused
                 ? (assign.StashedMode == CustomizePlusAssignmentMode.Disable
@@ -379,7 +426,7 @@ public sealed partial class MainWindow
                                 : "Profile")
                 : string.Empty;
 
-            var assignedText = isPaused
+            var assignedBaseText = isPaused
                 ? $"Paused ({stashedLabel})"
                 : mode switch
                 {
@@ -390,6 +437,7 @@ public sealed partial class MainWindow
                     CustomizePlusAssignmentMode.Profile => "(Missing Profile)",
                     _ => "Unassigned",
                 };
+            var assignedText = isDisabledInCPlus ? $"{assignedBaseText} (Paused in C+)" : assignedBaseText;
 
             // Highlight matching tiles in green when selected in the Left Pane
             var isHighlightedMatch =

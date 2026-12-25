@@ -5,9 +5,13 @@ using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using Newtonsoft.Json.Linq;
+using CSClientObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.ClientObjectManager;
 using CSGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using CSGameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
 
 namespace BoneForge.Runtime;
 
@@ -36,6 +40,30 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         IReadOnlyDictionary<string, CustomizePlusBoneTransform> Bones,
         bool ApplyBaseTransforms,
         bool ApplyForkExtensions);
+
+    private sealed class ActorScanCandidate(
+        CSGameObject* csObj,
+        IGameObject? managedObj,
+        ushort objIndex,
+        nint drawObjectPtr,
+        SpecialScreenKind specialScreen,
+        bool isClientObject,
+        bool treatAsLocalPlayer,
+        uint entityId,
+        uint baseId,
+        ushort homeWorldId)
+    {
+        public CSGameObject* CsObj { get; } = csObj;
+        public IGameObject? ManagedObj { get; } = managedObj;
+        public ushort ObjIndex { get; } = objIndex;
+        public nint DrawObjectPtr { get; } = drawObjectPtr;
+        public SpecialScreenKind SpecialScreen { get; } = specialScreen;
+        public bool IsClientObject { get; } = isClientObject;
+        public bool TreatAsLocalPlayer { get; } = treatAsLocalPlayer;
+        public uint EntityId { get; } = entityId;
+        public uint BaseId { get; } = baseId;
+        public ushort HomeWorldId { get; } = homeWorldId;
+    }
 
     private sealed class ActiveObjectInjection
     {
@@ -72,6 +100,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
     private readonly IPluginLog _log;
 
     private readonly Dictionary<ushort, ActiveObjectInjection> _activeByObjectIndex = [];
+    private readonly Dictionary<nint, Guid> _activeClientViewsByDrawObj = [];
     private readonly Dictionary<ushort, CachedActorResolution> _evalCacheByIndex = [];
     private readonly Dictionary<nint, DrawObjectHookEntry> _havokHooksByDrawObj = [];
     private IReadOnlyDictionary<nint, DrawObjectHookEntry> _havokHooksSnapshot =
@@ -81,9 +110,13 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
     private long _lastIpcSyncTick;
     private long _localAssignRev = 1;
     private bool _forceResync = true;
+    private bool _isTemporarilyUnloaded;
+
+    public bool IsTemporarilyUnloaded => _isTemporarilyUnloaded;
 
     public long ConfigSyncRevision { get; private set; }
     public Action<int, nint>? RequestActorRedraw { get; set; }
+    public Func<int, int>? GetCutsceneParentIndex { get; set; }
 
     public CustomizePlusAssignmentRuntime(
         Configuration config,
@@ -137,16 +170,30 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         var ipc = 0;
         var direct = 0;
         var disabled = 0;
+        var accountedDrawObjs = new HashSet<nint>();
         foreach (var s in _activeByObjectIndex.Values)
         {
             if (s.YieldedToNative)
                 continue;
             if (s.Mode == CustomizePlusAssignmentMode.Disable)
+            {
                 disabled++;
+            }
             else if (s.UsesDirectFallback)
+            {
                 direct++;
+                if (s.DrawObjectPtr != nint.Zero)
+                    accountedDrawObjs.Add(s.DrawObjectPtr);
+            }
             else if (s.TempIpcGuid is { } g && g != Guid.Empty)
+            {
                 ipc++;
+            }
+        }
+        foreach (var drawPtr in _activeClientViewsByDrawObj.Keys)
+        {
+            if (accountedDrawObjs.Add(drawPtr))
+                direct++;
         }
         return (ipc, direct, disabled);
     }
@@ -168,15 +215,18 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         }
 
         var homeWorldId = obj is IPlayerCharacter pc ? (ushort)pc.HomeWorld.RowId : (ushort)0;
-        if (_cplusIpc.TryFindNativeCustomizePlusProfileForActor(classified, homeWorldId, obj.BaseId, out var nativeName))
+        if (_cplusIpc.TryFindNativeCustomizePlusProfileForActor(classified, homeWorldId, obj.BaseId, out var nativeName, out _, obj.Name.TextValue))
             return nativeName;
 
         return null;
     }
 
-    public ResolvedCustomizePlusAssignment ResolveAssignmentForActor(LiveActorClassification actor)
+    public ResolvedCustomizePlusAssignment ResolveAssignmentForActor(
+        LiveActorClassification actor,
+        IReadOnlyDictionary<Guid, bool>? enabledProfileById = null)
     {
         var groupMap = BuildGroupAssignmentLookup();
+        var enabledLookup = enabledProfileById ?? BuildEnabledProfileLookup();
 
         // Walk actor's ordered specificity chain:
         // Yourself -> Minions/Mounts/Fashion -> Children/Elderly -> Clan -> Generic Gender -> Others -> Base
@@ -197,6 +247,10 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
             if (assign.Mode == CustomizePlusAssignmentMode.Profile && assign.ProfileId is { } pid && pid != Guid.Empty)
             {
+                // Respect Customize+'s own Enabled/Paused toggle: never force-inject a paused/disabled Customize+ profile.
+                if (enabledLookup.TryGetValue(pid, out var isEnabledInCPlus) && !isEnabledInCPlus)
+                    continue;
+
                 return new ResolvedCustomizePlusAssignment(
                     CustomizePlusAssignmentMode.Profile,
                     pid,
@@ -214,13 +268,48 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             "Unassigned");
     }
 
+    private Dictionary<Guid, bool> BuildEnabledProfileLookup()
+    {
+        var saved = _cplusIpc.GetSavedProfiles();
+        var dict = new Dictionary<Guid, bool>(saved.Count);
+        foreach (var p in saved)
+            dict[p.UniqueId] = p.IsEnabled;
+        return dict;
+    }
+
+    private IGameObject? ResolveCutsceneParentObject(IGameObject obj)
+    {
+        if (obj.ObjectIndex < 200 || GetCutsceneParentIndex is null)
+            return null;
+
+        try
+        {
+            var parentIdx = GetCutsceneParentIndex(obj.ObjectIndex);
+            if (parentIdx >= 0 && parentIdx < _objectTable.Length && parentIdx != obj.ObjectIndex)
+                return _objectTable[parentIdx];
+        }
+        catch
+        {
+            // Ignore IPC failures when Penumbra is unavailable
+        }
+
+        return null;
+    }
+
     public int ForceReapplyAll()
     {
+        _isTemporarilyUnloaded = false;
         RevertAllTemporaryProfiles();
         _localAssignRev++;
         _forceResync = true;
         ProcessFrameworkUpdate();
         return _activeByObjectIndex.Count(kv => !kv.Value.YieldedToNative);
+    }
+
+    public int TemporarilyUnloadAllProfiles()
+    {
+        _isTemporarilyUnloaded = true;
+        return RevertAllTemporaryProfiles(redrawDirectFallbackActors: true);
     }
 
     public int RevertAllTemporaryProfiles(bool redrawDirectFallbackActors = true)
@@ -266,9 +355,16 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         }
 
         _activeByObjectIndex.Clear();
+        _activeClientViewsByDrawObj.Clear();
         _evalCacheByIndex.Clear();
         if (_havokHooksByDrawObj.Count > 0)
         {
+            foreach (var staleDrawPtr in _havokHooksByDrawObj.Keys.ToList())
+            {
+                var d = (DrawObject*)staleDrawPtr;
+                if (d != null && d->GetObjectType() == ObjectType.CharacterBase)
+                    _skeletonService.RevertCustomizePlusPoseOnCharacterBase((CharacterBase*)d);
+            }
             _havokHooksByDrawObj.Clear();
             PublishHavokHooksSnapshot();
         }
@@ -318,7 +414,12 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
     public void ApplyAllDirectFallbackForRender()
     {
         if (!_config.EnableCustomizePlusIntegration || !_config.EnableCustomizePlusGroupInjection)
+        {
+            _skeletonService.RestorePendingDirectFallbackPoses();
             return;
+        }
+
+        _skeletonService.BeginDirectFallbackRenderFrame();
 
         var snapshot = Volatile.Read(ref _havokHooksSnapshot);
         if (snapshot.Count == 0)
@@ -338,9 +439,15 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                     (CharacterBase*)drawObj,
                     hookEntry.Bones,
                     applyBaseTransforms: hookEntry.ApplyBaseTransforms,
-                    applyForkExtensions: hookEntry.ApplyForkExtensions);
+                    applyForkExtensions: hookEntry.ApplyForkExtensions,
+                    recordForPostRenderRestore: true);
             }
         }
+    }
+
+    public void RestoreAllDirectFallbackAfterRender()
+    {
+        _skeletonService.RestorePendingDirectFallbackPoses();
     }
 
     public void OnDrawObjectDestroyed(nint drawObjPtr)
@@ -358,9 +465,11 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
     public void ProcessFrameworkUpdate()
     {
-        if (!_config.EnableCustomizePlusIntegration || !_config.EnableCustomizePlusGroupInjection)
+        if (_isTemporarilyUnloaded ||
+            !_config.EnableCustomizePlusIntegration ||
+            !_config.EnableCustomizePlusGroupInjection)
         {
-            if (_activeByObjectIndex.Count > 0 || _havokHooksByDrawObj.Count > 0)
+            if (_activeByObjectIndex.Count > 0 || _activeClientViewsByDrawObj.Count > 0 || _havokHooksByDrawObj.Count > 0)
                 RevertAllTemporaryProfiles(redrawDirectFallbackActors: true);
             _evalCacheByIndex.Clear();
             return;
@@ -370,6 +479,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         var watchedIds = _activeByObjectIndex.Values
             .Where(s => !s.YieldedToNative && s.TargetProfileId is { } pid && pid != Guid.Empty)
             .Select(s => s.TargetProfileId!.Value)
+            .Concat(_activeClientViewsByDrawObj.Values.Where(id => id != Guid.Empty))
             .Distinct()
             .ToArray();
 
@@ -390,6 +500,16 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         _lastIpcSyncTick = now;
         _forceResync = false;
 
+        // Respect Customize+'s own global PluginEnabled switch so pausing Customize+ itself also pauses BoneForge injections.
+        var ownSettings = _cplusIpc.GetOwnSettings();
+        if (_cplusIpc.IsAvailable && !ownSettings.PluginEnabled)
+        {
+            if (_activeByObjectIndex.Count > 0 || _activeClientViewsByDrawObj.Count > 0 || _havokHooksByDrawObj.Count > 0)
+                RevertAllTemporaryProfiles(redrawDirectFallbackActors: true);
+            _evalCacheByIndex.Clear();
+            return;
+        }
+
         var anyAssignedRule = false;
         for (var i = 0; i < _config.CustomizePlusGroupAssignments.Count; i++)
         {
@@ -400,9 +520,10 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             }
         }
 
-        if (!anyAssignedRule)
+        var enabledLookup = BuildEnabledProfileLookup();
+        if (!anyAssignedRule && enabledLookup.Values.All(v => !v))
         {
-            if (_activeByObjectIndex.Count > 0 || _havokHooksByDrawObj.Count > 0)
+            if (_activeByObjectIndex.Count > 0 || _activeClientViewsByDrawObj.Count > 0 || _havokHooksByDrawObj.Count > 0)
                 RevertAllTemporaryProfiles();
             _evalCacheByIndex.Clear();
             return;
@@ -410,31 +531,32 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
         var seenIndices = new HashSet<ushort>();
         var seenDrawObjs = new HashSet<nint>();
+        var seenClientDrawObjs = new HashSet<nint>();
         var hooksChanged = false;
         var profilesRev = _cplusIpc.ProfilesRevision;
         var localAssignRev = _localAssignRev;
 
-        foreach (var obj in _objectTable)
+        var candidates = CollectLiveActorCandidates();
+        foreach (var cand in candidates)
         {
-            if (obj is null || obj.Address == nint.Zero)
+            var drawObjPtr = cand.DrawObjectPtr;
+            if (drawObjPtr == nint.Zero || cand.CsObj == null)
                 continue;
 
-            var objIndex = (ushort)obj.ObjectIndex;
-            var csObj = (CSGameObject*)obj.Address;
-            var drawObjPtr = csObj != null ? (nint)csObj->DrawObject : nint.Zero;
-            if (drawObjPtr == nint.Zero)
-                continue;
-
-            seenIndices.Add(objIndex);
+            var objIndex = cand.ObjIndex;
+            if (!cand.IsClientObject)
+                seenIndices.Add(objIndex);
 
             LiveActorClassification classified;
             ResolvedCustomizePlusAssignment resolved;
-            if (_evalCacheByIndex.TryGetValue(objIndex, out var cachedEval) &&
+            if (!cand.IsClientObject &&
+                _evalCacheByIndex.TryGetValue(objIndex, out var cachedEval) &&
                 !resyncRequested &&
-                cachedEval.EntityId == obj.EntityId &&
+                cachedEval.EntityId == cand.EntityId &&
                 cachedEval.DrawObjPtr == drawObjPtr &&
                 cachedEval.ProfilesRevision == profilesRev &&
                 cachedEval.LocalAssignRev == localAssignRev &&
+                cachedEval.Classified.SpecialScreen == cand.SpecialScreen &&
                 now - cachedEval.LastEvalTick < 3000)
             {
                 classified = cachedEval.Classified;
@@ -442,40 +564,99 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             }
             else
             {
-                // Classify using original pre-Glamourer gender/race for Customize+ group matching
-                classified = RaceGenderCatalog.ClassifyLiveActor(obj, _dataManager, preferOriginalAppearance: true);
-                resolved = ResolveAssignmentForActor(classified);
-                _evalCacheByIndex[objIndex] = new CachedActorResolution
+                var localPlayerCs = _objectTable.LocalPlayer is { Address: not 0 } lp ? (CSGameObject*)lp.Address : null;
+                var cutsceneParent = !cand.IsClientObject && cand.ManagedObj is not null
+                    ? ResolveCutsceneParentObject(cand.ManagedObj)
+                    : null;
+                classified = RaceGenderCatalog.ClassifyNativeActor(
+                    cand.CsObj,
+                    _dataManager,
+                    preferOriginalAppearance: _config.CustomizePlusPreserveOriginalGender,
+                    specialScreen: cand.SpecialScreen,
+                    isClientObject: cand.IsClientObject,
+                    cutsceneParentCs: cutsceneParent is not null ? (CSGameObject*)cutsceneParent.Address : null,
+                    localPlayerObj: localPlayerCs,
+                    treatAsLocalPlayer: cand.TreatAsLocalPlayer,
+                    nameOverride: cand.ManagedObj?.Name.TextValue);
+                resolved = ResolveAssignmentForActor(classified, enabledLookup);
+
+                if (!cand.IsClientObject)
                 {
-                    EntityId = obj.EntityId,
-                    DrawObjPtr = drawObjPtr,
-                    ProfilesRevision = profilesRev,
-                    LocalAssignRev = localAssignRev,
-                    LastEvalTick = now,
-                    Classified = classified,
-                    Resolved = resolved,
-                };
+                    _evalCacheByIndex[objIndex] = new CachedActorResolution
+                    {
+                        EntityId = cand.EntityId,
+                        DrawObjPtr = drawObjPtr,
+                        ProfilesRevision = profilesRev,
+                        LocalAssignRev = localAssignRev,
+                        LastEvalTick = now,
+                        Classified = classified,
+                        Resolved = resolved,
+                    };
+                }
             }
 
-            if (resolved.Mode == CustomizePlusAssignmentMode.Unassigned)
+            // Strictly follow Customize+'s own global, screen-window, NPC, Cutscene, LocalPlayer, and OtherPlayer toggles.
+            if (!_cplusIpc.IsActorAllowedByCustomizePlusSettings(classified))
             {
-                if (_activeByObjectIndex.ContainsKey(objIndex))
+                if (!cand.IsClientObject && _activeByObjectIndex.ContainsKey(objIndex))
                     hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: false);
+                if (cand.IsClientObject && _activeClientViewsByDrawObj.Remove(drawObjPtr))
+                    hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
                 continue;
             }
 
-            // Follow Customize+'s own settings & never overwrite named/native Customize+ profiles.
-            var homeWorldId = obj is IPlayerCharacter pc ? (ushort)pc.HomeWorld.RowId : (ushort)0;
-            var hasNativeConfigTarget = _cplusIpc.TryFindNativeCustomizePlusProfileForActor(classified, homeWorldId, obj.BaseId, out _);
-            var hasLiveExternalProfile = false;
-            if (_cplusIpc.IsAvailable)
+            var rawActorName = cand.ManagedObj?.Name.TextValue ?? RaceGenderCatalog.ReadGameObjectName(cand.CsObj);
+            var isSpecialOrUiSlot = cand.IsClientObject || cand.SpecialScreen != SpecialScreenKind.None || objIndex >= 240;
+            var hasNativeConfigTarget = _cplusIpc.TryFindNativeCustomizePlusProfileForActor(
+                classified,
+                cand.HomeWorldId,
+                cand.BaseId,
+                out _,
+                out var nativeProfileId,
+                rawActorName);
+
+            var cplusCheckIdx = !cand.IsClientObject
+                ? objIndex
+                : (classified.SpecialScreen switch
+                {
+                    SpecialScreenKind.CharacterWindow => (ushort)240,
+                    SpecialScreenKind.Inspect => (ushort)241,
+                    SpecialScreenKind.TryOn => (ushort)242,
+                    SpecialScreenKind.Cards => (ushort)244,
+                    _ => ushort.MaxValue,
+                });
+
+            var activeCode = -1;
+            Guid? activeGuid = null;
+            if (_cplusIpc.IsAvailable && cplusCheckIdx < 260)
             {
-                var (codeNow, idNow) = _cplusIpc.GetActiveProfileIdWithCode(objIndex);
-                if (codeNow == 0 && idNow is { } activeGuid && activeGuid != Guid.Empty && !_ownedTempProfileGuids.Contains(activeGuid))
-                    hasLiveExternalProfile = true;
+                (activeCode, activeGuid) = _cplusIpc.GetActiveProfileIdWithCode(cplusCheckIdx);
+                if (cand.IsClientObject &&
+                    activeCode != 0 &&
+                    classified.IsLocalPlayer &&
+                    cand.SpecialScreen is SpecialScreenKind.CharacterWindow or SpecialScreenKind.TryOn or SpecialScreenKind.Cards)
+                {
+                    var (lpCode, lpGuid) = _cplusIpc.GetActiveProfileIdWithCode(0);
+                    if (lpCode == 0 && lpGuid is { } lg && lg != Guid.Empty && !_ownedTempProfileGuids.Contains(lg))
+                    {
+                        activeCode = lpCode;
+                        activeGuid = lpGuid;
+                    }
+                }
             }
 
-            if (hasNativeConfigTarget || hasLiveExternalProfile)
+            var hasLiveExternalProfile = activeCode == 0 &&
+                                         activeGuid is { } ag &&
+                                         ag != Guid.Empty &&
+                                         !_ownedTempProfileGuids.Contains(ag);
+
+            // Strictly one winning profile per actor: whenever base Customize+ has an active or matching native profile
+            // and did not reject the actor as Invalid (activeCode == 1), yield completely so only that one profile applies.
+            var cplusCanApplyNative = (hasLiveExternalProfile || hasNativeConfigTarget) &&
+                                      activeCode != 1 &&
+                                      (classified.SpecialScreen != SpecialScreenKind.Lobby || hasLiveExternalProfile);
+
+            if (!cand.IsClientObject && !isSpecialOrUiSlot && cplusCanApplyNative)
             {
                 if (!_activeByObjectIndex.TryGetValue(objIndex, out var prevState) || !prevState.YieldedToNative)
                 {
@@ -483,7 +664,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                     _activeByObjectIndex[objIndex] = new ActiveObjectInjection
                     {
                         ObjectIndex = objIndex,
-                        EntityId = obj.EntityId,
+                        EntityId = cand.EntityId,
                         DrawObjectPtr = drawObjPtr,
                         Mode = resolved.Mode,
                         ResolutionLabel = "Native C+ Profile",
@@ -491,44 +672,156 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                         LastIpcVerifyTick = now,
                     };
                 }
+                else
+                {
+                    if (prevState.EntityId != cand.EntityId || prevState.DrawObjectPtr != drawObjPtr)
+                    {
+                        if (prevState.DrawObjectPtr != nint.Zero && prevState.DrawObjectPtr != drawObjPtr)
+                            hooksChanged |= RemoveDirectHookAndRevert(prevState.DrawObjectPtr);
+                        prevState.EntityId = cand.EntityId;
+                        prevState.DrawObjectPtr = drawObjPtr;
+                    }
+                    if (_havokHooksByDrawObj.ContainsKey(drawObjPtr))
+                        hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
+                }
                 continue;
             }
 
-            if (resolved.Mode == CustomizePlusAssignmentMode.Disable)
+            var uiHandledNativelyByCPlus = hasLiveExternalProfile ||
+                                           (hasNativeConfigTarget &&
+                                            activeCode != 1 &&
+                                            _cplusIpc.IsAvailable &&
+                                            classified.SpecialScreen != SpecialScreenKind.Lobby);
+            if (isSpecialOrUiSlot && uiHandledNativelyByCPlus)
             {
-                if (_activeByObjectIndex.TryGetValue(objIndex, out var prevDis) &&
-                    !prevDis.YieldedToNative &&
-                    prevDis.EntityId == obj.EntityId &&
-                    prevDis.DrawObjectPtr == drawObjPtr &&
-                    prevDis.Mode == CustomizePlusAssignmentMode.Disable)
+                // Customize+ itself is already driving this UI slot natively; never apply a second profile/hook on top!
+                if (!cand.IsClientObject && _activeByObjectIndex.ContainsKey(objIndex))
+                    hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: true);
+                if (cand.IsClientObject && _activeClientViewsByDrawObj.Remove(drawObjPtr))
+                    hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
+                else if (_havokHooksByDrawObj.ContainsKey(drawObjPtr))
+                    hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
+                continue;
+            }
+
+            // Determine the single winning profile ID:
+            // 1. Highest-priority matching base Customize+ profile (when Customize+ rejected actor as Invalid or IPC is offline / Lobby).
+            // 2. Otherwise, the single highest-priority matching BoneForge group assignment.
+            Guid? effectiveTargetPid = null;
+            string effectiveLabel;
+            var isNativeCPlusFallback = false;
+
+            if (hasNativeConfigTarget &&
+                nativeProfileId != Guid.Empty &&
+                (activeCode == 1 || classified.SpecialScreen == SpecialScreenKind.Lobby || !_cplusIpc.IsAvailable))
+            {
+                effectiveTargetPid = nativeProfileId;
+                effectiveLabel = classified.SpecialScreen != SpecialScreenKind.None
+                    ? $"C+ ({classified.SpecialScreen})"
+                    : "C+ (Invalid Fallback)";
+                isNativeCPlusFallback = true;
+            }
+            else
+            {
+                if (resolved.Mode == CustomizePlusAssignmentMode.Disable)
                 {
+                    if (!cand.IsClientObject)
+                    {
+                        if (!(_activeByObjectIndex.TryGetValue(objIndex, out var prevDis) &&
+                              !prevDis.YieldedToNative &&
+                              prevDis.EntityId == cand.EntityId &&
+                              prevDis.DrawObjectPtr == drawObjPtr &&
+                              prevDis.Mode == CustomizePlusAssignmentMode.Disable))
+                        {
+                            hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: false);
+                            _activeByObjectIndex[objIndex] = new ActiveObjectInjection
+                            {
+                                ObjectIndex = objIndex,
+                                EntityId = cand.EntityId,
+                                DrawObjectPtr = drawObjPtr,
+                                Mode = CustomizePlusAssignmentMode.Disable,
+                                ResolutionLabel = resolved.ResolutionLabel,
+                            };
+                        }
+                    }
+                    else if (_activeClientViewsByDrawObj.Remove(drawObjPtr))
+                    {
+                        hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
+                    }
                     continue;
                 }
 
-                hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: false);
-                _activeByObjectIndex[objIndex] = new ActiveObjectInjection
+                if (resolved.Mode == CustomizePlusAssignmentMode.Profile &&
+                    resolved.ProfileId is { } groupPid &&
+                    groupPid != Guid.Empty)
                 {
-                    ObjectIndex = objIndex,
-                    EntityId = obj.EntityId,
-                    DrawObjectPtr = drawObjPtr,
-                    Mode = CustomizePlusAssignmentMode.Disable,
-                    ResolutionLabel = resolved.ResolutionLabel,
-                };
-                continue;
+                    effectiveTargetPid = groupPid;
+                    effectiveLabel = resolved.ResolutionLabel;
+                }
+                else
+                {
+                    effectiveLabel = string.Empty;
+                }
             }
 
-            if (resolved.ProfileId is not { } targetPid || targetPid == Guid.Empty)
+            if (effectiveTargetPid is not { } targetPid || targetPid == Guid.Empty)
             {
-                if (_activeByObjectIndex.ContainsKey(objIndex))
+                if (!cand.IsClientObject && _activeByObjectIndex.ContainsKey(objIndex))
                     hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: false);
+                if (cand.IsClientObject && _activeClientViewsByDrawObj.Remove(drawObjPtr))
+                    hooksChanged |= RemoveDirectHookAndRevert(drawObjPtr);
                 continue;
             }
 
             var contentRev = _cplusIpc.GetProfileContentRevision(targetPid);
+            var allowDirectFallback = isNativeCPlusFallback || isSpecialOrUiSlot || _config.CustomizePlusInjectUntargetableFallback || classified.IsUntargetable;
+
+            if (isSpecialOrUiSlot)
+            {
+                // Special UI screens (Lobby / Character Window / Try-On / Inspect / Cards / ClientObjectManager)
+                // NEVER use SetTemporaryProfileOnCharacter because Customize+ aliases screen slots to LocalPlayer.
+                if (allowDirectFallback)
+                {
+                    var parsedUi = GetOrParseProfileBoneMap(targetPid);
+                    if (parsedUi is { Bones.Count: > 0 } uiData)
+                    {
+                        var entry = new DrawObjectHookEntry(uiData.Bones, ApplyBaseTransforms: true, ApplyForkExtensions: true);
+                        if (!_havokHooksByDrawObj.TryGetValue(drawObjPtr, out var curHook) || curHook != entry)
+                        {
+                            _havokHooksByDrawObj[drawObjPtr] = entry;
+                            hooksChanged = true;
+                        }
+                        seenDrawObjs.Add(drawObjPtr);
+                        if (cand.IsClientObject)
+                        {
+                            seenClientDrawObjs.Add(drawObjPtr);
+                            _activeClientViewsByDrawObj[drawObjPtr] = targetPid;
+                        }
+                        else
+                        {
+                            _activeByObjectIndex[objIndex] = new ActiveObjectInjection
+                            {
+                                ObjectIndex = objIndex,
+                                EntityId = cand.EntityId,
+                                DrawObjectPtr = drawObjPtr,
+                                TargetProfileId = targetPid,
+                                ProfileContentRevision = contentRev,
+                                TempIpcGuid = null,
+                                Mode = CustomizePlusAssignmentMode.Profile,
+                                ResolutionLabel = effectiveLabel,
+                                UsesDirectFallback = true,
+                                UsesForkHook = true,
+                                LastIpcVerifyTick = now,
+                            };
+                        }
+                    }
+                }
+                continue;
+            }
 
             if (_activeByObjectIndex.TryGetValue(objIndex, out var existing) &&
                 !existing.YieldedToNative &&
-                existing.EntityId == obj.EntityId &&
+                existing.EntityId == cand.EntityId &&
                 existing.DrawObjectPtr == drawObjPtr &&
                 existing.Mode == CustomizePlusAssignmentMode.Profile &&
                 existing.TargetProfileId == targetPid &&
@@ -540,15 +833,14 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                     (resyncRequested || now - existing.LastIpcVerifyTick >= 3000))
                 {
                     existing.LastIpcVerifyTick = now;
-                    var (activeCode, activeOnObj) = _cplusIpc.GetActiveProfileIdWithCode(objIndex);
-                    if (activeCode == 0 && activeOnObj is { } curGuid && curGuid != Guid.Empty && !_ownedTempProfileGuids.Contains(curGuid))
+                    var (curActiveCode, activeOnObj) = _cplusIpc.GetActiveProfileIdWithCode(objIndex);
+                    if (curActiveCode == 0 && activeOnObj is { } curGuid && curGuid != Guid.Empty && !_ownedTempProfileGuids.Contains(curGuid))
                     {
-                        // A higher-priority Customize+ profile became active on this actor — yield immediately!
                         hooksChanged |= ClearObjectInjectionIfNeeded(objIndex, yieldedToNative: true);
                         _activeByObjectIndex[objIndex] = new ActiveObjectInjection
                         {
                             ObjectIndex = objIndex,
-                            EntityId = obj.EntityId,
+                            EntityId = cand.EntityId,
                             DrawObjectPtr = drawObjPtr,
                             Mode = resolved.Mode,
                             ResolutionLabel = "Native C+ Profile",
@@ -558,10 +850,8 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                         continue;
                     }
 
-                    // Note: Customize+ GetActiveProfileIdOnCharacter filters out IsTemporary profiles and returns
-                    // ErrorCode 2 (ProfileNotFound) when only a temporary profile is active; never treat 2 as lost!
                     if (existing.TempIpcGuid is { } tg && tg != Guid.Empty &&
-                        ((activeCode == 0 && activeOnObj != tg) || (activeCode != 0 && activeCode != 2)))
+                        ((curActiveCode == 0 && activeOnObj != tg) || (curActiveCode != 0 && curActiveCode != 2)))
                     {
                         ipcStillHolding = false;
                     }
@@ -569,9 +859,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
                 if (ipcStillHolding)
                 {
-                    // Normal IPC-managed characters run 100% natively in Customize+ without BoneForge Havok hooks.
-                    // Only Direct Fallback (untargetables / invalid / Others) uses the post-FinishAnimation ModelPose hook.
-                    if (existing.UsesDirectFallback && (_config.CustomizePlusInjectUntargetableFallback || classified.IsUntargetable))
+                    if (existing.UsesDirectFallback && allowDirectFallback)
                     {
                         var parsedLive = GetOrParseProfileBoneMap(targetPid);
                         if (parsedLive is { Bones.Count: > 0 } pl)
@@ -601,7 +889,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             var useDirectFallback = false;
             Guid? tempId = null;
 
-            if (_cplusIpc.IsAvailable)
+            if (!isNativeCPlusFallback && !hasLiveExternalProfile && !hasNativeConfigTarget && _cplusIpc.IsAvailable)
             {
                 // Always inject with Priority = -10000 so BoneForge never outranks Customize+'s own profiles
                 var lowPriorityPayload = CustomizePlusIpc.BuildLowPriorityTemporaryProfileJson(json, -10000);
@@ -611,13 +899,13 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                     tempId = validGuid;
                     _ownedTempProfileGuids.Add(validGuid);
                 }
-                else
+                else if (code == 1 || classified.IsUntargetable)
                 {
                     // Customize+ rejects untargetables, mounts, fashion accessories, minions, and event/cutscene models as "Invalid" (ErrorCode 1)
-                    useDirectFallback = _config.CustomizePlusInjectUntargetableFallback || classified.IsUntargetable;
+                    useDirectFallback = allowDirectFallback;
                 }
             }
-            else if (_config.CustomizePlusInjectUntargetableFallback || classified.IsUntargetable)
+            else if (allowDirectFallback && !hasLiveExternalProfile && (isNativeCPlusFallback || !hasNativeConfigTarget))
             {
                 useDirectFallback = true;
             }
@@ -644,13 +932,13 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                 _activeByObjectIndex[objIndex] = new ActiveObjectInjection
                 {
                     ObjectIndex = objIndex,
-                    EntityId = obj.EntityId,
+                    EntityId = cand.EntityId,
                     DrawObjectPtr = drawObjPtr,
                     TargetProfileId = targetPid,
                     ProfileContentRevision = contentRev,
                     TempIpcGuid = tempId,
                     Mode = CustomizePlusAssignmentMode.Profile,
-                    ResolutionLabel = resolved.ResolutionLabel,
+                    ResolutionLabel = effectiveLabel,
                     UsesDirectFallback = useDirectFallback,
                     UsesForkHook = attachDirectHook,
                     LastIpcVerifyTick = now,
@@ -658,9 +946,12 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             }
         }
 
-        // Clean up actors that disappeared from the object table
+        // Clean up actors that disappeared from the object table / client views
         foreach (var staleIdx in _activeByObjectIndex.Keys.Where(idx => !seenIndices.Contains(idx)).ToList())
             hooksChanged |= ClearObjectInjectionIfNeeded(staleIdx, yieldedToNative: false);
+
+        foreach (var staleClientDraw in _activeClientViewsByDrawObj.Keys.Where(d => !seenClientDrawObjs.Contains(d)).ToList())
+            _activeClientViewsByDrawObj.Remove(staleClientDraw);
 
         foreach (var staleEval in _evalCacheByIndex.Keys.Where(idx => !seenIndices.Contains(idx)).ToList())
             _evalCacheByIndex.Remove(staleEval);
@@ -673,6 +964,224 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
         if (hooksChanged)
             PublishHavokHooksSnapshot();
+    }
+
+    private List<ActorScanCandidate> CollectLiveActorCandidates()
+    {
+        var candidates = new List<ActorScanCandidate>();
+        var seenDrawObjs = new HashSet<nint>();
+        var seenCsObjs = new HashSet<nint>();
+
+        var lobbyAgent = AgentLobby.Instance();
+        var isInLobby = lobbyAgent != null && lobbyAgent->IsAgentActive() && !lobbyAgent->IsLoggedIntoZone;
+        var inspectActive = AgentInspect.Instance() != null && AgentInspect.Instance()->IsAgentActive();
+
+        var clientScreenByIdx = new Dictionary<uint, (SpecialScreenKind Screen, bool TreatAsLocalPlayer)>();
+
+        void RegisterCharaViewClient(uint clientObjIdx, SpecialScreenKind screen, bool isLocal)
+        {
+            if (clientObjIdx != 0 && clientObjIdx < 200)
+                clientScreenByIdx[clientObjIdx] = (screen, isLocal);
+        }
+
+        var agentStatus = AgentStatus.Instance();
+        if (agentStatus != null && agentStatus->IsAgentActive())
+            RegisterCharaViewClient(agentStatus->CharaView.ClientObjectIndex, SpecialScreenKind.CharacterWindow, true);
+
+        var agentTryon = AgentTryon.Instance();
+        if (agentTryon != null && agentTryon->IsAgentActive())
+            RegisterCharaViewClient(agentTryon->CharaView.ClientObjectIndex, SpecialScreenKind.TryOn, true);
+
+        var agentColorant = AgentColorant.Instance();
+        if (agentColorant != null && agentColorant->IsAgentActive())
+            RegisterCharaViewClient(agentColorant->CharaView.ClientObjectIndex, SpecialScreenKind.TryOn, true);
+
+        var agentGearSet = AgentGearSet.Instance();
+        if (agentGearSet != null && agentGearSet->IsAgentActive())
+            RegisterCharaViewClient(agentGearSet->CharaView.ClientObjectIndex, SpecialScreenKind.TryOn, true);
+
+        var agentFashion = AgentFashion.Instance();
+        if (agentFashion != null && agentFashion->IsAgentActive())
+            RegisterCharaViewClient(agentFashion->CharaView.ClientObjectIndex, SpecialScreenKind.TryOn, true);
+
+        var agentMirage = AgentMiragePrismMiragePlate.Instance();
+        if (agentMirage != null && agentMirage->IsAgentActive())
+            RegisterCharaViewClient(agentMirage->CharaView.ClientObjectIndex, SpecialScreenKind.TryOn, true);
+
+        var agentInspect = AgentInspect.Instance();
+        if (agentInspect != null && agentInspect->IsAgentActive())
+            RegisterCharaViewClient(agentInspect->CharaView.ClientObjectIndex, SpecialScreenKind.Inspect, false);
+
+        var agentCard = AgentCharaCard.Instance();
+        if (agentCard != null && agentCard->IsAgentActive() && agentCard->Data != null)
+        {
+            var isLocalCard = _objectTable.LocalPlayer is { } lp &&
+                              agentCard->Data->EntityId == lp.EntityId;
+            RegisterCharaViewClient(agentCard->Data->CharaView.ClientObjectIndex, SpecialScreenKind.Cards, isLocalCard);
+        }
+
+        SpecialScreenKind ResolveScreenForWorldSlot(ushort idx, out bool treatLocal)
+        {
+            treatLocal = false;
+            if (isInLobby)
+            {
+                treatLocal = true;
+                return SpecialScreenKind.Lobby;
+            }
+            if (idx == 240)
+            {
+                treatLocal = true;
+                return SpecialScreenKind.CharacterWindow;
+            }
+            if (idx == 241)
+                return inspectActive ? SpecialScreenKind.Inspect : SpecialScreenKind.TryOn;
+            if (idx is 242 or 243)
+            {
+                treatLocal = true;
+                return SpecialScreenKind.TryOn;
+            }
+            if (idx is >= 244 and <= 259)
+            {
+                treatLocal = idx == 244;
+                return SpecialScreenKind.Cards;
+            }
+            return SpecialScreenKind.None;
+        }
+
+        // 1. Primary managed ObjectTable entries (0..259)
+        foreach (var obj in _objectTable)
+        {
+            if (obj is null || obj.Address == nint.Zero)
+                continue;
+
+            var csObj = (CSGameObject*)obj.Address;
+            var drawPtr = csObj != null ? (nint)csObj->DrawObject : nint.Zero;
+            if (drawPtr == nint.Zero)
+                continue;
+
+            seenCsObjs.Add(obj.Address);
+            seenDrawObjs.Add(drawPtr);
+
+            var idx = (ushort)obj.ObjectIndex;
+            var screen = ResolveScreenForWorldSlot(idx, out var treatLocal);
+            var homeWorld = obj is IPlayerCharacter pc ? (ushort)pc.HomeWorld.RowId : (ushort)0;
+
+            candidates.Add(new ActorScanCandidate(
+                csObj,
+                obj,
+                idx,
+                drawPtr,
+                screen,
+                isClientObject: false,
+                treatAsLocalPlayer: treatLocal,
+                obj.EntityId,
+                obj.BaseId,
+                homeWorld));
+        }
+
+        // 2. Native GameObjectManager slots (catches Lobby & ScreenActor UI slots 240..259 omitted by ObjectTable)
+        var gom = CSGameObjectManager.Instance();
+        if (gom != null)
+        {
+            var sorted = gom->Objects.IndexSorted;
+            for (var i = 0; i < sorted.Length; i++)
+            {
+                var csObj = sorted[i].Value;
+                if (csObj == null || !seenCsObjs.Add((nint)csObj))
+                    continue;
+
+                var drawPtr = (nint)csObj->DrawObject;
+                if (drawPtr == nint.Zero || !seenDrawObjs.Add(drawPtr))
+                    continue;
+
+                var idx = csObj->ObjectIndex;
+                var screen = ResolveScreenForWorldSlot(idx, out var treatLocal);
+                var homeWorld = csObj->IsCharacter() ? ((Character*)csObj)->HomeWorld : (ushort)0;
+
+                candidates.Add(new ActorScanCandidate(
+                    csObj,
+                    null,
+                    idx,
+                    drawPtr,
+                    screen,
+                    isClientObject: false,
+                    treatAsLocalPlayer: treatLocal,
+                    csObj->EntityId,
+                    csObj->BaseId,
+                    homeWorld));
+            }
+        }
+
+        // 3. ClientObjectManager CharaViews (Character Window, Try-On, Glamour Plate, Dye, Gearset, Portraits, Lobby)
+        var com = CSClientObjectManager.Instance();
+        if (com != null)
+        {
+            var battleCharas = com->BattleCharas;
+            for (var i = 0; i < battleCharas.Length; i++)
+            {
+                var entry = battleCharas[i];
+                var bc = entry.BattleChara;
+                if (bc == null)
+                    continue;
+
+                var csObj = (CSGameObject*)bc;
+                if (!seenCsObjs.Add((nint)csObj))
+                    continue;
+
+                var drawPtr = (nint)csObj->DrawObject;
+                if (drawPtr == nint.Zero || !seenDrawObjs.Add(drawPtr))
+                    continue;
+
+                SpecialScreenKind screen;
+                bool treatLocal;
+                if (clientScreenByIdx.TryGetValue(entry.Index, out var mapped))
+                {
+                    screen = mapped.Screen;
+                    treatLocal = mapped.TreatAsLocalPlayer;
+                }
+                else if (isInLobby)
+                {
+                    screen = SpecialScreenKind.Lobby;
+                    treatLocal = true;
+                }
+                else if (agentInspect != null && agentInspect->IsAgentActive())
+                {
+                    screen = SpecialScreenKind.Inspect;
+                    treatLocal = false;
+                }
+                else
+                {
+                    screen = SpecialScreenKind.TryOn;
+                    treatLocal = true;
+                }
+
+                candidates.Add(new ActorScanCandidate(
+                    csObj,
+                    null,
+                    entry.Index,
+                    drawPtr,
+                    screen,
+                    isClientObject: true,
+                    treatAsLocalPlayer: treatLocal,
+                    csObj->EntityId,
+                    csObj->BaseId,
+                    bc->HomeWorld));
+            }
+        }
+
+        return candidates;
+    }
+
+    private bool RemoveDirectHookAndRevert(nint drawObjPtr)
+    {
+        if (drawObjPtr == nint.Zero)
+            return false;
+
+        var removed = _havokHooksByDrawObj.Remove(drawObjPtr);
+        var drawObj = (DrawObject*)drawObjPtr;
+        if (drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase)
+            _skeletonService.RevertCustomizePlusPoseOnCharacterBase((CharacterBase*)drawObj);
+        return removed;
     }
 
     private void RevertPoseIfLive(ushort objIndex, uint entityId, nint drawObjPtr)
@@ -707,8 +1216,10 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         {
             if (prev.TempIpcGuid is { } g && g != Guid.Empty)
             {
-                _cplusIpc.DeleteTemporaryProfileByUniqueId(g);
+                var delCode = _cplusIpc.DeleteTemporaryProfileByUniqueId(g);
                 _ownedTempProfileGuids.Remove(g);
+                if (delCode != 0 && !yieldedToNative)
+                    _cplusIpc.DeleteTemporaryProfileOnCharacter(objIndex);
             }
             else if (!yieldedToNative && !prev.UsesDirectFallback && prev.Mode == CustomizePlusAssignmentMode.Profile)
             {
@@ -755,10 +1266,14 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                 ? GetProp(obj, "RigFixes")!.Value<bool>()
                 : GetProp(obj, "EnableRigFixes")?.Value<bool>()
                   ?? GetProp(obj, "ApplyRigFixes")?.Value<bool>()
-                  ?? true;
+                  ?? false;
+
+            var profileFalloff = GetProp(obj, "PropagationFalloff")?.Value<float>() ?? 1.0f;
+            if (!float.IsFinite(profileFalloff) || profileFalloff <= 0f)
+                profileFalloff = 1.0f;
 
             var topConstraints = GetProp(obj, "BoneConstraints") as JObject ?? GetProp(obj, "Constraints") as JObject;
-            if (GetProp(obj, "RigFixes") is not null || GetProp(obj, "EnableRigFixes") is not null || GetProp(obj, "ChildScaling") is not null || topConstraints is not null)
+            if (profileRigFix || GetProp(obj, "RigFixes") is not null || GetProp(obj, "EnableRigFixes") is not null || GetProp(obj, "ChildScaling") is not null || topConstraints is not null)
                 hasForkExtensions = true;
 
             if (GetProp(obj, "Bones") is JObject bonesObj)
@@ -781,9 +1296,17 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                     var csIndependent = GetProp(bv, "ChildScalingIndependent")?.Value<bool>()
                         ?? GetProp(bv, "ChildScaleIndependent")?.Value<bool>()
                         ?? false;
+
+                    // Customize+ BoneTransform parity: zero ChildScaling when not independent reverts to One
+                    if (cs == Vector3.Zero && !csIndependent)
+                        cs = Vector3.One;
+
                     var boneRigFix = GetProp(bv, "RigFixes")?.Value<bool>()
                         ?? GetProp(bv, "RigFix")?.Value<bool>()
                         ?? profileRigFix;
+                    var boneFalloff = GetProp(bv, "PropagationFalloff")?.Value<float>() ?? profileFalloff;
+                    if (!float.IsFinite(boneFalloff) || boneFalloff < 0f)
+                        boneFalloff = profileFalloff;
 
                     var constraint = ParseBoneConstraint(
                         GetProp(bv, "Constraints") as JObject
@@ -791,14 +1314,14 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                         ?? (topConstraints is not null ? GetProp(topConstraints, prop.Name) as JObject : null),
                         bv);
 
-                    var hasCs = Vector3.DistanceSquared(cs, Vector3.One) >= 0.00001f;
-                    if (hasCs || propTrans || propRot || propScale || csIndependent || constraint.HasValue)
+                    var hasEffectiveChildScale = propScale && csIndependent && Vector3.DistanceSquared(cs, Vector3.One) >= 0.00001f;
+                    if (hasEffectiveChildScale || propTrans || propRot || propScale || csIndependent || constraint.HasValue || boneRigFix || boneFalloff < 0.9999f)
                         hasForkExtensions = true;
 
                     if (t == Vector3.Zero &&
                         r == Vector3.Zero &&
                         Vector3.DistanceSquared(s, Vector3.One) < 0.00001f &&
-                        !hasCs &&
+                        !hasEffectiveChildScale &&
                         !propTrans &&
                         !propRot &&
                         !propScale &&
@@ -817,7 +1340,8 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                         propScale,
                         csIndependent,
                         boneRigFix,
-                        constraint);
+                        constraint,
+                        boneFalloff);
                 }
             }
         }

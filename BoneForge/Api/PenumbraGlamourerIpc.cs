@@ -238,8 +238,13 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
         }
     }
 
-    internal int GetCutsceneParentIndex(int objectIndex)
-        => _penumbraGetCutsceneParentIndex.InvokeFunc(objectIndex);
+    public int GetCutsceneParentIndex(int objectIndex)
+    {
+        if (!IsPenumbraAvailable || objectIndex < 200)
+            return -1;
+        try { return _penumbraGetCutsceneParentIndex.InvokeFunc(objectIndex); }
+        catch { return -1; }
+    }
 
     internal bool IsPathModdedInPenumbra(string gamePath, int objectIndex = -1)
     {

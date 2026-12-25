@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using BoneForge.Models;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
@@ -8,8 +9,19 @@ using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Lumina.Excel.Sheets;
 using CSGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using CSObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
 namespace BoneForge.GameData;
+
+public enum SpecialScreenKind : byte
+{
+    None = 0,
+    Lobby = 1,
+    CharacterWindow = 2,
+    TryOn = 3,
+    Inspect = 4,
+    Cards = 5,
+}
 
 public sealed record CatalogEntityEntry(
     string Category,
@@ -37,7 +49,9 @@ public sealed record LiveActorClassification(
     bool IsElderly,
     IReadOnlyList<string> CandidateGroupKeys,
     string SummaryLabel,
-    bool WasAppearanceSwapped = false);
+    bool WasAppearanceSwapped = false,
+    SpecialScreenKind SpecialScreen = SpecialScreenKind.None,
+    bool IsClientObject = false);
 
 /// <summary>
 /// Complete FFXIV Race / Clan / Gender / Age (Children & Elderly) / PC & NPC / Minion / Mount /
@@ -48,6 +62,8 @@ public static unsafe class RaceGenderCatalog
     private readonly record struct OriginalPcIdentity(byte RaceId, byte ClanId, byte Gender, bool IsChild, bool IsElderly);
 
     private static readonly ConcurrentDictionary<uint, OriginalPcIdentity> OriginalPcIdentityByEntityId = new();
+    private static readonly ConcurrentDictionary<ulong, OriginalPcIdentity> OriginalPcIdentityByContentId = new();
+    private const uint NonUniqueCutsceneEntityId = 0xE0000000u;
 
     public static readonly (int ClanId, string ClanName, string RaceName)[] Clans =
     [
@@ -119,6 +135,9 @@ public static unsafe class RaceGenderCatalog
         if (string.IsNullOrWhiteSpace(groupKey))
             return [];
 
+        if (string.Equals(groupKey, "untargetable", StringComparison.OrdinalIgnoreCase))
+            return ["untargetable"];
+
         var chain = new List<string> { groupKey };
         if (GroupByKey.TryGetValue(groupKey, out var def))
         {
@@ -149,17 +168,69 @@ public static unsafe class RaceGenderCatalog
     public static LiveActorClassification ClassifyLiveActor(
         IGameObject obj,
         IDataManager? dataManager = null,
-        bool preferOriginalAppearance = false)
+        bool preferOriginalAppearance = false,
+        IGameObject? cutsceneParentObj = null)
     {
-        var kind = obj.ObjectKind;
-        var isLocalPlayer = obj.ObjectIndex == 0 && kind == ObjectKind.Pc;
-        var isPc = kind == ObjectKind.Pc;
-        var isMinion = kind == ObjectKind.Companion;
-        var isMount = kind is ObjectKind.Mount or ObjectKind.FollowMount;
-        var isOrnament = kind == ObjectKind.Ornament;
+        return ClassifyNativeActor(
+            (CSGameObject*)obj.Address,
+            dataManager,
+            preferOriginalAppearance,
+            SpecialScreenKind.None,
+            isClientObject: false,
+            cutsceneParentObj is not null ? (CSGameObject*)cutsceneParentObj.Address : null,
+            localPlayerObj: null,
+            nameOverride: obj.Name.TextValue);
+    }
+
+    public static LiveActorClassification ClassifyNativeActor(
+        CSGameObject* csObj,
+        IDataManager? dataManager = null,
+        bool preferOriginalAppearance = false,
+        SpecialScreenKind specialScreen = SpecialScreenKind.None,
+        bool isClientObject = false,
+        CSGameObject* cutsceneParentCs = null,
+        CSGameObject* localPlayerObj = null,
+        bool treatAsLocalPlayer = false,
+        string? nameOverride = null)
+    {
+        if (csObj == null)
+        {
+            return new LiveActorClassification(
+                0, 0, nameOverride ?? string.Empty, ObjectKind.None,
+                false, false, false, false, false, false, true,
+                0, 0, 0, 255, false, false, ["base", "untargetable"], "Invalid", false, specialScreen, isClientObject);
+        }
+
+        var objIndex = csObj->ObjectIndex;
+        var entityId = csObj->EntityId;
+        var baseId = csObj->BaseId;
+        var kind = (ObjectKind)(byte)csObj->ObjectKind;
+
+        var isCutsceneCloneOfPc = !isClientObject &&
+                                  objIndex >= 200 &&
+                                  ((baseId == 0 &&
+                                    cutsceneParentCs != null &&
+                                    (ObjectKind)(byte)cutsceneParentCs->ObjectKind == ObjectKind.Pc) ||
+                                   (csObj->IsCharacter() && ((Character*)csObj)->ContentId != 0));
+
+        var isSpecialPcScreen = specialScreen is SpecialScreenKind.Lobby
+            or SpecialScreenKind.CharacterWindow
+            or SpecialScreenKind.TryOn
+            or SpecialScreenKind.Inspect
+            or SpecialScreenKind.Cards;
+
+        var isPc = kind == ObjectKind.Pc || isCutsceneCloneOfPc || isSpecialPcScreen;
+        var isLocalPlayer = treatAsLocalPlayer ||
+                            (!isClientObject && objIndex == 0 && kind == ObjectKind.Pc) ||
+                            specialScreen is SpecialScreenKind.Lobby or SpecialScreenKind.CharacterWindow or SpecialScreenKind.TryOn ||
+                            (specialScreen == SpecialScreenKind.Cards && (objIndex == 244 || isClientObject)) ||
+                            (cutsceneParentCs != null && cutsceneParentCs->ObjectIndex == 0 && (ObjectKind)(byte)cutsceneParentCs->ObjectKind == ObjectKind.Pc && isPc);
+        var isMinion = !isSpecialPcScreen && kind == ObjectKind.Companion;
+        var isMount = !isSpecialPcScreen && kind is ObjectKind.Mount or ObjectKind.FollowMount;
+        var isOrnament = !isSpecialPcScreen && kind == ObjectKind.Ornament;
         var isNpc = !isPc && !isMinion && !isMount && !isOrnament;
 
-        var isUntargetable = !obj.IsTargetable;
+        var isUntargetable = isSpecialPcScreen || isClientObject || !csObj->GetIsTargetable();
         uint modelCharaId = 0;
 
         byte visualRaceId = 0;
@@ -176,62 +247,64 @@ public static unsafe class RaceGenderCatalog
         var hasOrigHumanTruth = false;
         var isNativeNonHumanOrig = false;
 
-        var csObj = (CSGameObject*)obj.Address;
-        if (csObj != null)
+        if (csObj->DrawObject != null &&
+            csObj->DrawObject->GetObjectType() == FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType.CharacterBase)
         {
-            if (!csObj->GetIsTargetable())
-                isUntargetable = true;
-
-            if (csObj->DrawObject != null &&
-                csObj->DrawObject->GetObjectType() == FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType.CharacterBase)
+            var cb = (CharacterBase*)csObj->DrawObject;
+            if (cb->GetModelType() == CharacterBase.ModelType.Human)
             {
-                var cb = (CharacterBase*)csObj->DrawObject;
-                if (cb->GetModelType() == CharacterBase.ModelType.Human)
+                var human = (Human*)cb;
+                visualRaceId = human->Customize.Race;
+                visualClanId = human->Customize.Tribe;
+                visualGender = human->Customize.Sex;
+                if (human->Customize.BodyType == 4)
+                    visualIsChild = true;
+                else if (IsElderlyCustomize(human->Customize.Race, human->Customize.Sex, human->Customize.BodyType, human->Customize.Face))
+                    visualIsElderly = true;
+            }
+        }
+
+        if (csObj->IsCharacter())
+        {
+            var csCh = (Character*)csObj;
+            if (csCh->ModelContainer.ModelCharaId > 0)
+                modelCharaId = (uint)csCh->ModelContainer.ModelCharaId;
+
+            if (visualRaceId == 0)
+            {
+                var rawRace = csCh->DrawData.CustomizeData.Race;
+                if (rawRace is >= 1 and <= 8)
                 {
-                    var human = (Human*)cb;
-                    visualRaceId = human->Customize.Race;
-                    visualClanId = human->Customize.Tribe;
-                    visualGender = human->Customize.Sex;
-                    if (human->Customize.BodyType == 4)
+                    visualRaceId = rawRace;
+                    visualClanId = csCh->DrawData.CustomizeData.Tribe;
+                    visualGender = csCh->DrawData.CustomizeData.Sex;
+                    var bodyType = csCh->DrawData.CustomizeData.BodyType;
+                    var faceType = csCh->DrawData.CustomizeData.Face;
+                    if (bodyType == 4)
                         visualIsChild = true;
-                    else if (IsElderlyCustomize(human->Customize.Race, human->Customize.Sex, human->Customize.BodyType, human->Customize.Face))
+                    else if (!visualIsChild && IsElderlyCustomize(visualRaceId, visualGender, bodyType, faceType))
                         visualIsElderly = true;
                 }
             }
         }
 
-        if (csObj != null && csObj->IsCharacter())
-        {
-            var csCh = (Character*)csObj;
-            if (csCh->ModelContainer.ModelCharaId > 0)
-                modelCharaId = (uint)csCh->ModelContainer.ModelCharaId;
-        }
-
-        if (obj is ICharacter ch)
-        {
-            var rawRace = ch.Customize[(int)CustomizeIndex.Race];
-            if (rawRace is >= 1 and <= 8)
-            {
-                if (visualRaceId == 0)
-                    visualRaceId = rawRace;
-                if (visualClanId == 0)
-                    visualClanId = ch.Customize[(int)CustomizeIndex.Tribe];
-                if (visualGender == 255)
-                    visualGender = ch.Customize[(int)CustomizeIndex.Gender];
-
-                var bodyType = ch.Customize[(int)CustomizeIndex.ModelType];
-                var faceType = ch.Customize[(int)CustomizeIndex.FaceType];
-                if (bodyType == 4)
-                    visualIsChild = true;
-                else if (!visualIsChild && IsElderlyCustomize(visualRaceId, visualGender, bodyType, faceType))
-                    visualIsElderly = true;
-            }
-        }
+        if (visualGender > 1 && csObj->Sex <= 1)
+            visualGender = csObj->Sex;
 
         // Resolve original pre-Glamourer identity from authoritative game/Lumina state when requested
         if (preferOriginalAppearance)
         {
-            if (isLocalPlayer)
+            var identityCs = !isClientObject && objIndex >= 200 && cutsceneParentCs != null ? cutsceneParentCs : csObj;
+            var effectiveEntityId = identityCs->EntityId != 0 && identityCs->EntityId != NonUniqueCutsceneEntityId
+                ? identityCs->EntityId
+                : 0u;
+            var effectiveContentId = identityCs->IsCharacter()
+                ? ((Character*)identityCs)->ContentId
+                : 0ul;
+            var effectiveKind = (ObjectKind)(byte)identityCs->ObjectKind;
+            var effectiveBaseId = identityCs->BaseId != 0 ? identityCs->BaseId : baseId;
+
+            if (isLocalPlayer && specialScreen != SpecialScreenKind.Lobby)
             {
                 var ps = PlayerState.Instance();
                 if (ps != null && ps->Race is >= 1 and <= 8 && ps->Sex <= 1)
@@ -241,20 +314,33 @@ public static unsafe class RaceGenderCatalog
                     origGender = ps->Sex;
                     hasOrigHumanTruth = true;
                 }
+                else if (localPlayerObj != null && localPlayerObj->Sex <= 1)
+                {
+                    origGender = localPlayerObj->Sex;
+                    hasOrigHumanTruth = true;
+                }
             }
-            else if (isPc)
+            else if (isPc || effectiveKind == ObjectKind.Retainer)
             {
-                // Character/GameObject.Sex holds the true server-synced sex even when Glamourer swaps DrawObject/DrawData
-                byte? serverSex = csObj != null && csObj->Sex <= 1 ? csObj->Sex : null;
+                // GameObject.Sex holds the true server-synced sex when uncorrupted by GPose clones.
+                // Never treat uninitialized/GPose clone Sex on 0xE0000000 objects without a resolved parent as authoritative if already cached.
+                byte? serverSex = identityCs != null && identityCs->Sex <= 1 ? identityCs->Sex : null;
 
-                if (obj.EntityId != 0 && OriginalPcIdentityByEntityId.TryGetValue(obj.EntityId, out var cachedPc))
+                var foundCached = false;
+                OriginalPcIdentity cachedPc = default;
+                if (effectiveContentId != 0 && OriginalPcIdentityByContentId.TryGetValue(effectiveContentId, out cachedPc))
+                    foundCached = true;
+                else if (effectiveEntityId != 0 && OriginalPcIdentityByEntityId.TryGetValue(effectiveEntityId, out cachedPc))
+                    foundCached = true;
+
+                if (foundCached)
                 {
                     origRaceId = cachedPc.RaceId;
                     origClanId = cachedPc.ClanId;
-                    origGender = serverSex ?? cachedPc.Gender;
+                    origGender = cachedPc.Gender <= 1 ? cachedPc.Gender : (serverSex ?? 255);
                     origIsChild = cachedPc.IsChild;
                     origIsElderly = cachedPc.IsElderly;
-                    hasOrigHumanTruth = origRaceId is >= 1 and <= 8 && origGender <= 1;
+                    hasOrigHumanTruth = origGender <= 1;
                 }
                 else if (serverSex is { } sx)
                 {
@@ -265,23 +351,29 @@ public static unsafe class RaceGenderCatalog
                         origClanId = visualClanId;
                         origIsChild = visualIsChild;
                         origIsElderly = visualIsElderly;
-                        if (obj.EntityId != 0)
+                        var snapshot = new OriginalPcIdentity(origRaceId, origClanId, origGender, origIsChild, origIsElderly);
+                        if (effectiveContentId != 0)
+                        {
+                            if (OriginalPcIdentityByContentId.Count > 512)
+                                OriginalPcIdentityByContentId.Clear();
+                            OriginalPcIdentityByContentId[effectiveContentId] = snapshot;
+                        }
+                        if (effectiveEntityId != 0)
                         {
                             if (OriginalPcIdentityByEntityId.Count > 512)
                                 OriginalPcIdentityByEntityId.Clear();
-                            OriginalPcIdentityByEntityId[obj.EntityId] =
-                                new OriginalPcIdentity(origRaceId, origClanId, origGender, origIsChild, origIsElderly);
+                            OriginalPcIdentityByEntityId[effectiveEntityId] = snapshot;
                         }
                     }
                     hasOrigHumanTruth = true;
                 }
             }
-            else if (isNpc && dataManager is not null && obj.BaseId > 0)
+            else if (isNpc && dataManager is not null && effectiveBaseId > 0)
             {
-                if (kind == ObjectKind.EventNpc)
+                if (effectiveKind is ObjectKind.EventNpc or ObjectKind.Cutscene)
                 {
                     var enpcSheet = dataManager.GetExcelSheet<ENpcBase>();
-                    if (enpcSheet is not null && enpcSheet.TryGetRow(obj.BaseId, out var enpc))
+                    if (enpcSheet is not null && enpcSheet.TryGetRow(effectiveBaseId, out var enpc))
                     {
                         if (enpc.Race.RowId is >= 1 and <= 8 && enpc.Gender <= 1)
                         {
@@ -308,10 +400,10 @@ public static unsafe class RaceGenderCatalog
                         }
                     }
                 }
-                else if (kind == ObjectKind.BattleNpc)
+                else if (effectiveKind == ObjectKind.BattleNpc)
                 {
                     var bnpcSheet = dataManager.GetExcelSheet<BNpcBase>();
-                    if (bnpcSheet is not null && bnpcSheet.TryGetRow(obj.BaseId, out var bnpc))
+                    if (bnpcSheet is not null && bnpcSheet.TryGetRow(effectiveBaseId, out var bnpc))
                     {
                         if (bnpc.BNpcCustomize.RowId > 0 &&
                             bnpc.BNpcCustomize.ValueNullable is { } bCust &&
@@ -325,9 +417,17 @@ public static unsafe class RaceGenderCatalog
                             origIsElderly = !origIsChild && IsElderlyCustomize(origRaceId, origGender, bCust.BodyType, bCust.Face);
                             hasOrigHumanTruth = true;
                         }
-                        else if (bnpc.ModelChara.RowId > 0 && bnpc.ModelChara.ValueNullable is { Type: > 1 })
+                        else if (bnpc.ModelChara.RowId > 0 && bnpc.ModelChara.ValueNullable is { } mc)
                         {
-                            isNativeNonHumanOrig = true;
+                            if (mc.Type == 1 && identityCs != null && identityCs->Sex <= 1)
+                            {
+                                origGender = identityCs->Sex;
+                                hasOrigHumanTruth = true;
+                            }
+                            else if (mc.Type > 1)
+                            {
+                                isNativeNonHumanOrig = true;
+                            }
                         }
                     }
                 }
@@ -343,7 +443,6 @@ public static unsafe class RaceGenderCatalog
 
         if (preferOriginalAppearance && isNativeNonHumanOrig && visualRaceId > 0)
         {
-            // Non-human model Glamourer/BoneForge-swapped into a Human rig: preserve non-human classification
             raceId = 0;
             clanId = 0;
             gender = 255;
@@ -356,8 +455,6 @@ public static unsafe class RaceGenderCatalog
             gender = origGender;
             if (visualGender <= 1 && origGender <= 1 && visualGender != origGender)
             {
-                // Glamourer swapped gender: use original pre-swap Race/Clan if recorded, otherwise drop swapped cross-gender Clan
-                // so a swapped Viera/Miqo/Hyur won't hit the wrong clan while original gender (e.g. [M] Player / [M] NPC) still applies cleanly.
                 raceId = origRaceId;
                 clanId = origClanId;
                 isChild = origIsChild;
@@ -383,8 +480,10 @@ public static unsafe class RaceGenderCatalog
             isElderly = visualIsElderly;
         }
 
-        // Check known child/elderly Demi-Human or story ENpc entries if Customize bytes weren't populated
-        var actorName = obj.Name.TextValue ?? string.Empty;
+        var actorName = !string.IsNullOrWhiteSpace(nameOverride) ? nameOverride.Trim() : ReadGameObjectName(csObj);
+        if (string.IsNullOrWhiteSpace(actorName) && isLocalPlayer && localPlayerObj != null)
+            actorName = ReadGameObjectName(localPlayerObj);
+
         if (raceId == 0 && !isPc && !isMinion && !isMount && !isOrnament && dataManager is not null && !string.IsNullOrWhiteSpace(actorName))
         {
             if (TryInferFromNameAndDatabase(actorName, modelCharaId, out var infRace, out var infClan, out var infGender, out var infChild, out var infElderly))
@@ -425,7 +524,6 @@ public static unsafe class RaceGenderCatalog
         }
         else
         {
-            // NPC / Retainer / Cutscene / Demi-Human
             if (isChild)
             {
                 if (gender <= 1)
@@ -446,14 +544,14 @@ public static unsafe class RaceGenderCatalog
                 chain.Add(gender == 0 ? "npc_m" : "npc_f");
         }
 
-        // "Others" (key "untargetable") is placed at the lowest priority beneath all matching
-        // entity, age, clan, and gender groups — only matching if nothing else matched above "base".
+        chain.Add("base");
+
         if (isUntargetable || (raceId == 0 && !isPc && !isMinion && !isMount && !isOrnament))
             chain.Add("untargetable");
 
-        chain.Add("base");
-
         var summaryParts = new List<string>();
+        if (specialScreen != SpecialScreenKind.None)
+            summaryParts.Add(specialScreen.ToString());
         if (isLocalPlayer) summaryParts.Add("Yourself");
         else if (isPc) summaryParts.Add("Player");
         else if (isMinion) summaryParts.Add("Minion");
@@ -471,13 +569,13 @@ public static unsafe class RaceGenderCatalog
         }
         if (isChild) summaryParts.Add("Child");
         if (isElderly) summaryParts.Add("Elderly");
-        if (isUntargetable) summaryParts.Add("Others");
+        if (isUntargetable && specialScreen == SpecialScreenKind.None) summaryParts.Add("Others");
         if (wasAppearanceSwapped) summaryParts.Add("Orig Gender/Race");
 
         return new LiveActorClassification(
-            obj.ObjectIndex,
-            obj.EntityId,
-            string.IsNullOrWhiteSpace(actorName) ? $"Object #{obj.ObjectIndex}" : actorName,
+            objIndex,
+            entityId,
+            string.IsNullOrWhiteSpace(actorName) ? $"Object #{objIndex}" : actorName,
             kind,
             isLocalPlayer,
             isPc,
@@ -494,7 +592,19 @@ public static unsafe class RaceGenderCatalog
             isElderly,
             chain.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             string.Join(" · ", summaryParts),
-            wasAppearanceSwapped);
+            wasAppearanceSwapped,
+            specialScreen,
+            isClientObject);
+    }
+
+    public static string ReadGameObjectName(CSGameObject* csObj)
+    {
+        if (csObj == null)
+            return string.Empty;
+        var span = csObj->Name;
+        var nullIdx = span.IndexOf((byte)0);
+        var slice = nullIdx >= 0 ? span[..nullIdx] : span;
+        return slice.Length > 0 ? Encoding.UTF8.GetString(slice).Trim() : string.Empty;
     }
 
     private static bool IsElderlyCustomize(byte raceId, byte gender, byte bodyType, byte faceType)

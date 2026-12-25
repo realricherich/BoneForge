@@ -154,6 +154,13 @@ public sealed class ActorBoneProfile
     public List<BoneInjectionRule> Rules { get; set; } = [];
 }
 
+public enum GlamourerFormScope
+{
+    AllForms = 0,
+    HumanoidOnly = 1,
+    NonHumanoidOnly = 2,
+}
+
 /// <summary>
 /// Per-NPC Glamourer design profile targeting any live, Demi-Human, or cutscene NPC
 /// while preserving skeleton bones, animations, and cutscene stability.
@@ -169,6 +176,11 @@ public sealed class GlamourerNpcProfile
     public string NativeSkeletonPath { get; set; } = string.Empty;
     public string DesignData { get; set; } = string.Empty;
     public bool AutoApply { get; set; } = true;
+    public bool ApplyToEventNpcs { get; set; } = true;
+    public bool ApplyToBattleNpcs { get; set; } = true;
+    public bool ApplyToCutsceneActors { get; set; } = true;
+    public bool ApplyToPlayers { get; set; } = true;
+    public GlamourerFormScope FormScope { get; set; } = GlamourerFormScope.AllForms;
     public bool ApplyEquipment { get; set; } = true;
     public bool ApplyCustomization { get; set; } = true;
     public bool PreserveBonesAndAnimations { get; set; } = true;
@@ -199,6 +211,11 @@ public sealed class GlamourerNpcProfile
         NativeSkeletonPath = NativeSkeletonPath,
         DesignData = DesignData,
         AutoApply = AutoApply,
+        ApplyToEventNpcs = ApplyToEventNpcs,
+        ApplyToBattleNpcs = ApplyToBattleNpcs,
+        ApplyToCutsceneActors = ApplyToCutsceneActors,
+        ApplyToPlayers = ApplyToPlayers,
+        FormScope = FormScope,
         ApplyEquipment = ApplyEquipment,
         ApplyCustomization = ApplyCustomization,
         PreserveBonesAndAnimations = PreserveBonesAndAnimations,
