@@ -1,3 +1,5 @@
+**Important update; due to recent file restructuring, the old repo path does not work anymore! Change to the new one listed below.**
+
 # BoneForge
 
 A Dalamud ImGui plugin (**API 15 / .NET 10**) for **Final Fantasy XIV** with a companion Web Studio.
