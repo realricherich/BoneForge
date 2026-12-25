@@ -24,13 +24,12 @@ ROOT = Path(__file__).resolve().parent.parent
 CSPROJ_PATH = ROOT / "BoneForge" / "BoneForge.csproj"
 MODULE_PROPS_PATH = ROOT / "BoneForge" / "BoneForge.Module.props"
 PLUGIN_MANIFEST_PATH = ROOT / "BoneForge" / "BoneForge.json"
-PUBLIC_PLUGIN_DIR = ROOT / "public" / "devPlugin" / "BoneForge"
-PUBLIC_MANIFEST_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.json"
-PUBLIC_DEPS_PATH = PUBLIC_PLUGIN_DIR / "BoneForge.deps.json"
-REPO_JSON_PATH = ROOT / "public" / "repo.json"
-LATEST_ZIP_PATH = PUBLIC_PLUGIN_DIR / "latest.zip"
-DEVPLUGIN_ZIP_PATH = ROOT / "BoneForge" / "devPlugin" / "BoneForge.zip"
-GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/repo.json"
+LATEST_DIR = ROOT / "latest"
+LATEST_MANIFEST_PATH = LATEST_DIR / "BoneForge.json"
+LATEST_DEPS_PATH = LATEST_DIR / "BoneForge.deps.json"
+REPO_JSON_PATH = LATEST_DIR / "repo.json"
+LATEST_ZIP_PATH = LATEST_DIR / "latest.zip"
+GITHUB_REPO_JSON_URL = "https://raw.githubusercontent.com/realricherich/BoneForge/main/latest/repo.json"
 
 MODULAR_DLLS = [
     "BoneForge.dll",
@@ -119,30 +118,30 @@ def collect_local_versions() -> dict[str, tuple[int, int, int, int] | None]:
         versions["BoneForge/BoneForge.json"] = None
 
     try:
-        pubm = json.loads(PUBLIC_MANIFEST_PATH.read_text(encoding="utf-8"))
-        versions["public/devPlugin/BoneForge/BoneForge.json"] = parse_version(str(pubm.get("AssemblyVersion", "")))
+        pubm = json.loads(LATEST_MANIFEST_PATH.read_text(encoding="utf-8"))
+        versions["latest/BoneForge.json"] = parse_version(str(pubm.get("AssemblyVersion", "")))
     except Exception:
-        versions["public/devPlugin/BoneForge/BoneForge.json"] = None
+        versions["latest/BoneForge.json"] = None
 
     try:
-        deps_text = PUBLIC_DEPS_PATH.read_text(encoding="utf-8")
+        deps_text = LATEST_DEPS_PATH.read_text(encoding="utf-8")
         dm = re.search(r'"BoneForge/([^"]+)"', deps_text)
-        versions["public/devPlugin/BoneForge/BoneForge.deps.json"] = parse_version(dm.group(1)) if dm else None
+        versions["latest/BoneForge.deps.json"] = parse_version(dm.group(1)) if dm else None
     except Exception:
-        versions["public/devPlugin/BoneForge/BoneForge.deps.json"] = None
+        versions["latest/BoneForge.deps.json"] = None
 
     try:
         repo_list = json.loads(REPO_JSON_PATH.read_text(encoding="utf-8"))
         entry = next((e for e in repo_list if isinstance(e, dict) and e.get("InternalName") == "BoneForge"), None)
-        versions["public/repo.json (AssemblyVersion)"] = (
+        versions["latest/repo.json (AssemblyVersion)"] = (
             parse_version(str(entry.get("AssemblyVersion", ""))) if entry else None
         )
-        versions["public/repo.json (TestingAssemblyVersion)"] = (
+        versions["latest/repo.json (TestingAssemblyVersion)"] = (
             parse_version(str(entry.get("TestingAssemblyVersion", ""))) if entry else None
         )
     except Exception:
-        versions["public/repo.json (AssemblyVersion)"] = None
-        versions["public/repo.json (TestingAssemblyVersion)"] = None
+        versions["latest/repo.json (AssemblyVersion)"] = None
+        versions["latest/repo.json (TestingAssemblyVersion)"] = None
 
     try:
         with zipfile.ZipFile(LATEST_ZIP_PATH, "r") as zf:
@@ -150,13 +149,6 @@ def collect_local_versions() -> dict[str, tuple[int, int, int, int] | None]:
             versions["latest.zip (BoneForge.json)"] = parse_version(str(zm.get("AssemblyVersion", "")))
     except Exception:
         versions["latest.zip (BoneForge.json)"] = None
-
-    try:
-        with zipfile.ZipFile(DEVPLUGIN_ZIP_PATH, "r") as zf:
-            zm = json.loads(zf.read("BoneForge/BoneForge.json").decode("utf-8"))
-            versions["BoneForge.zip (BoneForge.json)"] = parse_version(str(zm.get("AssemblyVersion", "")))
-    except Exception:
-        versions["BoneForge.zip (BoneForge.json)"] = None
 
     return versions
 
@@ -169,9 +161,9 @@ def check_versions() -> bool:
         print(f"  {label}: {format_version(ver) if ver else 'MISSING/INVALID'}")
     print(f"  GitHub repo.json: {format_version(gh_ver) if gh_ver else 'UNAVAILABLE'}")
 
-    missing_dlls = [d for d in MODULAR_DLLS if not (PUBLIC_PLUGIN_DIR / d).is_file()]
+    missing_dlls = [d for d in MODULAR_DLLS if not (LATEST_DIR / d).is_file()]
     if missing_dlls:
-        print(f"Version check FAILED: missing compiled module DLLs in {PUBLIC_PLUGIN_DIR}: {missing_dlls}", file=sys.stderr)
+        print(f"Version check FAILED: missing compiled module DLLs in {LATEST_DIR}: {missing_dlls}", file=sys.stderr)
         return False
 
     unique = {v for v in local_map.values() if v is not None}
@@ -239,14 +231,14 @@ def apply_version(version: str, timestamp: int | None = None) -> None:
         json.dumps(plugin_manifest, indent=2) + "\n", encoding="utf-8"
     )
 
-    # 3. public/devPlugin/BoneForge/BoneForge.json
-    public_manifest = json.loads(PUBLIC_MANIFEST_PATH.read_text(encoding="utf-8"))
-    public_manifest["AssemblyVersion"] = version
-    PUBLIC_MANIFEST_PATH.write_text(
-        json.dumps(public_manifest, indent=2) + "\n", encoding="utf-8"
+    # 3. latest/BoneForge.json
+    latest_manifest = json.loads(LATEST_MANIFEST_PATH.read_text(encoding="utf-8"))
+    latest_manifest["AssemblyVersion"] = version
+    LATEST_MANIFEST_PATH.write_text(
+        json.dumps(latest_manifest, indent=2) + "\n", encoding="utf-8"
     )
 
-    # 4. public/repo.json
+    # 4. latest/repo.json
     repo_list = json.loads(REPO_JSON_PATH.read_text(encoding="utf-8"))
     for entry in repo_list:
         if entry.get("InternalName") == "BoneForge":
@@ -263,30 +255,20 @@ def repack_zips() -> None:
         ("images/icon.png", zipfile.ZIP_STORED),
     ]
 
-    DEVPLUGIN_ZIP_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(DEVPLUGIN_ZIP_PATH, "w") as zf:
-        for rel, comp in files:
-            zf.write(
-                PUBLIC_PLUGIN_DIR / rel,
-                arcname=f"BoneForge/{rel}",
-                compress_type=comp,
-                compresslevel=9 if comp == zipfile.ZIP_DEFLATED else None,
-            )
-
+    LATEST_ZIP_PATH.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(LATEST_ZIP_PATH, "w") as zf:
         for rel, comp in files:
             zf.write(
-                PUBLIC_PLUGIN_DIR / rel,
+                LATEST_DIR / rel,
                 arcname=rel,
                 compress_type=comp,
                 compresslevel=9 if comp == zipfile.ZIP_DEFLATED else None,
             )
 
-    for zp in (DEVPLUGIN_ZIP_PATH, LATEST_ZIP_PATH):
-        with zipfile.ZipFile(zp, "r") as zf:
-            bad = zf.testzip()
-            if bad is not None:
-                raise RuntimeError(f"Zip verification failed for {zp}: {bad}")
+    with zipfile.ZipFile(LATEST_ZIP_PATH, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(f"Zip verification failed for {LATEST_ZIP_PATH}: {bad}")
 
 
 def main() -> None:
@@ -313,7 +295,7 @@ def main() -> None:
 
     if args.repack_only:
         repack_zips()
-        print("Repacked BoneForge.zip and latest.zip successfully.")
+        print("Repacked latest.zip successfully.")
         return
 
     if args.apply_version:

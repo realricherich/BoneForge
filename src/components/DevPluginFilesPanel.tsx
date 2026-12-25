@@ -34,7 +34,7 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
       <div className="bg-[#111827] border border-slate-800 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start sm:items-center gap-3.5">
           <img
-            src="/devPlugin/BoneForge/images/icon.png"
+            src="/latest/images/icon.png"
             alt="BoneForge plugin icon"
             referrerPolicy="no-referrer"
             className="w-11 h-11 rounded-lg border border-slate-700/80 object-cover shrink-0 bg-slate-900"
@@ -42,7 +42,7 @@ export function DevPluginFilesPanel({onDownloadBundle}: DevPluginFilesPanelProps
           <div className="space-y-1">
             <div className="flex items-center gap-1.5">
               <h2 className="text-base font-semibold text-slate-100">
-                Dalamud Dev Plugin (v{pluginVersion} · API 15 · Author: richerich)
+                Dalamud Dev Plugin (v{pluginVersion} · API 15)
               </h2>
               <InfoTooltip
                 align="left"

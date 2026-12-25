@@ -23,5 +23,5 @@
   "LoadSync": false,
   "CanUnloadAsync": false,
   "SupportsProfiles": true,
-  "IconUrl": "https://raw.githubusercontent.com/realricherich/BoneForge/main/public/devPlugin/BoneForge/images/icon.png"
+  "IconUrl": "https://raw.githubusercontent.com/realricherich/BoneForge/main/latest/images/icon.png"
 }

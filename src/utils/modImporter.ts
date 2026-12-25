@@ -873,7 +873,7 @@ export async function downloadDevPluginZip(
 ): Promise<void> {
   const zip = new JSZip();
 
-  // 1. Prebuilt direct drop-in devPlugin folder (copy straight to %appdata%\XIVLauncher\devPlugins\BoneForge\)
+  // 1. Prebuilt direct drop-in latest folder (copy straight to %appdata%\XIVLauncher\devPlugins\BoneForge\)
   const prebuiltFiles = [
     'BoneForge.dll',
     'BoneForge.Models.dll',
@@ -888,7 +888,7 @@ export async function downloadDevPluginZip(
   ];
   await Promise.all(
     prebuiltFiles.map(async (fileName) => {
-      const res = await fetch(`/devPlugin/BoneForge/${fileName}`);
+      const res = await fetch(`/latest/${fileName}`);
       if (!res.ok) {
         throw new Error(`Failed to load prebuilt ${fileName} (${res.status})`);
       }

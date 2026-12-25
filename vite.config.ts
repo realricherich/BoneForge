@@ -6,15 +6,34 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    publicDir: false,
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Serves /latest/* in dev and copies src/assets + latest/ into dist/ in production builds.
       {
-        name: 'copy-unbundled-src-assets',
-        apply: 'build',
+        name: 'serve-and-copy-latest-assets',
+        configureServer(server) {
+          server.middlewares.use('/latest', (req, res, next) => {
+            const rel = decodeURIComponent((req.url ?? '/').split('?')[0]).replace(/^\/+/, '');
+            const latestRoot = path.resolve(__dirname, 'latest');
+            const target = path.resolve(latestRoot, rel);
+            if (!target.startsWith(latestRoot + path.sep) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+              return next();
+            }
+            const ext = path.extname(target).toLowerCase();
+            const mime =
+              ext === '.png'
+                ? 'image/png'
+                : ext === '.json'
+                  ? 'application/json'
+                  : ext === '.zip'
+                    ? 'application/zip'
+                    : 'application/octet-stream';
+            res.setHeader('Content-Type', mime);
+            fs.createReadStream(target).pipe(res);
+          });
+        },
         closeBundle(error?: Error): void {
           if (error) {
             return;
@@ -24,6 +43,11 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          const latestDir = path.resolve(__dirname, 'latest');
+          const distLatest = path.resolve(distDir, 'latest');
+          if (fs.existsSync(distDir) && fs.existsSync(latestDir)) {
+            fs.cpSync(latestDir, distLatest, {recursive: true, force: true});
           }
         },
       },

@@ -42,10 +42,10 @@ BoneForge lets you preview FFXIV bosses, Demi-Humans, and story NPCs in a live 3
 1. In-game, open `/xlsettings` → **Experimental** → **Custom Plugin Repositories**.
 2. Add this URL, click **+**, and **Save**:
    ```text
-   https://raw.githubusercontent.com/realricherich/BoneForge/main/public/repo.json
+   https://raw.githubusercontent.com/realricherich/BoneForge/main/latest/repo.json
    ```
 3. Open `/xlplugins` (**All Plugins**), search **BoneForge**, and click **Install**.
 4. Type `/boneforge` in chat to open the window.
 
 ### Drop-In Update (Manual Zip)
-Download [`latest.zip`](https://raw.githubusercontent.com/realricherich/BoneForge/main/public/devPlugin/BoneForge/latest.zip) (or [`BoneForge.zip`](https://raw.githubusercontent.com/realricherich/BoneForge/main/BoneForge/devPlugin/BoneForge.zip)) and extract the `BoneForge/` folder into `%appdata%\XIVLauncher\devPlugins\` (or `~/.xlcore/devPlugins/` on Linux), overwriting any existing files, then enable **Dev Plugins** in `/xlsettings` (or `/xldev`).
+Download [`latest.zip`](https://raw.githubusercontent.com/realricherich/BoneForge/main/latest/latest.zip) and extract its contents into `%appdata%\XIVLauncher\devPlugins\BoneForge\` (or `~/.xlcore/devPlugins/BoneForge/` on Linux), overwriting any existing files, then enable **Dev Plugins** in `/xlsettings` (or `/xldev`).
