@@ -14,8 +14,8 @@
     <Name>BoneForge</Name>
     <InternalName>BoneForge</InternalName>
     <Version>1.1.9.5</Version>
-    <Punchline>3D Model Viewer, NPC Glamourer profiles, Datapath Race Swapper &amp; Penumbra diagnostics.</Punchline>
-    <Description>FFXIV 3D Model Viewer, Body Mod &amp; Human race swapper, per-NPC Glamourer profiles with Demi-Human/Human animation translation and selectable parent bones, Datapath Race Swapper, and Penumbra mod/animation diagnostics. Author: richerich.</Description>
+    <Punchline>3D Model Viewer, NPC Glamourer &amp; Customize+ group profiles, Datapath Race Swapper, and Penumbra diagnostics.</Punchline>
+    <Description>FFXIV 3D Model Viewer, Body Mod &amp; Human race swapper, per-NPC Glamourer profiles with Demi-Human/Human animation translation and selectable parent bones, Customize+ race/gender group assignments with direct fallback, Datapath Race Swapper, and Penumbra mod/animation diagnostics.</Description>
     <DalamudApiLevel>15</DalamudApiLevel>
     <Tags>pose;skeleton;bones;glamourer;penumbra;gpose;npc;boss;bibo;yas;ivcs</Tags>
   </PropertyGroup>
