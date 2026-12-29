@@ -115,13 +115,29 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
     private readonly ICallGateSubscriber<object, int, uint, ulong, int> _glamourerApplyState;
     private readonly ICallGateSubscriber<int, uint, ulong, int> _glamourerRevertState;
 
+    internal readonly record struct ActorSlotIdentity(uint EntityId, uint BaseId, string Name)
+    {
+        public bool Matches(in ActorSlotIdentity other)
+        {
+            if (EntityId != other.EntityId)
+                return false;
+            if (EntityId != 0 && EntityId != 0xE0000000u)
+                return true;
+            if (BaseId != other.BaseId)
+                return false;
+            if (!string.IsNullOrEmpty(Name) && !string.IsNullOrEmpty(other.Name))
+                return string.Equals(Name, other.Name, StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+    }
+
     private readonly Dictionary<string, (string Tag, Guid CollectionId, int Priority, Dictionary<string, string> Swaps)> _appliedTempMods = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<nint, (nint DrawObjPtr, string Signature)> _appliedGlamourerByAddress = [];
-    private readonly Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled)> _manualOverridesByAddress = [];
+    private readonly Dictionary<nint, (nint DrawObjPtr, string Signature, ActorSlotIdentity Identity)> _appliedGlamourerByAddress = [];
+    private readonly Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled, ActorSlotIdentity Identity)> _manualOverridesByAddress = [];
     private readonly Dictionary<string, CompiledGlamourerOverride> _compiledDesignCache = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, string> _appliedTempModSettingsSigByCollection = [];
     private readonly Dictionary<nint, long> _lastRedrawTickByAddress = [];
-    private readonly HashSet<nint> _suppressedActorAddresses = [];
+    private readonly Dictionary<nint, ActorSlotIdentity> _suppressedActorAddresses = [];
 
     private long _lastDesignSyncCheckTick;
     private bool _forceGlamourerScan;
@@ -131,9 +147,9 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
     private readonly Dictionary<string, string> _designFileByIdentifier = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingSyncRedrawProfileIds = new(StringComparer.OrdinalIgnoreCase);
 
-    internal Dictionary<nint, (nint DrawObjPtr, string Signature)> AppliedGlamourerByAddress => _appliedGlamourerByAddress;
-    internal Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled)> ManualOverridesByAddress => _manualOverridesByAddress;
-    internal HashSet<nint> SuppressedActorAddresses => _suppressedActorAddresses;
+    internal Dictionary<nint, (nint DrawObjPtr, string Signature, ActorSlotIdentity Identity)> AppliedGlamourerByAddress => _appliedGlamourerByAddress;
+    internal Dictionary<nint, (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled, ActorSlotIdentity Identity)> ManualOverridesByAddress => _manualOverridesByAddress;
+    internal Dictionary<nint, ActorSlotIdentity> SuppressedActorAddresses => _suppressedActorAddresses;
     internal Dictionary<nint, long> LastRedrawTickByAddress => _lastRedrawTickByAddress;
     internal HashSet<string> PendingSyncRedrawProfileIds => _pendingSyncRedrawProfileIds;
     internal bool ForceGlamourerScan
@@ -148,6 +164,7 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
     internal System.Action<nint>? RevertRuntimeActor;
     internal Func<IReadOnlyList<(int ObjectIndex, nint ActorAddress, nint DrawObjPtr)>>? GetRuntimeAfflictedActors;
     internal System.Action? RestoreRuntimeBindings;
+    public Func<nint, bool>? IsActorDrawBusy;
 
     public bool IsPenumbraAvailable { get; private set; }
     public bool IsPenumbraModEngineEnabled { get; private set; }
@@ -314,6 +331,75 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
         }
 
         return (actorName.Trim(), mc1, mc2);
+    }
+
+    internal unsafe ActorSlotIdentity ExtractSlotIdentity(Character* chara)
+    {
+        if (chara == null)
+            return default;
+
+        var csObj = (CSGameObject*)chara;
+        var (actorName, _, _) = ExtractActorIdentity(chara);
+        return new ActorSlotIdentity(csObj->EntityId, csObj->BaseId, actorName);
+    }
+
+    internal bool IsActorSuppressed(nint actorAddress, in ActorSlotIdentity identity)
+    {
+        if (actorAddress == nint.Zero || !_suppressedActorAddresses.TryGetValue(actorAddress, out var stored))
+            return false;
+
+        if (stored.Matches(identity))
+            return true;
+
+        _suppressedActorAddresses.Remove(actorAddress);
+        return false;
+    }
+
+    internal bool TryGetManualOverride(
+        nint actorAddress,
+        in ActorSlotIdentity identity,
+        out (GlamourerNpcProfile Profile, CompiledGlamourerOverride Compiled) manual)
+    {
+        manual = default;
+        if (actorAddress == nint.Zero || !_manualOverridesByAddress.TryGetValue(actorAddress, out var stored))
+            return false;
+
+        if (!stored.Identity.Matches(identity))
+        {
+            _manualOverridesByAddress.Remove(actorAddress);
+            return false;
+        }
+
+        manual = (stored.Profile, stored.Compiled);
+        return true;
+    }
+
+    internal bool TryGetAppliedGlamourer(
+        nint actorAddress,
+        in ActorSlotIdentity identity,
+        out (nint DrawObjPtr, string Signature) applied)
+    {
+        applied = default;
+        if (actorAddress == nint.Zero || !_appliedGlamourerByAddress.TryGetValue(actorAddress, out var stored))
+            return false;
+
+        if (!stored.Identity.Matches(identity))
+        {
+            _appliedGlamourerByAddress.Remove(actorAddress);
+            return false;
+        }
+
+        applied = (stored.DrawObjPtr, stored.Signature);
+        return true;
+    }
+
+    internal void OnDrawObjectDestroyed(nint drawObjPtr)
+    {
+        if (drawObjPtr == nint.Zero)
+            return;
+
+        foreach (var kv in _appliedGlamourerByAddress.Where(p => p.Value.DrawObjPtr == drawObjPtr).Select(p => p.Key).ToList())
+            _appliedGlamourerByAddress.Remove(kv);
     }
 
     private void TryEnsureGlamourDesignsWatcher()
@@ -684,47 +770,63 @@ public sealed partial class PenumbraGlamourerIpc : IDisposable, IPenumbraPathRes
     {
         try
         {
-            var addr = actorAddress;
-            if (addr == nint.Zero && objectIndex >= 0 && objectIndex < _objectTable.Length)
-                addr = _objectTable[objectIndex]?.Address ?? nint.Zero;
+            var liveObj = objectIndex >= 0 && objectIndex < _objectTable.Length ? _objectTable[objectIndex] : null;
+            var addr = actorAddress != nint.Zero ? actorAddress : (liveObj?.Address ?? nint.Zero);
+            if (addr == nint.Zero || objectIndex < 0)
+                return;
 
+            // Validate the slot still points to the expected live actor
+            if (liveObj is not null && liveObj.Address != nint.Zero && liveObj.Address != addr)
+                return;
+
+            var csObj = (CSGameObject*)addr;
+            if (csObj == null || csObj->DrawObject == null || !csObj->IsCharacter())
+                return;
+
+            if (IsActorDrawBusy?.Invoke(addr) == true)
+                return;
+
+            var now = Environment.TickCount64;
+            if (_lastRedrawTickByAddress.TryGetValue(addr, out var lastTick) && now - lastTick < 300)
+                return;
+
+            var isCutsceneSlot = objectIndex >= 200;
             var forceDirectDrawToggle = false;
-            if (addr != nint.Zero)
+            if (IsPenumbraAvailable)
             {
-                var csObj = (CSGameObject*)addr;
-                if (csObj != null)
+                try
                 {
-                    if (!csObj->IsCharacter())
-                    {
-                        forceDirectDrawToggle = true;
-                    }
-                    else if (IsPenumbraAvailable && objectIndex >= 0)
-                    {
-                        try
-                        {
-                            var info = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
-                            forceDirectDrawToggle = !info.ObjectValid;
-                        }
-                        catch
-                        {
-                            // Ignore IPC check failure
-                        }
-                    }
-
-                    if (forceDirectDrawToggle)
-                    {
-                        if (csObj->DrawObject != null)
-                        {
-                            csObj->DisableDraw();
-                            csObj->EnableDraw();
-                        }
-                        return;
-                    }
+                    var info = _penumbraGetCollectionForObject.InvokeFunc(objectIndex);
+                    forceDirectDrawToggle = !info.ObjectValid;
+                }
+                catch
+                {
+                    // Ignore IPC check failure
                 }
             }
 
-            if (IsPenumbraAvailable && objectIndex >= 0)
+            if (forceDirectDrawToggle)
+            {
+                // Never run synchronous DisableDraw/EnableDraw on cutscene slots; Penumbra RedrawObject handles queueing safely.
+                if (!isCutsceneSlot)
+                {
+                    _lastRedrawTickByAddress[addr] = now;
+                    csObj->DisableDraw();
+                    csObj->EnableDraw();
+                }
+                else if (IsPenumbraAvailable)
+                {
+                    _lastRedrawTickByAddress[addr] = now;
+                    _penumbraRedrawObject.InvokeAction(objectIndex, 0);
+                }
+                return;
+            }
+
+            if (IsPenumbraAvailable)
+            {
+                _lastRedrawTickByAddress[addr] = now;
                 _penumbraRedrawObject.InvokeAction(objectIndex, 0);
+            }
         }
         catch
         {

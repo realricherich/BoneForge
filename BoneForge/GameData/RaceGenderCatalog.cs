@@ -169,7 +169,8 @@ public static unsafe class RaceGenderCatalog
         IGameObject obj,
         IDataManager? dataManager = null,
         bool preferOriginalAppearance = false,
-        IGameObject? cutsceneParentObj = null)
+        IGameObject? cutsceneParentObj = null,
+        IGameObject? localPlayerObj = null)
     {
         return ClassifyNativeActor(
             (CSGameObject*)obj.Address,
@@ -178,7 +179,7 @@ public static unsafe class RaceGenderCatalog
             SpecialScreenKind.None,
             isClientObject: false,
             cutsceneParentObj is not null ? (CSGameObject*)cutsceneParentObj.Address : null,
-            localPlayerObj: null,
+            localPlayerObj: localPlayerObj is not null ? (CSGameObject*)localPlayerObj.Address : null,
             nameOverride: obj.Name.TextValue);
     }
 
@@ -208,8 +209,7 @@ public static unsafe class RaceGenderCatalog
 
         var isCutsceneCloneOfPc = !isClientObject &&
                                   objIndex >= 200 &&
-                                  ((baseId == 0 &&
-                                    cutsceneParentCs != null &&
+                                  ((cutsceneParentCs != null &&
                                     (ObjectKind)(byte)cutsceneParentCs->ObjectKind == ObjectKind.Pc) ||
                                    (csObj->IsCharacter() && ((Character*)csObj)->ContentId != 0));
 
@@ -220,11 +220,17 @@ public static unsafe class RaceGenderCatalog
             or SpecialScreenKind.Cards;
 
         var isPc = kind == ObjectKind.Pc || isCutsceneCloneOfPc || isSpecialPcScreen;
+        var matchesLocalIdentity = localPlayerObj != null &&
+                                   ((entityId != 0 && entityId != NonUniqueCutsceneEntityId && entityId == localPlayerObj->EntityId) ||
+                                    (csObj->IsCharacter() && localPlayerObj->IsCharacter() &&
+                                     ((Character*)csObj)->ContentId != 0 &&
+                                     ((Character*)csObj)->ContentId == ((Character*)localPlayerObj)->ContentId));
         var isLocalPlayer = treatAsLocalPlayer ||
                             (!isClientObject && objIndex == 0 && kind == ObjectKind.Pc) ||
                             specialScreen is SpecialScreenKind.Lobby or SpecialScreenKind.CharacterWindow or SpecialScreenKind.TryOn ||
                             (specialScreen == SpecialScreenKind.Cards && (objIndex == 244 || isClientObject)) ||
-                            (cutsceneParentCs != null && cutsceneParentCs->ObjectIndex == 0 && (ObjectKind)(byte)cutsceneParentCs->ObjectKind == ObjectKind.Pc && isPc);
+                            (cutsceneParentCs != null && cutsceneParentCs->ObjectIndex == 0 && (ObjectKind)(byte)cutsceneParentCs->ObjectKind == ObjectKind.Pc && isPc) ||
+                            (isPc && matchesLocalIdentity);
         var isMinion = !isSpecialPcScreen && kind == ObjectKind.Companion;
         var isMount = !isSpecialPcScreen && kind is ObjectKind.Mount or ObjectKind.FollowMount;
         var isOrnament = !isSpecialPcScreen && kind == ObjectKind.Ornament;
@@ -238,6 +244,8 @@ public static unsafe class RaceGenderCatalog
         byte visualGender = 255;
         var visualIsChild = false;
         var visualIsElderly = false;
+        string? primarySkeletonPath = null;
+        CharacterBase.ModelType? drawModelType = null;
 
         byte origRaceId = 0;
         byte origClanId = 0;
@@ -251,7 +259,8 @@ public static unsafe class RaceGenderCatalog
             csObj->DrawObject->GetObjectType() == FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType.CharacterBase)
         {
             var cb = (CharacterBase*)csObj->DrawObject;
-            if (cb->GetModelType() == CharacterBase.ModelType.Human)
+            drawModelType = cb->GetModelType();
+            if (drawModelType == CharacterBase.ModelType.Human)
             {
                 var human = (Human*)cb;
                 visualRaceId = human->Customize.Race;
@@ -262,12 +271,22 @@ public static unsafe class RaceGenderCatalog
                 else if (IsElderlyCustomize(human->Customize.Race, human->Customize.Sex, human->Customize.BodyType, human->Customize.Face))
                     visualIsElderly = true;
             }
+
+            if (cb->Skeleton != null &&
+                cb->Skeleton->PartialSkeletons != null &&
+                cb->Skeleton->PartialSkeletonCount > 0 &&
+                cb->Skeleton->PartialSkeletons[0].SkeletonResourceHandle != null)
+            {
+                primarySkeletonPath = cb->Skeleton->PartialSkeletons[0].SkeletonResourceHandle->FileName.ToString();
+            }
         }
 
         if (csObj->IsCharacter())
         {
             var csCh = (Character*)csObj;
-            if (csCh->ModelContainer.ModelCharaId > 0)
+            if (csCh->ModelContainer.ModelCharaId_2 > 0)
+                modelCharaId = (uint)csCh->ModelContainer.ModelCharaId_2;
+            else if (csCh->ModelContainer.ModelCharaId > 0)
                 modelCharaId = (uint)csCh->ModelContainer.ModelCharaId;
 
             if (visualRaceId == 0)
@@ -288,8 +307,20 @@ public static unsafe class RaceGenderCatalog
             }
         }
 
-        if (visualGender > 1 && csObj->Sex <= 1)
+        if (modelCharaId == 0 && cutsceneParentCs != null && cutsceneParentCs->IsCharacter())
+        {
+            var parentCh = (Character*)cutsceneParentCs;
+            if (parentCh->ModelContainer.ModelCharaId_2 > 0)
+                modelCharaId = (uint)parentCh->ModelContainer.ModelCharaId_2;
+            else if (parentCh->ModelContainer.ModelCharaId > 0)
+                modelCharaId = (uint)parentCh->ModelContainer.ModelCharaId;
+        }
+
+        if (visualGender > 1 && csObj->Sex <= 1 && (isPc || visualRaceId is >= 1 and <= 8 || csObj->Sex == 1))
             visualGender = csObj->Sex;
+
+        byte mcType = 0;
+        ushort mcModel = 0;
 
         // Resolve original pre-Glamourer identity from authoritative game/Lumina state when requested
         if (preferOriginalAppearance)
@@ -386,16 +417,26 @@ public static unsafe class RaceGenderCatalog
                         }
                         else if (enpc.ModelChara.RowId > 0)
                         {
+                            if (modelCharaId == 0)
+                                modelCharaId = enpc.ModelChara.RowId;
                             var mc = enpc.ModelChara.ValueNullable;
-                            if (mc is { Type: 1, Model: > 0 } && enpc.Gender <= 1)
+                            if (mc is { } mcVal)
                             {
-                                origGender = enpc.Gender;
-                                origIsChild = enpc.BodyType == 4;
-                                hasOrigHumanTruth = true;
-                            }
-                            else if (mc is { Type: > 1 })
-                            {
-                                isNativeNonHumanOrig = true;
+                                mcType = mcVal.Type;
+                                mcModel = mcVal.Model;
+                                if (mcVal.Type == 1 && mcVal.Model > 0)
+                                {
+                                    origIsChild = enpc.BodyType == 4;
+                                    if (enpc.Gender == 1 || (enpc.Gender == 0 && visualRaceId > 0 && visualGender == 0))
+                                    {
+                                        origGender = enpc.Gender;
+                                        hasOrigHumanTruth = true;
+                                    }
+                                }
+                                else if (mcVal.Type > 1 && visualRaceId > 0 && (modelCharaId == 0 || modelCharaId != enpc.ModelChara.RowId))
+                                {
+                                    isNativeNonHumanOrig = true;
+                                }
                             }
                         }
                     }
@@ -419,18 +460,33 @@ public static unsafe class RaceGenderCatalog
                         }
                         else if (bnpc.ModelChara.RowId > 0 && bnpc.ModelChara.ValueNullable is { } mc)
                         {
-                            if (mc.Type == 1 && identityCs != null && identityCs->Sex <= 1)
+                            if (modelCharaId == 0)
+                                modelCharaId = bnpc.ModelChara.RowId;
+                            mcType = mc.Type;
+                            mcModel = mc.Model;
+                            if (mc.Type == 1 && identityCs != null &&
+                                (identityCs->Sex == 1 || (identityCs->Sex == 0 && visualRaceId > 0 && visualGender == 0)))
                             {
                                 origGender = identityCs->Sex;
                                 hasOrigHumanTruth = true;
                             }
-                            else if (mc.Type > 1)
+                            else if (mc.Type > 1 && visualRaceId > 0 && (modelCharaId == 0 || modelCharaId != bnpc.ModelChara.RowId))
                             {
                                 isNativeNonHumanOrig = true;
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if (modelCharaId > 0 && mcType == 0 && dataManager is not null)
+        {
+            var mcSheet = dataManager.GetExcelSheet<ModelChara>();
+            if (mcSheet is not null && mcSheet.TryGetRow(modelCharaId, out var mcRow))
+            {
+                mcType = mcRow.Type;
+                mcModel = mcRow.Model;
             }
         }
 
@@ -481,20 +537,52 @@ public static unsafe class RaceGenderCatalog
         }
 
         var actorName = !string.IsNullOrWhiteSpace(nameOverride) ? nameOverride.Trim() : ReadGameObjectName(csObj);
+        if (string.IsNullOrWhiteSpace(actorName) && cutsceneParentCs != null)
+            actorName = ReadGameObjectName(cutsceneParentCs);
         if (string.IsNullOrWhiteSpace(actorName) && isLocalPlayer && localPlayerObj != null)
             actorName = ReadGameObjectName(localPlayerObj);
-
-        if (raceId == 0 && !isPc && !isMinion && !isMount && !isOrnament && dataManager is not null && !string.IsNullOrWhiteSpace(actorName))
+        if (string.IsNullOrWhiteSpace(actorName) && dataManager is not null)
         {
-            if (TryInferFromNameAndDatabase(actorName, modelCharaId, out var infRace, out var infClan, out var infGender, out var infChild, out var infElderly))
+            var lookupBaseId = baseId != 0
+                ? baseId
+                : (cutsceneParentCs != null ? cutsceneParentCs->BaseId : 0u);
+            if (lookupBaseId > 0 && (isNpc || kind is ObjectKind.EventNpc or ObjectKind.Cutscene))
             {
-                if (raceId == 0) raceId = infRace;
-                if (clanId == 0) clanId = infClan;
-                if (gender == 255) gender = infGender;
+                var residentSheet = dataManager.GetExcelSheet<ENpcResident>();
+                if (residentSheet is not null && residentSheet.TryGetRow(lookupBaseId, out var resRow))
+                {
+                    var resName = resRow.Singular.ExtractText().Trim();
+                    if (!string.IsNullOrWhiteSpace(resName))
+                        actorName = resName;
+                }
+            }
+        }
+
+        if ((raceId == 0 || gender > 1) && !isMinion && !isMount && !isOrnament)
+        {
+            if (TryInferFromNameAndDatabase(
+                    actorName,
+                    modelCharaId,
+                    mcType,
+                    mcModel,
+                    primarySkeletonPath,
+                    out var infRace,
+                    out var infClan,
+                    out var infGender,
+                    out var infChild,
+                    out var infElderly))
+            {
+                if (raceId == 0 && infRace != 0) raceId = infRace;
+                if (clanId == 0 && infClan != 0) clanId = infClan;
+                if (infGender <= 1 && (gender > 1 || (!hasOrigHumanTruth && visualRaceId == 0)))
+                    gender = infGender;
                 isChild |= infChild;
                 isElderly |= infElderly;
             }
         }
+
+        if (gender > 1 && csObj->Sex <= 1 && (drawModelType is null or CharacterBase.ModelType.Human || mcType == 1))
+            gender = csObj->Sex;
 
         if (clanId == 0 && raceId is >= 1 and <= 8)
             clanId = (byte)((raceId - 1) * 2 + 1);
@@ -609,18 +697,16 @@ public static unsafe class RaceGenderCatalog
 
     private static bool IsElderlyCustomize(byte raceId, byte gender, byte bodyType, byte faceType)
     {
-        // FFXIV NPC elderly faces typically use high special face IDs or BodyType == 2
-        if (bodyType == 2)
-            return true;
-
-        // Many ARR-DT elderly NPCs use face indices 100-109 or 120+ with wrinkled/bearded head slots
-        // Keep conservative range so normal custom Scion faces (e.g., Y'shtola 101) aren't falsely tagged unless bodyType==2 or known range
-        return faceType is >= 150 and <= 240;
+        // Only BodyType == 2 denotes an elderly FFXIV body rig; adult custom NPC faces frequently use IDs 150-240.
+        return bodyType == 2;
     }
 
     private static bool TryInferFromNameAndDatabase(
         string name,
         uint modelCharaId,
+        byte mcType,
+        ushort mcModel,
+        string? skeletonPath,
         out byte raceId,
         out byte clanId,
         out byte gender,
@@ -633,26 +719,110 @@ public static unsafe class RaceGenderCatalog
         isChild = false;
         isElderly = false;
 
-        if (modelCharaId == 1074 || name.Contains("Meteion", StringComparison.OrdinalIgnoreCase))
+        var skel = skeletonPath ?? string.Empty;
+        var demiModel = mcType == 2 && mcModel > 0
+            ? mcModel
+            : (modelCharaId is >= 1000 and <= 1999 ? (ushort)modelCharaId : (ushort)0);
+
+        if (demiModel == 1074 ||
+            skel.Contains("/d1074/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Meteion", StringComparison.OrdinalIgnoreCase))
         {
             raceId = 1; clanId = 1; gender = 1; isChild = true;
             return true;
         }
-        if (modelCharaId == 1048 || name.Contains("Gaia", StringComparison.OrdinalIgnoreCase))
+        if (demiModel == 1048 ||
+            skel.Contains("/d1048/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Gaia", StringComparison.OrdinalIgnoreCase))
         {
             raceId = 1; clanId = 1; gender = 1;
             return true;
         }
-        if (modelCharaId == 1078 || name.Equals("Zero", StringComparison.OrdinalIgnoreCase))
+        if (demiModel == 1078 ||
+            skel.Contains("/d1078/", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Zero", StringComparison.OrdinalIgnoreCase))
         {
             raceId = 1; clanId = 1; gender = 1;
             return true;
         }
-        if (modelCharaId == 1088 || name.Contains("Sphene", StringComparison.OrdinalIgnoreCase))
+        if (demiModel == 1088 ||
+            skel.Contains("/d1088/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Sphene", StringComparison.OrdinalIgnoreCase))
         {
             raceId = 1; clanId = 1; gender = 1;
             return true;
         }
+        if (demiModel == 1024 ||
+            skel.Contains("/d1024/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Yotsuyu", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Tsuyu", StringComparison.OrdinalIgnoreCase))
+        {
+            raceId = 1; clanId = 1; gender = 1;
+            return true;
+        }
+        if (demiModel is 1034 or 1035 ||
+            skel.Contains("/d1034/", StringComparison.OrdinalIgnoreCase) ||
+            skel.Contains("/d1035/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Feo Ul", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Titania", StringComparison.OrdinalIgnoreCase))
+        {
+            raceId = 1; clanId = 1; gender = 1; isChild = true;
+            return true;
+        }
+        if (demiModel == 1069 ||
+            skel.Contains("/d1069/", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Loporrit", StringComparison.OrdinalIgnoreCase))
+        {
+            raceId = 1; clanId = 1; gender = 1; isChild = true;
+            return true;
+        }
+        if (demiModel == 1019 ||
+            skel.Contains("/d1019/", StringComparison.OrdinalIgnoreCase))
+        {
+            raceId = 1; clanId = 1; gender = 1;
+            return true;
+        }
+        if (name.Contains("Emet-Selch", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Solus", StringComparison.OrdinalIgnoreCase))
+        {
+            raceId = 1; clanId = 1; gender = 0;
+            return true;
+        }
+
+        // Infer Human race/gender/child from primary skeleton path (e.g. chara/human/c0201/... or c0104)
+        var humanIdx = skel.IndexOf("chara/human/c", StringComparison.OrdinalIgnoreCase);
+        if (humanIdx >= 0 && humanIdx + 17 <= skel.Length)
+        {
+            var codeSpan = skel.AsSpan(humanIdx + 13, 4);
+            if (int.TryParse(codeSpan, out var cCode))
+            {
+                var body = cCode % 100;
+                var typeCode = cCode / 100;
+                isChild = body == 4;
+                switch (typeCode)
+                {
+                    case 1: raceId = 1; clanId = 1; gender = 0; return true;
+                    case 2: raceId = 1; clanId = 1; gender = 1; return true;
+                    case 3: raceId = 1; clanId = 2; gender = 0; return true;
+                    case 4: raceId = 1; clanId = 2; gender = 1; return true;
+                    case 5: raceId = 2; clanId = 3; gender = 0; return true;
+                    case 6: raceId = 2; clanId = 3; gender = 1; return true;
+                    case 7: raceId = 4; clanId = 7; gender = 0; return true;
+                    case 8: raceId = 4; clanId = 7; gender = 1; return true;
+                    case 9: raceId = 5; clanId = 9; gender = 0; return true;
+                    case 10: raceId = 5; clanId = 9; gender = 1; return true;
+                    case 11: raceId = 3; clanId = 5; gender = 0; return true;
+                    case 12: raceId = 3; clanId = 5; gender = 1; return true;
+                    case 13: raceId = 6; clanId = 11; gender = 0; return true;
+                    case 14: raceId = 6; clanId = 11; gender = 1; return true;
+                    case 15: raceId = 7; clanId = 13; gender = 0; return true;
+                    case 16: raceId = 7; clanId = 13; gender = 1; return true;
+                    case 17: raceId = 8; clanId = 15; gender = 0; return true;
+                    case 18: raceId = 8; clanId = 15; gender = 1; return true;
+                }
+            }
+        }
+
         if (name.Contains("Elder ", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("Louisoix", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("Matoya", StringComparison.OrdinalIgnoreCase))

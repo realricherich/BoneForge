@@ -1,3 +1,7 @@
+using System.Collections;
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
 using BoneForge.GameData;
@@ -16,6 +20,13 @@ public sealed record CustomizePlusReportedProfile(
     string ProfileName,
     int BoneCount);
 
+public sealed record CustomizePlusEditorTarget(
+    byte IdentifierType,
+    byte ObjectKind,
+    ushort IndexOrWorld,
+    uint DataId,
+    string Name);
+
 public sealed record CustomizePlusOwnSettings(
     bool PluginEnabled,
     bool ApplyToNpcs,
@@ -31,8 +42,8 @@ public sealed record CustomizePlusOwnSettings(
     Guid DefaultLocalPlayerProfileId);
 
 /// <summary>
-/// Full CustomizePlus IPC client (read + live change tracking + temporary profile injection + removal).
-/// Supports live CustomizePlus.General / CustomizePlus.Profile IPC events & calls with disk fallback.
+/// Reads Customize+ saved profiles & ordered templates directly (live Customize+ ProfileManager -> disk v6 templates -> IPC fallback)
+/// and inspects live Customize+ TemplateEditorManager, ArmatureManager, and CutsceneService state.
 /// </summary>
 public sealed class CustomizePlusIpc : IDisposable
 {
@@ -45,22 +56,18 @@ public sealed class CustomizePlusIpc : IDisposable
     private readonly ICallGateSubscriber<ushort, (int, Guid?)> _getActiveProfileId;
     private readonly ICallGateSubscriber<Guid, (int, string?)> _getProfileByUniqueId;
     private readonly ICallGateSubscriber<IList<(Guid UniqueId, string Name, string VirtualPath, List<(string Name, ushort WorldId, byte CharacterType, ushort CharacterSubType)> Characters, int Priority, bool IsEnabled)>> _getProfileList;
-    private readonly ICallGateSubscriber<ushort, string, (int, Guid?)> _setTemporaryProfileOnCharacter;
     private readonly ICallGateSubscriber<ushort, int> _deleteTemporaryProfileOnCharacter;
     private readonly ICallGateSubscriber<Guid, int> _deleteTemporaryProfileByUniqueId;
     private readonly ICallGateSubscriber<ushort, Guid, object> _onProfileUpdateEvent;
 
     private readonly Dictionary<ushort, (long Tick, CustomizePlusReportedProfile Summary)> _reportedCache = [];
     private readonly Dictionary<Guid, (string Name, int BoneCount)> _profileMetaCache = [];
-    private readonly Dictionary<Guid, string> _profileJsonCache = [];
-    private readonly Dictionary<Guid, string> _rawIpcJsonCache = [];
-    private readonly Dictionary<Guid, long> _enrichedDiskVersionById = [];
+    private readonly Dictionary<Guid, IReadOnlyDictionary<string, CustomizePlusBoneTransform>> _profileBoneMapCache = [];
     private readonly Dictionary<Guid, string> _profileHashById = [];
     private readonly Dictionary<Guid, long> _profileRevisionById = [];
     private readonly Dictionary<Guid, JObject> _diskTemplatesCache = [];
-    private readonly Dictionary<Guid, string> _diskFlattenedProfileJsonCache = [];
-    private readonly Dictionary<Guid, JObject> _diskForkProfilePropsCache = [];
-    private readonly Dictionary<Guid, Dictionary<string, JObject>> _diskForkBonePropsCache = [];
+    private readonly Dictionary<Guid, JObject> _diskProfilesCache = [];
+    private readonly Dictionary<Guid, IReadOnlyDictionary<string, CustomizePlusBoneTransform>> _diskBoneMapCache = [];
     private readonly List<CustomizePlusSavedProfileInfo> _diskSavedProfilesCache = [];
     private List<CustomizePlusSavedProfileInfo> _savedProfilesCache = [];
     private string _listSnapshotSignature = string.Empty;
@@ -81,6 +88,89 @@ public sealed class CustomizePlusIpc : IDisposable
     private volatile bool _ipcEventPending;
     private bool _profileUpdateSubscribed;
 
+    // Reflection caches into Customize+'s AssemblyLoadContext
+    private WeakReference<AssemblyLoadContext>? _cplusAlcRef;
+    private long _lastServiceResolveAttemptTick;
+
+    private readonly record struct MemberAccessor(PropertyInfo? Property, FieldInfo? Field)
+    {
+        public bool IsValid => Property is not null || Field is not null;
+
+        public object? GetValue(object? target)
+        {
+            if (target is null)
+                return null;
+            if (Property is not null)
+                return Property.GetValue(target);
+            if (Field is not null)
+                return Field.GetValue(target);
+            return null;
+        }
+    }
+
+    // TemplateEditorManager
+    private object? _editorManagerObj;
+    private MemberAccessor _edIsActive;
+    private MemberAccessor _edIsPaused;
+    private MemberAccessor _edProfile;
+    private MemberAccessor _edCharacter;
+    private MemberAccessor _edProfEnabled;
+    private MemberAccessor _edProfChars;
+
+    // ProfileManager
+    private object? _profileManagerObj;
+    private MemberAccessor _pmProfiles;
+    private MemberAccessor _cpProfUniqueId;
+    private MemberAccessor _cpProfName;
+    private MemberAccessor _cpProfEnabled;
+    private MemberAccessor _cpProfTemplates;
+    private MemberAccessor _cpProfDisabledTemplates;
+    private MemberAccessor _cpTplUniqueId;
+    private MemberAccessor _cpTplBones;
+    private MemberAccessor _cpBtTrans;
+    private MemberAccessor _cpBtRot;
+    private MemberAccessor _cpBtScale;
+    private MemberAccessor _cpBtChildScale;
+    private MemberAccessor _cpBtPropTrans;
+    private MemberAccessor _cpBtPropRot;
+    private MemberAccessor _cpBtPropScale;
+    private MemberAccessor _cpBtChildIndep;
+
+    // CutsceneService
+    private object? _cutsceneServiceObj;
+    private MethodInfo? _csGetParentIdxMethod;
+
+    // ArmatureManager
+    private object? _armatureManagerObj;
+    private MemberAccessor _amArmatures;
+    private MemberAccessor _armProfile;
+    private MemberAccessor _armActorId;
+    private MemberAccessor _armIsBuilt;
+    private MemberAccessor _armIsVisible;
+
+    // ActorIdentifier
+    private FieldInfo? _aidTypeField;
+    private PropertyInfo? _aidTypeProp;
+    private FieldInfo? _aidKindField;
+    private PropertyInfo? _aidKindProp;
+    private FieldInfo? _aidHomeWorldField;
+    private PropertyInfo? _aidHomeWorldProp;
+    private FieldInfo? _aidIndexField;
+    private PropertyInfo? _aidIndexProp;
+    private FieldInfo? _aidRetainerField;
+    private PropertyInfo? _aidRetainerProp;
+    private FieldInfo? _aidDataIdField;
+    private PropertyInfo? _aidDataIdProp;
+    private FieldInfo? _aidPlayerNameField;
+    private PropertyInfo? _aidPlayerNameProp;
+    private MethodInfo? _aidToNameMethod;
+    private FieldInfo? _worldIdInnerField;
+    private PropertyInfo? _worldIdInnerProp;
+    private FieldInfo? _objIdxInnerField;
+    private PropertyInfo? _objIdxInnerProp;
+    private FieldInfo? _npcIdInnerField;
+    private PropertyInfo? _npcIdInnerProp;
+
     public bool IsAvailable { get; private set; }
     public string ApiVersionText { get; private set; } = "Unavailable";
     public string LastError { get; private set; } = string.Empty;
@@ -99,7 +189,6 @@ public sealed class CustomizePlusIpc : IDisposable
         _getActiveProfileId = pluginInterface.GetIpcSubscriber<ushort, (int, Guid?)>("CustomizePlus.Profile.GetActiveProfileIdOnCharacter");
         _getProfileByUniqueId = pluginInterface.GetIpcSubscriber<Guid, (int, string?)>("CustomizePlus.Profile.GetByUniqueId");
         _getProfileList = pluginInterface.GetIpcSubscriber<IList<(Guid, string, string, List<(string, ushort, byte, ushort)>, int, bool)>>("CustomizePlus.Profile.GetList");
-        _setTemporaryProfileOnCharacter = pluginInterface.GetIpcSubscriber<ushort, string, (int, Guid?)>("CustomizePlus.Profile.SetTemporaryProfileOnCharacter");
         _deleteTemporaryProfileOnCharacter = pluginInterface.GetIpcSubscriber<ushort, int>("CustomizePlus.Profile.DeleteTemporaryProfileOnCharacter");
         _deleteTemporaryProfileByUniqueId = pluginInterface.GetIpcSubscriber<Guid, int>("CustomizePlus.Profile.DeleteTemporaryProfileByUniqueId");
         _onProfileUpdateEvent = pluginInterface.GetIpcSubscriber<ushort, Guid, object>("CustomizePlus.Profile.OnUpdate");
@@ -130,9 +219,15 @@ public sealed class CustomizePlusIpc : IDisposable
         _ipcEventPending = true;
         _reportedCache.Remove(objectIndex);
         if (profileId != Guid.Empty)
+        {
             _profileMetaCache.Remove(profileId);
+            _profileBoneMapCache.Remove(profileId);
+        }
         else
+        {
             _profileMetaCache.Clear();
+            _profileBoneMapCache.Clear();
+        }
 
         _lastProfileListFetchTick = 0;
         ProfilesRevision++;
@@ -178,9 +273,7 @@ public sealed class CustomizePlusIpc : IDisposable
     {
         _reportedCache.Clear();
         _profileMetaCache.Clear();
-        _profileJsonCache.Clear();
-        _rawIpcJsonCache.Clear();
-        _enrichedDiskVersionById.Clear();
+        _profileBoneMapCache.Clear();
         _lastProfileListFetchTick = 0;
         Interlocked.Increment(ref _diskCacheVersion);
 
@@ -233,8 +326,7 @@ public sealed class CustomizePlusIpc : IDisposable
         if (!_config.EnableCustomizePlusLiveSync && !eventTriggered)
             return false;
 
-        // Avoid heavy IPC calls on every frame; debounce events to 250ms and background polls to 1500ms
-        var minIntervalMs = eventTriggered ? 250 : 1500;
+        var minIntervalMs = eventTriggered ? 200 : 1200;
         if (now - _lastLiveSyncTick < minIntervalMs)
             return false;
 
@@ -259,13 +351,11 @@ public sealed class CustomizePlusIpc : IDisposable
 
         var anyChanged = false;
 
-        // 1. Lightweight profile header list check (avoids calling GetByUniqueId for every unreferenced profile)
         var oldSig = _listSnapshotSignature;
         var refreshedList = GetSavedProfiles(forceRefresh: true, refreshAllMetadata: false);
         if (!string.Equals(oldSig, _listSnapshotSignature, StringComparison.Ordinal))
             anyChanged = true;
 
-        // 2. Poll JSON only for watched/assigned profile IDs and short-circuit on raw string match before hashing/parsing
         var checkIds = new HashSet<Guid>(watchedProfileIds.Where(id => id != Guid.Empty));
         foreach (var g in _config.CustomizePlusGroupAssignments)
         {
@@ -277,29 +367,10 @@ public sealed class CustomizePlusIpc : IDisposable
 
         foreach (var uid in checkIds)
         {
-            var freshJson = FetchProfileJsonRaw(uid);
-            if (string.IsNullOrWhiteSpace(freshJson))
-                continue;
-
-            if (_profileJsonCache.TryGetValue(uid, out var prevRaw) &&
-                string.Equals(prevRaw, freshJson, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var hash = ComputeStableHash(freshJson);
-            _profileJsonCache[uid] = freshJson;
-            if (!_profileHashById.TryGetValue(uid, out var prevHash) || !string.Equals(prevHash, hash, StringComparison.Ordinal))
-            {
-                _profileHashById[uid] = hash;
-                _profileRevisionById[uid] = (_profileRevisionById.TryGetValue(uid, out var cur) ? cur : 0L) + 1L;
-                UpdateMetaFromJson(uid, freshJson);
+            if (RefreshProfileBoneMapSnapshot(uid, out _, out _))
                 anyChanged = true;
-                LiveProfilesChanged?.Invoke(uid);
-            }
         }
 
-        // 3. Sync live profile names into saved group assignments cleanly
         if (refreshedList.Count > 0 && _config.CustomizePlusGroupAssignments.Count > 0)
         {
             var byId = refreshedList.ToDictionary(p => p.UniqueId, p => p.Name);
@@ -388,79 +459,102 @@ public sealed class CustomizePlusIpc : IDisposable
         return _savedProfilesCache;
     }
 
-    public string? GetProfileCharacterJson(Guid uniqueId, bool forceRefresh = false)
+    /// <summary>
+    /// Reads a Customize+ profile's ordered saved templates directly (live Customize+ ProfileManager -> disk templates -> IPC JSON fallback)
+    /// and merges enabled templates in order (later enabled template overwrites earlier per bone), matching Customize+ 1:1.
+    /// </summary>
+    public IReadOnlyDictionary<string, CustomizePlusBoneTransform>? GetSavedProfileBoneMap(Guid uniqueId, bool forceRefresh = false)
     {
         if (uniqueId == Guid.Empty)
             return null;
 
-        if (!forceRefresh && _profileJsonCache.TryGetValue(uniqueId, out var cached))
+        if (!forceRefresh && _profileBoneMapCache.TryGetValue(uniqueId, out var cached))
             return cached;
 
-        var raw = FetchProfileJsonRaw(uniqueId);
-        if (!string.IsNullOrWhiteSpace(raw))
-        {
-            _profileJsonCache[uniqueId] = raw;
-            var hash = ComputeStableHash(raw);
-            if (!_profileHashById.TryGetValue(uniqueId, out var oldHash) || !string.Equals(oldHash, hash, StringComparison.Ordinal))
-            {
-                _profileHashById[uniqueId] = hash;
-                _profileRevisionById[uniqueId] = (_profileRevisionById.TryGetValue(uniqueId, out var cur) ? cur : 0L) + 1L;
-            }
-            UpdateMetaFromJson(uniqueId, raw);
-        }
-        return raw;
+        RefreshProfileBoneMapSnapshot(uniqueId, out var map, out _);
+        return map;
     }
 
-    private string? FetchProfileJsonRaw(Guid uniqueId)
+    private bool RefreshProfileBoneMapSnapshot(
+        Guid uniqueId,
+        out IReadOnlyDictionary<string, CustomizePlusBoneTransform>? map,
+        out string? profileName)
     {
-        var diskVer = EnsureDiskCachesLoaded();
+        map = null;
+        profileName = null;
 
-        if (_config.EnableCustomizePlusIntegration && IsAvailable)
+        if (uniqueId == Guid.Empty)
+            return false;
+
+        // 1. Live Customize+ ProfileManager in memory (exact ordered Profile.Templates & DisabledTemplates, live slider edits)
+        if (_config.EnableCustomizePlusIntegration &&
+            IsAvailable &&
+            TryBuildBoneMapFromLiveProfileManager(uniqueId, out var liveMap, out var liveName))
         {
-            try
+            map = liveMap;
+            profileName = liveName;
+        }
+        else
+        {
+            // 2. Direct disk v6/legacy profiles/*.json + templates/*.json
+            EnsureDiskCachesLoaded();
+            if (_diskBoneMapCache.TryGetValue(uniqueId, out var diskMap))
             {
-                var (code, json) = _getProfileByUniqueId.InvokeFunc(uniqueId);
-                if (code == 0 && !string.IsNullOrWhiteSpace(json))
+                map = diskMap;
+                if (_diskProfilesCache.TryGetValue(uniqueId, out var diskObj))
+                    profileName = diskObj["Name"]?.ToString()?.Trim();
+            }
+            else if (_config.EnableCustomizePlusIntegration && IsAvailable)
+            {
+                // 3. IPC GetByUniqueId fallback (e.g. if disk profiles directory is missing/non-standard)
+                try
                 {
-                    if (_rawIpcJsonCache.TryGetValue(uniqueId, out var prevRawIpc) &&
-                        string.Equals(prevRawIpc, json, StringComparison.Ordinal) &&
-                        _enrichedDiskVersionById.TryGetValue(uniqueId, out var prevDiskVer) &&
-                        prevDiskVer == diskVer &&
-                        _profileJsonCache.TryGetValue(uniqueId, out var cachedFinal))
+                    var (code, ipcJson) = _getProfileByUniqueId.InvokeFunc(uniqueId);
+                    if (code == 0 && !string.IsNullOrWhiteSpace(ipcJson))
                     {
-                        return cachedFinal;
+                        var ipcObj = JObject.Parse(ipcJson);
+                        profileName = ipcObj["Name"]?.ToString()?.Trim();
+                        if (ipcObj["Bones"] is JObject ipcBones && ipcBones.Count > 0)
+                        {
+                            map = ParseBonesFromJObject(ipcBones);
+                        }
+                        else if (ipcObj["Templates"] is JArray)
+                        {
+                            EnsureDiskCachesLoaded();
+                            map = BuildBoneMapFromDiskProfileObject(ipcObj, _diskTemplatesCache);
+                        }
+                        else
+                        {
+                            map = ParseBonesFromJObject(ipcObj["Bones"] as JObject);
+                        }
                     }
-
-                    var enriched = EnrichIpcJsonWithDiskForkExtensions(uniqueId, json);
-                    _rawIpcJsonCache[uniqueId] = json;
-                    _enrichedDiskVersionById[uniqueId] = diskVer;
-                    return enriched;
+                }
+                catch (Exception ex)
+                {
+                    _log.Debug($"CustomizePlus GetByUniqueId fallback failed for {uniqueId}: {ex.Message}");
                 }
             }
-            catch (Exception ex)
-            {
-                _log.Debug($"CustomizePlus GetByUniqueId failed for {uniqueId}: {ex.Message}");
-            }
         }
 
-        return TryFindDiskProfileJson(uniqueId);
-    }
+        if (map is null)
+            return false;
 
-    public (int ErrorCode, Guid? TempProfileId) SetTemporaryProfileOnCharacter(ushort objectIndex, string profileJson)
-    {
-        if (!_config.EnableCustomizePlusIntegration || !IsAvailable || string.IsNullOrWhiteSpace(profileJson))
-            return (-1, null);
+        _profileBoneMapCache[uniqueId] = map;
+        var resolvedName = !string.IsNullOrWhiteSpace(profileName)
+            ? profileName
+            : (_profileMetaCache.TryGetValue(uniqueId, out var existingMeta) ? existingMeta.Name : uniqueId.ToString("N")[..8]);
+        _profileMetaCache[uniqueId] = (resolvedName, map.Count);
 
-        try
+        var hash = ComputeBoneMapHash(resolvedName, map);
+        if (!_profileHashById.TryGetValue(uniqueId, out var prevHash) || !string.Equals(prevHash, hash, StringComparison.Ordinal))
         {
-            return _setTemporaryProfileOnCharacter.InvokeFunc(objectIndex, profileJson);
+            _profileHashById[uniqueId] = hash;
+            _profileRevisionById[uniqueId] = (_profileRevisionById.TryGetValue(uniqueId, out var cur) ? cur : 0L) + 1L;
+            LiveProfilesChanged?.Invoke(uniqueId);
+            return true;
         }
-        catch (Exception ex)
-        {
-            LastError = ex.Message;
-            _log.Debug($"CustomizePlus SetTemporaryProfileOnCharacter failed on #{objectIndex}: {ex.Message}");
-            return (-1, null);
-        }
+
+        return false;
     }
 
     public int DeleteTemporaryProfileOnCharacter(ushort objectIndex, bool ignoreIntegrationToggle = false)
@@ -556,28 +650,11 @@ public sealed class CustomizePlusIpc : IDisposable
 
         try
         {
-            string? json = null;
-            if (!forceRefresh && _profileJsonCache.TryGetValue(uniqueId, out var cachedJson) && !string.IsNullOrWhiteSpace(cachedJson))
-            {
-                json = cachedJson;
-            }
-            else
-            {
-                json = FetchProfileJsonRaw(uniqueId);
-                if (!string.IsNullOrWhiteSpace(json))
-                {
-                    _profileJsonCache[uniqueId] = json;
-                    var hash = ComputeStableHash(json);
-                    if (!_profileHashById.TryGetValue(uniqueId, out var prevHash) || !string.Equals(prevHash, hash, StringComparison.Ordinal))
-                    {
-                        _profileHashById[uniqueId] = hash;
-                        _profileRevisionById[uniqueId] = (_profileRevisionById.TryGetValue(uniqueId, out var cur) ? cur : 0L) + 1L;
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(json))
-                (name, boneCount) = ParseMetaFromJson(uniqueId, json);
+            var map = GetSavedProfileBoneMap(uniqueId, forceRefresh);
+            if (_profileMetaCache.TryGetValue(uniqueId, out var refreshed))
+                return refreshed;
+            if (map is not null)
+                boneCount = map.Count;
         }
         catch
         {
@@ -591,34 +668,6 @@ public sealed class CustomizePlusIpc : IDisposable
         return meta;
     }
 
-    private void UpdateMetaFromJson(Guid uniqueId, string json)
-    {
-        var meta = ParseMetaFromJson(uniqueId, json);
-        if (_profileMetaCache.Count > 1024)
-            _profileMetaCache.Clear();
-        _profileMetaCache[uniqueId] = meta;
-    }
-
-    private static (string Name, int BoneCount) ParseMetaFromJson(Guid uniqueId, string json)
-    {
-        var name = uniqueId.ToString("N")[..8];
-        var boneCount = 0;
-        try
-        {
-            var obj = JObject.Parse(json);
-            var parsedName = obj["Name"]?.ToString();
-            if (!string.IsNullOrWhiteSpace(parsedName))
-                name = parsedName.Trim();
-            if (obj["Bones"] is JObject bonesObj)
-                boneCount = bonesObj.Count;
-        }
-        catch
-        {
-            // Ignore malformed JSON
-        }
-        return (name, boneCount);
-    }
-
     private long EnsureDiskCachesLoaded()
     {
         var targetVer = Volatile.Read(ref _diskCacheVersion);
@@ -626,9 +675,8 @@ public sealed class CustomizePlusIpc : IDisposable
             return targetVer;
 
         _diskTemplatesCache.Clear();
-        _diskFlattenedProfileJsonCache.Clear();
-        _diskForkProfilePropsCache.Clear();
-        _diskForkBonePropsCache.Clear();
+        _diskProfilesCache.Clear();
+        _diskBoneMapCache.Clear();
         _diskSavedProfilesCache.Clear();
 
         if (!string.IsNullOrWhiteSpace(_pluginConfigsDir))
@@ -640,7 +688,7 @@ public sealed class CustomizePlusIpc : IDisposable
             {
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(profilesDir, "*.json", SearchOption.AllDirectories).Take(400))
+                    foreach (var file in Directory.EnumerateFiles(profilesDir, "*.json", SearchOption.AllDirectories))
                     {
                         try
                         {
@@ -657,15 +705,9 @@ public sealed class CustomizePlusIpc : IDisposable
                             var isEnabled = obj["Enabled"]?.Value<bool>() ?? obj["IsEnabled"]?.Value<bool>() ?? true;
                             var charTargets = ParseCharacterTargets(obj["Characters"] as JArray);
 
-                            var flattenedObj = FlattenDiskProfileToObject(obj, _diskTemplatesCache);
-                            var effectiveObj = flattenedObj ?? obj;
-                            var effectiveRaw = flattenedObj is not null
-                                ? flattenedObj.ToString(Newtonsoft.Json.Formatting.None)
-                                : raw;
-                            var boneCount = effectiveObj["Bones"] is JObject bones ? bones.Count : 0;
-
-                            _diskFlattenedProfileJsonCache[uid] = effectiveRaw;
-                            CacheDiskForkExtensions(uid, effectiveObj);
+                            var boneMap = BuildBoneMapFromDiskProfileObject(obj, _diskTemplatesCache);
+                            _diskProfilesCache[uid] = obj;
+                            _diskBoneMapCache[uid] = boneMap;
 
                             _diskSavedProfilesCache.Add(new CustomizePlusSavedProfileInfo(
                                 uid,
@@ -674,7 +716,7 @@ public sealed class CustomizePlusIpc : IDisposable
                                 priority,
                                 isEnabled,
                                 charTargets.Count,
-                                boneCount,
+                                boneMap.Count,
                                 "Disk",
                                 charTargets));
                         }
@@ -695,62 +737,9 @@ public sealed class CustomizePlusIpc : IDisposable
         return targetVer;
     }
 
-    private void CacheDiskForkExtensions(Guid uid, JObject diskObj)
-    {
-        JObject? topProps = null;
-        foreach (var prop in diskObj.Properties())
-        {
-            if (prop.Name is "RigFixes" or "EnableRigFixes" or "ApplyRigFixes" or "BoneConstraints" or "Constraints" or "PropagationFalloff" or "Armature")
-            {
-                topProps ??= new JObject();
-                topProps[prop.Name] = prop.Value.DeepClone();
-            }
-        }
-
-        if (topProps is not null)
-            _diskForkProfilePropsCache[uid] = topProps;
-
-        if (diskObj["Bones"] is JObject diskBones)
-        {
-            Dictionary<string, JObject>? boneExtMap = null;
-            foreach (var boneProp in diskBones.Properties())
-            {
-                if (boneProp.Value is not JObject diskBone)
-                    continue;
-
-                JObject? extraProps = null;
-                foreach (var extProp in diskBone.Properties())
-                {
-                    if (extProp.Name is "Translation" or "Rotation" or "Scaling" or "ChildScaling" or "ChildScaleIndependent" or "ChildScalingIndependent" or "PropagateTranslation" or "PropagateRotation" or "PropagateScale" or "PropagateScaling")
-                        continue;
-
-                    extraProps ??= new JObject();
-                    extraProps[extProp.Name] = extProp.Value.DeepClone();
-                }
-
-                if (extraProps is not null)
-                {
-                    boneExtMap ??= new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
-                    boneExtMap[boneProp.Name] = extraProps;
-                }
-            }
-
-            if (boneExtMap is not null)
-                _diskForkBonePropsCache[uid] = boneExtMap;
-        }
-    }
-
     private List<CustomizePlusSavedProfileInfo> LoadSavedProfilesFromDisk()
     {
         EnsureDiskCachesLoaded();
-        foreach (var item in _diskSavedProfilesCache)
-        {
-            if (!_profileJsonCache.ContainsKey(item.UniqueId) &&
-                _diskFlattenedProfileJsonCache.TryGetValue(item.UniqueId, out var raw))
-            {
-                _profileJsonCache[item.UniqueId] = raw;
-            }
-        }
         return [.. _diskSavedProfilesCache];
     }
 
@@ -766,9 +755,7 @@ public sealed class CustomizePlusIpc : IDisposable
                 continue;
 
             var cName = cObj["Name"]?.ToString()?.Trim() ?? string.Empty;
-            var worldId = cObj["WorldId"]?.Value<ushort>()
-                ?? cObj["HomeWorld"]?.Value<ushort>()
-                ?? 0;
+            var worldId = ReadUInt16Token(cObj["WorldId"] ?? cObj["HomeWorld"]);
 
             byte charType = 0;
             var typeTok = cObj["CharacterType"] ?? cObj["Type"] ?? cObj["ObjectKind"];
@@ -792,15 +779,44 @@ public sealed class CustomizePlusIpc : IDisposable
                 }
             }
 
-            var subType = cObj["CharacterSubType"]?.Value<ushort>()
-                ?? cObj["DataId"]?.Value<ushort>()
-                ?? cObj["Kind"]?.Value<ushort>()
-                ?? 0;
+            var dataId = ReadUInt32Token(cObj["DataId"]) is var d && d != 0
+                ? d
+                : ReadUInt32Token(cObj["CharacterSubType"] ?? cObj["Kind"]);
 
-            targets.Add(new CustomizePlusCharacterTarget(cName, worldId, charType, subType));
+            targets.Add(new CustomizePlusCharacterTarget(cName, worldId, charType, dataId));
         }
 
         return targets;
+    }
+
+    private static ushort ReadUInt16Token(JToken? tok)
+    {
+        if (tok is null)
+            return 0;
+        try
+        {
+            var val = tok.Value<long>();
+            return val is >= 0 and <= ushort.MaxValue ? (ushort)val : (ushort)0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static uint ReadUInt32Token(JToken? tok)
+    {
+        if (tok is null)
+            return 0;
+        try
+        {
+            var val = tok.Value<long>();
+            return val is >= 0 and <= uint.MaxValue ? (uint)val : 0u;
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private void LoadDiskTemplatesIntoCache()
@@ -811,13 +827,19 @@ public sealed class CustomizePlusIpc : IDisposable
 
         try
         {
-            foreach (var file in Directory.EnumerateFiles(templatesDir, "*.json", SearchOption.AllDirectories).Take(500))
+            foreach (var file in Directory.EnumerateFiles(templatesDir, "*.json", SearchOption.AllDirectories))
             {
                 try
                 {
                     var obj = JObject.Parse(File.ReadAllText(file));
                     if (Guid.TryParse(obj["UniqueId"]?.ToString(), out var tid) && tid != Guid.Empty)
+                    {
                         _diskTemplatesCache[tid] = obj;
+                    }
+                    else if (Guid.TryParse(Path.GetFileNameWithoutExtension(file), out var fileTid) && fileTid != Guid.Empty)
+                    {
+                        _diskTemplatesCache[fileTid] = obj;
+                    }
                 }
                 catch { /* ignore */ }
             }
@@ -825,13 +847,16 @@ public sealed class CustomizePlusIpc : IDisposable
         catch { /* ignore */ }
     }
 
-    private static JObject? FlattenDiskProfileToObject(JObject profileObj, Dictionary<Guid, JObject> templatesById)
+    private static Dictionary<string, CustomizePlusBoneTransform> BuildBoneMapFromDiskProfileObject(
+        JObject profileObj,
+        Dictionary<Guid, JObject> templatesById)
     {
-        if (profileObj["Bones"] is JObject existingBones && existingBones.Count > 0)
-            return null;
+        if (profileObj["Bones"] is JObject directBones && directBones.Count > 0)
+            return ParseBonesFromJObject(directBones);
 
+        var merged = new Dictionary<string, CustomizePlusBoneTransform>(StringComparer.OrdinalIgnoreCase);
         if (profileObj["Templates"] is not JArray tplArr)
-            return null;
+            return merged;
 
         var disabled = new HashSet<Guid>();
         if (profileObj["DisabledTemplates"] is JArray disArr)
@@ -843,115 +868,147 @@ public sealed class CustomizePlusIpc : IDisposable
             }
         }
 
-        // Preserve all top-level fork extensions (RigFixes, BoneConstraints, Constraints, ChildScaling, Armature, Priority, etc.)
-        var mergedProfile = (JObject)profileObj.DeepClone();
-        var mergedBones = new JObject();
         foreach (var t in tplArr)
         {
-            if (!Guid.TryParse(t.ToString(), out var tid) || disabled.Contains(tid))
+            Guid tid = Guid.Empty;
+            var tplEnabled = true;
+
+            if (t is JObject tObj)
+            {
+                var idTok = tObj["TemplateId"] ?? tObj["UniqueId"] ?? tObj["Id"];
+                if (idTok is null || !Guid.TryParse(idTok.ToString(), out tid))
+                    continue;
+                tplEnabled = tObj["Enabled"]?.Value<bool>() ?? tObj["IsEnabled"]?.Value<bool>() ?? true;
+            }
+            else if (!Guid.TryParse(t.ToString(), out tid))
+            {
                 continue;
-            if (!templatesById.TryGetValue(tid, out var tplObj))
+            }
+
+            if (!tplEnabled || tid == Guid.Empty || disabled.Contains(tid))
                 continue;
 
-            // Inherit any template-level fork settings if not explicitly set on the profile itself
-            foreach (var tplProp in tplObj.Properties())
-            {
-                if (tplProp.Name is "UniqueId" or "Name" or "VirtualPath" or "CreationDate" or "ModifiedDate" or "Bones" or "IsWriteProtected")
-                    continue;
-                mergedProfile.TryAdd(tplProp.Name, tplProp.Value.DeepClone());
-            }
+            if (!templatesById.TryGetValue(tid, out var tplObj))
+                continue;
 
             if (tplObj["Bones"] is not JObject tplBones)
                 continue;
 
             foreach (var prop in tplBones.Properties())
             {
-                if (prop.Value is JObject bv)
-                {
-                    var clonedBone = (JObject)bv.DeepClone();
-                    var indepTok = clonedBone["ChildScalingIndependent"] ?? clonedBone["ChildScaleIndependent"];
-                    if (indepTok is not null)
-                        clonedBone["ChildScaleIndependent"] = indepTok.DeepClone();
-                    mergedBones[prop.Name] = clonedBone;
-                }
-                else
-                {
-                    mergedBones[prop.Name] = prop.Value.DeepClone();
-                }
+                if (prop.Value is not JObject bv)
+                    continue;
+
+                merged[prop.Name] = ParseSingleBoneJObject(bv);
             }
         }
 
-        mergedProfile["Bones"] = mergedBones;
-        return mergedProfile;
+        RemoveUneditedBones(merged);
+        return merged;
     }
 
-    private string EnrichIpcJsonWithDiskForkExtensions(Guid uniqueId, string ipcJson)
+    private static Dictionary<string, CustomizePlusBoneTransform> ParseBonesFromJObject(JObject? bonesObj)
     {
-        var hasTopProps = _diskForkProfilePropsCache.TryGetValue(uniqueId, out var topProps) && topProps.Count > 0;
-        var hasBoneProps = _diskForkBonePropsCache.TryGetValue(uniqueId, out var boneExtMap) && boneExtMap.Count > 0;
-        if (!hasTopProps && !hasBoneProps)
-            return ipcJson;
+        var merged = new Dictionary<string, CustomizePlusBoneTransform>(StringComparer.OrdinalIgnoreCase);
+        if (bonesObj is null)
+            return merged;
 
-        try
+        foreach (var prop in bonesObj.Properties())
         {
-            var ipcObj = JObject.Parse(ipcJson);
-            var modified = false;
-
-            if (hasTopProps && topProps is not null)
-            {
-                foreach (var prop in topProps.Properties())
-                {
-                    if (ipcObj.GetValue(prop.Name, StringComparison.OrdinalIgnoreCase) is null)
-                    {
-                        ipcObj[prop.Name] = prop.Value.DeepClone();
-                        modified = true;
-                    }
-                }
-            }
-
-            if (hasBoneProps && boneExtMap is not null && ipcObj["Bones"] is JObject ipcBones)
-            {
-                foreach (var ipcBoneProp in ipcBones.Properties())
-                {
-                    if (ipcBoneProp.Value is not JObject ipcBone)
-                        continue;
-                    if (!boneExtMap.TryGetValue(ipcBoneProp.Name, out var extraProps))
-                        continue;
-
-                    foreach (var extProp in extraProps.Properties())
-                    {
-                        if (ipcBone.GetValue(extProp.Name, StringComparison.OrdinalIgnoreCase) is null)
-                        {
-                            ipcBone[extProp.Name] = extProp.Value.DeepClone();
-                            modified = true;
-                        }
-                    }
-                }
-            }
-
-            return modified ? ipcObj.ToString(Newtonsoft.Json.Formatting.None) : ipcJson;
+            if (prop.Value is not JObject bv)
+                continue;
+            merged[prop.Name] = ParseSingleBoneJObject(bv);
         }
-        catch
+
+        RemoveUneditedBones(merged);
+        return merged;
+    }
+
+    private static CustomizePlusBoneTransform ParseSingleBoneJObject(JObject bv)
+    {
+        var t = ReadVec3(GetProp(bv, "Translation"), Vector3.Zero);
+        var r = ReadVec3(GetProp(bv, "Rotation"), Vector3.Zero);
+        var s = ReadVec3(GetProp(bv, "Scaling"), Vector3.One);
+        var cs = ReadVec3(GetProp(bv, "ChildScaling"), Vector3.One);
+
+        var propTrans = GetProp(bv, "PropagateTranslation")?.Value<bool>() ?? false;
+        var propRot = GetProp(bv, "PropagateRotation")?.Value<bool>() ?? false;
+        var propScale = GetProp(bv, "PropagateScale")?.Value<bool>()
+            ?? GetProp(bv, "PropagateScaling")?.Value<bool>()
+            ?? false;
+        var csIndep = GetProp(bv, "ChildScalingIndependent")?.Value<bool>()
+            ?? GetProp(bv, "ChildScaleIndependent")?.Value<bool>()
+            ?? false;
+
+        if (s == Vector3.Zero)
+            s = Vector3.One;
+        if (cs == Vector3.Zero)
+            cs = Vector3.One;
+
+        return new CustomizePlusBoneTransform(t, r, s, cs, propTrans, propRot, propScale, csIndep);
+    }
+
+    private static void RemoveUneditedBones(Dictionary<string, CustomizePlusBoneTransform> map)
+    {
+        if (map.Count == 0)
+            return;
+
+        List<string>? toRemove = null;
+        foreach (var kv in map)
         {
-            return ipcJson;
+            if (!IsBoneTransformEdited(kv.Value))
+            {
+                toRemove ??= [];
+                toRemove.Add(kv.Key);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            foreach (var k in toRemove)
+                map.Remove(k);
         }
     }
 
-    public static string BuildLowPriorityTemporaryProfileJson(string profileJson, int priority = -10000)
-    {
-        if (string.IsNullOrWhiteSpace(profileJson))
-            return profileJson;
+    private static bool IsBoneTransformEdited(in CustomizePlusBoneTransform tr) =>
+        tr.Translation != Vector3.Zero ||
+        tr.RotationDeg != Vector3.Zero ||
+        tr.Scaling != Vector3.One ||
+        (tr.PropagateScale && tr.ChildScalingIndependent && tr.ChildScaling != Vector3.One);
 
-        try
+    private static JToken? GetProp(JObject obj, string name) =>
+        obj.GetValue(name, StringComparison.OrdinalIgnoreCase);
+
+    private static Vector3 ReadVec3(JToken? tok, Vector3 fallback)
+    {
+        if (tok is not JObject obj)
+            return fallback;
+        return new Vector3(
+            GetProp(obj, "X")?.Value<float>() ?? fallback.X,
+            GetProp(obj, "Y")?.Value<float>() ?? fallback.Y,
+            GetProp(obj, "Z")?.Value<float>() ?? fallback.Z);
+    }
+
+    private static string ComputeBoneMapHash(string name, IReadOnlyDictionary<string, CustomizePlusBoneTransform> map)
+    {
+        var sb = new StringBuilder(map.Count * 64);
+        sb.Append(name).Append('|');
+        foreach (var kv in map.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
         {
-            var obj = JObject.Parse(profileJson);
-            obj["Priority"] = priority;
-            return obj.ToString(Newtonsoft.Json.Formatting.None);
+            var b = kv.Value;
+            sb.Append(kv.Key).Append(':')
+              .Append(b.Translation.X.ToString("R")).Append(',').Append(b.Translation.Y.ToString("R")).Append(',').Append(b.Translation.Z.ToString("R")).Append('|')
+              .Append(b.RotationDeg.X.ToString("R")).Append(',').Append(b.RotationDeg.Y.ToString("R")).Append(',').Append(b.RotationDeg.Z.ToString("R")).Append('|')
+              .Append(b.Scaling.X.ToString("R")).Append(',').Append(b.Scaling.Y.ToString("R")).Append(',').Append(b.Scaling.Z.ToString("R")).Append('|')
+              .Append(b.ChildScaling.X.ToString("R")).Append(',').Append(b.ChildScaling.Y.ToString("R")).Append(',').Append(b.ChildScaling.Z.ToString("R")).Append('|')
+              .Append(b.PropagateTranslation ? '1' : '0')
+              .Append(b.PropagateRotation ? '1' : '0')
+              .Append(b.PropagateScale ? '1' : '0')
+              .Append(b.ChildScalingIndependent ? '1' : '0')
+              .Append(';');
         }
-        catch
-        {
-            return profileJson;
-        }
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(bytes);
     }
 
     public CustomizePlusOwnSettings GetOwnSettings()
@@ -1091,7 +1148,8 @@ public sealed class CustomizePlusIpc : IDisposable
         uint baseId,
         out string matchedProfileName,
         out Guid matchedProfileId,
-        string? rawActorName = null)
+        string? rawActorName = null,
+        uint nameId = 0)
     {
         matchedProfileName = string.Empty;
         matchedProfileId = Guid.Empty;
@@ -1109,7 +1167,7 @@ public sealed class CustomizePlusIpc : IDisposable
 
             foreach (var target in prof.Characters)
             {
-                if (IsCharacterTargetMatch(target, actor, worldId, baseId, rawActorName, allowWildcards: false))
+                if (IsCharacterTargetMatch(target, actor, worldId, baseId, nameId, rawActorName, allowWildcards: false))
                 {
                     matchedProfileName = prof.Name;
                     matchedProfileId = prof.UniqueId;
@@ -1148,7 +1206,7 @@ public sealed class CustomizePlusIpc : IDisposable
 
             foreach (var target in prof.Characters)
             {
-                if (IsCharacterTargetMatch(target, actor, worldId, baseId, rawActorName, allowWildcards: true))
+                if (IsCharacterTargetMatch(target, actor, worldId, baseId, nameId, rawActorName, allowWildcards: true))
                 {
                     matchedProfileName = prof.Name;
                     matchedProfileId = prof.UniqueId;
@@ -1165,13 +1223,11 @@ public sealed class CustomizePlusIpc : IDisposable
         LiveActorClassification actor,
         ushort worldId,
         uint baseId,
+        uint nameId,
         string? rawActorName,
         bool allowWildcards)
     {
-        if (string.IsNullOrWhiteSpace(target.Name))
-            return false;
-
-        var cleanTargetName = target.Name.Trim();
+        var cleanTargetName = target.Name?.Trim() ?? string.Empty;
         var atIdx = cleanTargetName.IndexOf('@');
         if (atIdx > 0)
             cleanTargetName = cleanTargetName[..atIdx].Trim();
@@ -1187,16 +1243,13 @@ public sealed class CustomizePlusIpc : IDisposable
                 return false;
         }
 
-        // Customize+ GetList() exposes Penumbra's IdentifierType in CharacterType:
-        // 1 = Player, 2 = Owned (Minion/Mount/Ornament), 3 = Special (UI/ScreenActor), 4 = Npc (BattleNpc/EventNpc/Cutscene), 5 = Retainer
         if (target.ObjectKind is not 0 and not 255)
         {
             var kindMatched = target.ObjectKind switch
             {
                 1 => actor.IsPlayerCharacter,
-                2 => actor.IsMinion || actor.IsMount || actor.IsFashionAccessory
-                     || actor.ObjectKind == ObjectKind.BattleNpc,
-                3 => actor.SpecialScreen != SpecialScreenKind.None || actor.IsUntargetable || actor.IsPlayerCharacter,
+                2 => actor.IsMinion || actor.IsMount || actor.IsFashionAccessory || actor.ObjectKind == ObjectKind.BattleNpc,
+                3 => actor.SpecialScreen != SpecialScreenKind.None || (!actor.IsClientObject && actor.ObjectIndex >= 240),
                 4 => actor.IsNpc || actor.ObjectKind is ObjectKind.BattleNpc or ObjectKind.EventNpc or ObjectKind.Cutscene,
                 5 => actor.ObjectKind == ObjectKind.Retainer,
                 _ => target.ObjectKind == (byte)actor.ObjectKind,
@@ -1206,56 +1259,42 @@ public sealed class CustomizePlusIpc : IDisposable
                 return false;
         }
 
-        // CharacterSubType from IPC carries ObjectKind byte (e.g. BattleNpc=2, EventNpc=3) or ushort.MaxValue (Any),
-        // whereas disk JSON may carry a specific numeric DataId (> 20). Match accordingly without falsely rejecting named NPCs.
         if (target.DataId != 0 && target.DataId != ushort.MaxValue)
         {
-            var actorKindByte = (ushort)(byte)actor.ObjectKind;
+            var actorKindByte = (uint)(byte)actor.ObjectKind;
             var subMatchesKind = target.DataId == actorKindByte ||
-                                 (actor.ObjectKind == ObjectKind.Cutscene && target.DataId is (ushort)ObjectKind.EventNpc or (ushort)ObjectKind.BattleNpc);
-            var subMatchesBaseId = baseId != 0 && target.DataId == baseId;
+                                 (actor.ObjectKind == ObjectKind.Cutscene && target.DataId is (uint)ObjectKind.EventNpc or (uint)ObjectKind.BattleNpc);
+            var subMatchesBaseId = (baseId != 0 && target.DataId == baseId) || (nameId != 0 && target.DataId == nameId);
             if (target.DataId <= 20)
             {
                 if (!subMatchesKind && !subMatchesBaseId)
                     return false;
             }
-            else if (baseId != 0 && !subMatchesBaseId)
+            else if ((baseId != 0 || nameId != 0) && !subMatchesBaseId)
             {
                 return false;
             }
         }
 
-        // Customize+ uses WorldId == ushort.MaxValue (65535) for "Any World"
         if (target.WorldId != 0 && target.WorldId != ushort.MaxValue && worldId != 0 && target.WorldId != worldId)
             return false;
 
         if (isWildcard)
             return true;
 
+        if (string.IsNullOrWhiteSpace(cleanTargetName))
+            return target.DataId > 20 && ((baseId != 0 && target.DataId == baseId) || (nameId != 0 && target.DataId == nameId));
+
         return string.Equals(cleanTargetName, actor.Name, StringComparison.OrdinalIgnoreCase) ||
                (!string.IsNullOrWhiteSpace(rawActorName) &&
                 string.Equals(cleanTargetName, rawActorName.Trim(), StringComparison.OrdinalIgnoreCase));
-    }
-
-    private string? TryFindDiskProfileJson(Guid uniqueId)
-    {
-        EnsureDiskCachesLoaded();
-        return _diskFlattenedProfileJsonCache.TryGetValue(uniqueId, out var json) ? json : null;
-    }
-
-    private static string ComputeStableHash(string text)
-    {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(bytes);
     }
 
     public void InvalidateProfilesCache()
     {
         _lastProfileListFetchTick = 0;
         _profileMetaCache.Clear();
-        _profileJsonCache.Clear();
-        _rawIpcJsonCache.Clear();
-        _enrichedDiskVersionById.Clear();
+        _profileBoneMapCache.Clear();
         Interlocked.Increment(ref _diskCacheVersion);
         _ipcEventPending = true;
     }
@@ -1278,16 +1317,905 @@ public sealed class CustomizePlusIpc : IDisposable
 
         _reportedCache.Clear();
         _profileMetaCache.Clear();
-        _profileJsonCache.Clear();
-        _rawIpcJsonCache.Clear();
-        _enrichedDiskVersionById.Clear();
+        _profileBoneMapCache.Clear();
         _profileHashById.Clear();
         _profileRevisionById.Clear();
         _diskTemplatesCache.Clear();
-        _diskFlattenedProfileJsonCache.Clear();
-        _diskForkProfilePropsCache.Clear();
-        _diskForkBonePropsCache.Clear();
+        _diskProfilesCache.Clear();
+        _diskBoneMapCache.Clear();
         _diskSavedProfilesCache.Clear();
         _savedProfilesCache.Clear();
+        ResetRuntimeReflectionCache();
+    }
+
+    public bool TryGetCutsceneParentIndex(ushort objIndex, out int parentIndex)
+    {
+        parentIndex = -1;
+        if (!_config.EnableCustomizePlusIntegration || !IsAvailable || objIndex < 200)
+            return false;
+
+        if (!TryEnsureRuntimeServicesResolved() || _cutsceneServiceObj is null || _csGetParentIdxMethod is null)
+            return false;
+
+        try
+        {
+            var raw = _csGetParentIdxMethod.Invoke(_cutsceneServiceObj, [objIndex]);
+            if (raw is short s && s >= 0 && s != objIndex)
+            {
+                parentIndex = s;
+                return true;
+            }
+            if (raw is int i && i >= 0 && i != objIndex)
+            {
+                parentIndex = i;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Customize+ CutsceneService inspection reset: {ex.Message}");
+            ResetRuntimeReflectionCache();
+        }
+
+        return false;
+    }
+
+    public bool TryFindActiveArmatureProfileForActor(
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId,
+        uint nameId,
+        string? rawActorName,
+        Func<Guid, bool> isOwnedTempGuid,
+        out string profileName,
+        out Guid profileId,
+        int cutsceneParentIdx = -1,
+        uint parentBaseId = 0,
+        uint parentNameId = 0)
+    {
+        profileName = string.Empty;
+        profileId = Guid.Empty;
+        if (!_config.EnableCustomizePlusIntegration || !IsAvailable)
+            return false;
+
+        if (!TryEnsureRuntimeServicesResolved() || _armatureManagerObj is null)
+            return false;
+
+        try
+        {
+            var armDict = _amArmatures.GetValue(_armatureManagerObj) as IDictionary;
+            if (armDict is null || armDict.Count == 0)
+                return false;
+
+            foreach (DictionaryEntry entry in armDict)
+            {
+                var armObj = entry.Value;
+                if (armObj is null)
+                    continue;
+
+                if (ReadBoolMember(armObj, _armIsBuilt, true) == false)
+                    continue;
+
+                var profObj = _armProfile.GetValue(armObj);
+                if (profObj is null)
+                    continue;
+
+                if (ReadBoolMember(profObj, _cpProfEnabled, true) == false)
+                    continue;
+
+                var pid = _cpProfUniqueId.GetValue(profObj) is Guid g ? g : Guid.Empty;
+                if (pid == Guid.Empty || isOwnedTempGuid(pid))
+                    continue;
+
+                var aidObj = _armActorId.GetValue(armObj) ?? entry.Key;
+                if (!TryExtractEditorTarget(aidObj, out var target))
+                    continue;
+
+                if (!IsArmatureTargetMatch(target, actor, worldId, baseId, nameId, cutsceneParentIdx, parentBaseId, parentNameId, rawActorName))
+                    continue;
+
+                var pName = _cpProfName.GetValue(profObj)?.ToString()?.Trim();
+                profileName = string.IsNullOrWhiteSpace(pName) ? pid.ToString("N")[..8] : pName;
+                profileId = pid;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Customize+ ArmatureManager inspection reset: {ex.Message}");
+            ResetRuntimeReflectionCache();
+        }
+
+        return false;
+    }
+
+    private static bool IsArmatureTargetMatch(
+        CustomizePlusEditorTarget t,
+        LiveActorClassification actor,
+        ushort worldId,
+        uint baseId,
+        uint nameId,
+        int cutsceneParentIdx,
+        uint parentBaseId,
+        uint parentNameId,
+        string? rawActorName)
+    {
+        var cleanActorName = !string.IsNullOrWhiteSpace(rawActorName) ? rawActorName.Trim() : actor.Name;
+        var isUiSlot = actor.IsClientObject || actor.SpecialScreen != SpecialScreenKind.None || actor.ObjectIndex >= 240;
+        switch (t.IdentifierType)
+        {
+            case 1: // Player
+            {
+                if (!actor.IsPlayerCharacter)
+                    return false;
+                if (t.IndexOrWorld != 0 && t.IndexOrWorld != ushort.MaxValue && worldId != 0 && t.IndexOrWorld != worldId)
+                    return false;
+                var cleanTarget = t.Name;
+                var atIdx = cleanTarget.IndexOf('@');
+                if (atIdx > 0)
+                    cleanTarget = cleanTarget[..atIdx].Trim();
+                return !string.IsNullOrWhiteSpace(cleanTarget) &&
+                       (string.Equals(cleanTarget, cleanActorName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cleanTarget, actor.Name, StringComparison.OrdinalIgnoreCase));
+            }
+            case 2: // Owned
+            {
+                if (isUiSlot)
+                    return false;
+                if (!(actor.IsMinion || actor.IsMount || actor.IsFashionAccessory || actor.ObjectKind == ObjectKind.BattleNpc))
+                    return false;
+                if (t.ObjectKind != 0 && t.ObjectKind != (byte)actor.ObjectKind && actor.ObjectKind != ObjectKind.Cutscene)
+                    return false;
+                return t.DataId == 0 ||
+                       t.DataId == baseId ||
+                       (nameId != 0 && t.DataId == nameId) ||
+                       (baseId == 952 && t.DataId == 780) ||
+                       (parentBaseId != 0 && t.DataId == parentBaseId) ||
+                       (parentNameId != 0 && t.DataId == parentNameId);
+            }
+            case 3: // Special (ScreenActor)
+                return actor.ObjectIndex == t.IndexOrWorld;
+            case 4: // Npc
+            {
+                if (isUiSlot)
+                    return false;
+                if (!(actor.IsNpc || actor.ObjectKind is ObjectKind.EventNpc or ObjectKind.BattleNpc or ObjectKind.Cutscene))
+                    return false;
+                if (t.IndexOrWorld != ushort.MaxValue &&
+                    actor.ObjectIndex != t.IndexOrWorld &&
+                    cutsceneParentIdx != t.IndexOrWorld)
+                {
+                    return false;
+                }
+                if (t.DataId != 0 &&
+                    (t.DataId == baseId ||
+                     (nameId != 0 && t.DataId == nameId) ||
+                     (baseId == 952 && t.DataId == 780) ||
+                     (parentBaseId != 0 && t.DataId == parentBaseId) ||
+                     (parentNameId != 0 && t.DataId == parentNameId) ||
+                     (parentBaseId == 952 && t.DataId == 780)))
+                {
+                    return true;
+                }
+                return !string.IsNullOrWhiteSpace(t.Name) &&
+                       (string.Equals(t.Name, cleanActorName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(t.Name, actor.Name, StringComparison.OrdinalIgnoreCase));
+            }
+            case 5: // Retainer
+                return actor.ObjectKind == ObjectKind.Retainer &&
+                       !string.IsNullOrWhiteSpace(t.Name) &&
+                       (string.Equals(t.Name, cleanActorName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(t.Name, actor.Name, StringComparison.OrdinalIgnoreCase));
+            default:
+                return false;
+        }
+    }
+
+    public bool TryGetActiveTemplateEditorTargets(out IReadOnlyList<CustomizePlusEditorTarget> targets)
+    {
+        targets = Array.Empty<CustomizePlusEditorTarget>();
+        if (!_config.EnableCustomizePlusIntegration || !IsAvailable)
+            return false;
+
+        if (!TryEnsureRuntimeServicesResolved() || _editorManagerObj is null)
+            return false;
+
+        try
+        {
+            if (ReadBoolMember(_editorManagerObj, _edIsActive) != true)
+                return false;
+
+            if (ReadBoolMember(_editorManagerObj, _edIsPaused) == true)
+                return false;
+
+            var editorProfile = _edProfile.GetValue(_editorManagerObj);
+            if (editorProfile is not null && ReadBoolMember(editorProfile, _edProfEnabled, true) == false)
+                return false;
+
+            var list = new List<CustomizePlusEditorTarget>(1);
+            if (editorProfile is not null && _edProfChars.GetValue(editorProfile) is IEnumerable chars)
+            {
+                foreach (var ch in chars)
+                {
+                    if (TryExtractEditorTarget(ch, out var parsed))
+                        list.Add(parsed);
+                }
+            }
+
+            if (_edCharacter.IsValid)
+            {
+                var ch = _edCharacter.GetValue(_editorManagerObj);
+                if (TryExtractEditorTarget(ch, out var parsed) && !list.Contains(parsed))
+                    list.Add(parsed);
+            }
+
+            if (list.Count == 0)
+                return false;
+
+            targets = list;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Customize+ TemplateEditorManager inspection reset: {ex.Message}");
+            ResetRuntimeReflectionCache();
+            return false;
+        }
+    }
+
+    private bool TryBuildBoneMapFromLiveProfileManager(
+        Guid uniqueId,
+        out Dictionary<string, CustomizePlusBoneTransform> result,
+        out string? profileName)
+    {
+        result = null!;
+        profileName = null;
+
+        if (!TryEnsureRuntimeServicesResolved() || _profileManagerObj is null)
+            return false;
+
+        try
+        {
+            if (_pmProfiles.GetValue(_profileManagerObj) is not IEnumerable profilesObj)
+                return false;
+
+            foreach (var profObj in profilesObj)
+            {
+                if (profObj is null)
+                    continue;
+
+                var pid = _cpProfUniqueId.GetValue(profObj) is Guid g ? g : Guid.Empty;
+                if (pid != uniqueId)
+                    continue;
+
+                profileName = _cpProfName.GetValue(profObj)?.ToString()?.Trim();
+                var merged = new Dictionary<string, CustomizePlusBoneTransform>(StringComparer.OrdinalIgnoreCase);
+
+                var disabled = new HashSet<Guid>();
+                if (_cpProfDisabledTemplates.GetValue(profObj) is IEnumerable disEnum)
+                {
+                    foreach (var d in disEnum)
+                    {
+                        if (d is Guid dg && dg != Guid.Empty)
+                            disabled.Add(dg);
+                    }
+                }
+
+                if (_cpProfTemplates.GetValue(profObj) is IEnumerable tplEnum)
+                {
+                    foreach (var tplObj in tplEnum)
+                    {
+                        if (tplObj is null)
+                            continue;
+
+                        var tid = _cpTplUniqueId.GetValue(tplObj) is Guid tg ? tg : Guid.Empty;
+                        if (tid != Guid.Empty && disabled.Contains(tid))
+                            continue;
+
+                        if (_cpTplBones.GetValue(tplObj) is not IDictionary bonesDict)
+                            continue;
+
+                        foreach (DictionaryEntry boneEntry in bonesDict)
+                        {
+                            var bName = boneEntry.Key?.ToString();
+                            var bt = boneEntry.Value;
+                            if (string.IsNullOrEmpty(bName) || bt is null)
+                                continue;
+
+                            var trans = ReadVector3Member(bt, _cpBtTrans, Vector3.Zero);
+                            var rot = ReadVector3Member(bt, _cpBtRot, Vector3.Zero);
+                            var scale = ReadVector3Member(bt, _cpBtScale, Vector3.One);
+                            var childScale = ReadVector3Member(bt, _cpBtChildScale, Vector3.One);
+                            var propTrans = ReadBoolMember(bt, _cpBtPropTrans);
+                            var propRot = ReadBoolMember(bt, _cpBtPropRot);
+                            var propScale = ReadBoolMember(bt, _cpBtPropScale);
+                            var childIndep = ReadBoolMember(bt, _cpBtChildIndep);
+
+                            if (scale == Vector3.Zero)
+                                scale = Vector3.One;
+                            if (childScale == Vector3.Zero)
+                                childScale = Vector3.One;
+
+                            merged[bName] = new CustomizePlusBoneTransform(
+                                trans,
+                                rot,
+                                scale,
+                                childScale,
+                                propTrans,
+                                propRot,
+                                propScale,
+                                childIndep);
+                        }
+                    }
+                }
+
+                RemoveUneditedBones(merged);
+                result = merged;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Customize+ ProfileManager inspection reset: {ex.Message}");
+            ResetRuntimeReflectionCache();
+        }
+
+        return false;
+    }
+
+    private bool TryEnsureRuntimeServicesResolved()
+    {
+        if (_editorManagerObj is not null &&
+            _cplusAlcRef is not null &&
+            _cplusAlcRef.TryGetTarget(out _))
+        {
+            return true;
+        }
+
+        ResetRuntimeReflectionCache();
+
+        var now = Environment.TickCount64;
+        if (now - _lastServiceResolveAttemptTick < 2000)
+            return false;
+        _lastServiceResolveAttemptTick = now;
+
+        try
+        {
+            const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+            foreach (var alc in AssemblyLoadContext.All)
+            {
+                Assembly? cplusAsm = null;
+                Assembly? gameDataAsm = null;
+                Type? editorMgrType = null;
+
+                foreach (var asm in alc.Assemblies)
+                {
+                    var asmName = asm.GetName().Name;
+                    if (string.IsNullOrWhiteSpace(asmName) ||
+                        asmName.StartsWith("BoneForge", StringComparison.OrdinalIgnoreCase) ||
+                        asmName.Contains("Tests", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (asmName.Equals("CustomizePlus.GameData", StringComparison.OrdinalIgnoreCase))
+                    {
+                        gameDataAsm = asm;
+                        continue;
+                    }
+
+                    if (!asmName.Contains("CustomizePlus", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var candidateType = asm.GetType("CustomizePlus.Templates.TemplateEditorManager", throwOnError: false);
+                    if (candidateType is not null)
+                    {
+                        cplusAsm = asm;
+                        editorMgrType = candidateType;
+                    }
+                }
+
+                if (cplusAsm is null || editorMgrType is null)
+                    continue;
+
+                if (!TryFindServiceResolver(alc, cplusAsm, editorMgrType, out var editorObj, out var resolverContainer))
+                    continue;
+
+                var isActiveAcc = ResolveMember(editorMgrType, AnyInst, "IsEditorActive");
+                if (!isActiveAcc.IsValid)
+                    continue;
+
+                var isPausedAcc = ResolveMember(editorMgrType, AnyInst, "IsEditorPaused");
+                var profileAcc = ResolveMember(editorMgrType, AnyInst, "EditorProfile");
+                var charAcc = ResolveMember(editorMgrType, AnyInst, "Character");
+
+                var profileType = GetMemberType(profileAcc);
+                MemberAccessor profEnabledAcc = default;
+                MemberAccessor profCharsAcc = default;
+                if (profileType is not null)
+                {
+                    profEnabledAcc = ResolveMember(profileType, AnyInst, "Enabled", "IsEnabled");
+                    profCharsAcc = ResolveMember(profileType, AnyInst, "Characters");
+                }
+
+                var aidType = GetMemberType(charAcc)
+                    ?? GetMemberType(profCharsAcc)?.GetGenericArguments().FirstOrDefault();
+                if (aidType is null)
+                    continue;
+
+                CacheActorIdentifierAccessors(aidType);
+
+                // Resolve ProfileManager
+                var profileMgrType = cplusAsm.GetType("CustomizePlus.Profiles.ProfileManager", throwOnError: false);
+                var profileMgrObj = profileMgrType is not null && resolverContainer is not null
+                    ? TryResolveFromContainer(resolverContainer, profileMgrType)
+                    : null;
+                if (profileMgrObj is not null && profileMgrType is not null)
+                {
+                    _pmProfiles = ResolveMember(profileMgrType, AnyInst, "Profiles");
+
+                    var profType = cplusAsm.GetType("CustomizePlus.Profiles.Data.Profile", throwOnError: false)
+                        ?? profileType;
+                    if (profType is not null)
+                    {
+                        _cpProfUniqueId = ResolveMember(profType, AnyInst, "UniqueId");
+                        _cpProfName = ResolveMember(profType, AnyInst, "Name");
+                        _cpProfEnabled = ResolveMember(profType, AnyInst, "Enabled", "IsEnabled");
+                        _cpProfTemplates = ResolveMember(profType, AnyInst, "Templates");
+                        _cpProfDisabledTemplates = ResolveMember(profType, AnyInst, "DisabledTemplates");
+                    }
+
+                    var tplType = cplusAsm.GetType("CustomizePlus.Templates.Data.Template", throwOnError: false);
+                    if (tplType is not null)
+                    {
+                        _cpTplUniqueId = ResolveMember(tplType, AnyInst, "UniqueId");
+                        _cpTplBones = ResolveMember(tplType, AnyInst, "Bones");
+                    }
+
+                    var btType = cplusAsm.GetType("CustomizePlus.Core.Data.BoneTransform", throwOnError: false);
+                    if (btType is not null)
+                    {
+                        _cpBtTrans = ResolveMember(btType, AnyInst, "Translation");
+                        _cpBtRot = ResolveMember(btType, AnyInst, "Rotation");
+                        _cpBtScale = ResolveMember(btType, AnyInst, "Scaling");
+                        _cpBtChildScale = ResolveMember(btType, AnyInst, "ChildScaling");
+                        _cpBtPropTrans = ResolveMember(btType, AnyInst, "PropagateTranslation");
+                        _cpBtPropRot = ResolveMember(btType, AnyInst, "PropagateRotation");
+                        _cpBtPropScale = ResolveMember(btType, AnyInst, "PropagateScale", "PropagateScaling");
+                        _cpBtChildIndep = ResolveMember(btType, AnyInst, "ChildScalingIndependent", "ChildScaleIndependent");
+                    }
+                }
+
+                // Resolve CutsceneService
+                var csType = gameDataAsm?.GetType("CustomizePlus.GameData.Services.CutsceneService", throwOnError: false)
+                    ?? alc.Assemblies
+                        .Select(a => a.GetType("CustomizePlus.GameData.Services.CutsceneService", throwOnError: false))
+                        .FirstOrDefault(t => t is not null);
+                var csObj = csType is not null && resolverContainer is not null
+                    ? TryResolveFromContainer(resolverContainer, csType)
+                    : null;
+                if (csObj is not null && csType is not null)
+                {
+                    _csGetParentIdxMethod = csType.GetMethod("GetParentIndex", AnyInst, null, [typeof(ushort)], null)
+                        ?? csType.GetMethod("GetParentIndex", AnyInst, null, [typeof(int)], null);
+                }
+
+                // Resolve ArmatureManager
+                var armMgrType = cplusAsm.GetType("CustomizePlus.Armatures.Services.ArmatureManager", throwOnError: false);
+                var armMgrObj = armMgrType is not null && resolverContainer is not null
+                    ? TryResolveFromContainer(resolverContainer, armMgrType)
+                    : null;
+                if (armMgrObj is not null && armMgrType is not null)
+                {
+                    _amArmatures = ResolveMember(armMgrType, AnyInst, "Armatures");
+
+                    var armType = cplusAsm.GetType("CustomizePlus.Armatures.Data.Armature", throwOnError: false);
+                    if (armType is not null)
+                    {
+                        _armProfile = ResolveMember(armType, AnyInst, "Profile");
+                        _armActorId = ResolveMember(armType, AnyInst, "ActorIdentifier");
+                        _armIsBuilt = ResolveMember(armType, AnyInst, "IsBuilt");
+                        _armIsVisible = ResolveMember(armType, AnyInst, "IsVisible");
+                    }
+                }
+
+                _cplusAlcRef = new WeakReference<AssemblyLoadContext>(alc);
+                _editorManagerObj = editorObj;
+                _edIsActive = isActiveAcc;
+                _edIsPaused = isPausedAcc;
+                _edProfile = profileAcc;
+                _edCharacter = charAcc;
+                _edProfEnabled = profEnabledAcc;
+                _edProfChars = profCharsAcc;
+                _profileManagerObj = profileMgrObj;
+                _cutsceneServiceObj = csObj;
+                _armatureManagerObj = armMgrObj;
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Failed resolving Customize+ runtime services: {ex.Message}");
+            ResetRuntimeReflectionCache();
+        }
+
+        return false;
+    }
+
+    private static bool TryFindServiceResolver(
+        AssemblyLoadContext alc,
+        Assembly cplusAsm,
+        Type targetServiceType,
+        out object? serviceObj,
+        out object? resolverContainer)
+    {
+        const BindingFlags AnyStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        serviceObj = null;
+        resolverContainer = null;
+
+        object? pluginInstance = null;
+        foreach (var asm in alc.Assemblies)
+        {
+            var ecomLite = asm.GetType("ECommonsLite.ECommonsLiteMain", throwOnError: false)
+                ?? asm.GetType("ECommons.ECommonsMain", throwOnError: false);
+            if (ecomLite is null)
+                continue;
+
+            pluginInstance = ecomLite.GetField("Instance", AnyStatic)?.GetValue(null)
+                ?? ecomLite.GetProperty("Instance", AnyStatic)?.GetValue(null);
+            if (pluginInstance is not null)
+                break;
+        }
+
+        if (pluginInstance is null)
+        {
+            foreach (var t in cplusAsm.GetTypes())
+            {
+                if (!typeof(IDalamudPlugin).IsAssignableFrom(t))
+                    continue;
+
+                pluginInstance = t.GetField("Instance", AnyStatic)?.GetValue(null)
+                    ?? t.GetProperty("Instance", AnyStatic)?.GetValue(null);
+                if (pluginInstance is not null)
+                    break;
+            }
+        }
+
+        if (pluginInstance is not null)
+        {
+            foreach (var f in pluginInstance.GetType().GetFields(AnyInst))
+            {
+                var val = f.GetValue(pluginInstance);
+                if (val is null)
+                    continue;
+
+                var svc = TryResolveFromContainer(val, targetServiceType);
+                if (svc is not null)
+                {
+                    serviceObj = svc;
+                    resolverContainer = val;
+                    return true;
+                }
+            }
+
+            foreach (var p in pluginInstance.GetType().GetProperties(AnyInst))
+            {
+                if (p.GetIndexParameters().Length != 0)
+                    continue;
+
+                var val = p.GetValue(pluginInstance);
+                if (val is null)
+                    continue;
+
+                var svc = TryResolveFromContainer(val, targetServiceType);
+                if (svc is not null)
+                {
+                    serviceObj = svc;
+                    resolverContainer = val;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static object? TryResolveFromContainer(object container, Type serviceType)
+    {
+        if (container is IServiceProvider sp)
+        {
+            try
+            {
+                var resolved = sp.GetService(serviceType);
+                if (resolved is not null && serviceType.IsInstanceOfType(resolved))
+                    return resolved;
+            }
+            catch { /* ignore */ }
+        }
+
+        var cType = container.GetType();
+        var getSvcNonGeneric = cType.GetMethod(
+            "GetService",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null,
+            types: [typeof(Type)],
+            modifiers: null);
+        if (getSvcNonGeneric is not null)
+        {
+            try
+            {
+                var resolved = getSvcNonGeneric.Invoke(container, [serviceType]);
+                if (resolved is not null && serviceType.IsInstanceOfType(resolved))
+                    return resolved;
+            }
+            catch { /* ignore */ }
+        }
+
+        var getSvcGeneric = cType
+            .GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(m => m.Name == "GetService" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
+        if (getSvcGeneric is not null)
+        {
+            try
+            {
+                var resolved = getSvcGeneric.MakeGenericMethod(serviceType).Invoke(container, null);
+                if (resolved is not null && serviceType.IsInstanceOfType(resolved))
+                    return resolved;
+            }
+            catch { /* ignore */ }
+        }
+
+        return null;
+    }
+
+    private void CacheActorIdentifierAccessors(Type aidType)
+    {
+        const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        _aidTypeField = aidType.GetField("Type", AnyInst);
+        _aidTypeProp = aidType.GetProperty("Type", AnyInst);
+        _aidKindField = aidType.GetField("Kind", AnyInst);
+        _aidKindProp = aidType.GetProperty("Kind", AnyInst);
+        _aidHomeWorldField = aidType.GetField("HomeWorld", AnyInst);
+        _aidHomeWorldProp = aidType.GetProperty("HomeWorld", AnyInst);
+        _aidIndexField = aidType.GetField("Index", AnyInst);
+        _aidIndexProp = aidType.GetProperty("Index", AnyInst);
+        _aidRetainerField = aidType.GetField("Retainer", AnyInst);
+        _aidRetainerProp = aidType.GetProperty("Retainer", AnyInst);
+        _aidDataIdField = aidType.GetField("DataId", AnyInst);
+        _aidDataIdProp = aidType.GetProperty("DataId", AnyInst);
+        _aidPlayerNameField = aidType.GetField("PlayerName", AnyInst);
+        _aidPlayerNameProp = aidType.GetProperty("PlayerName", AnyInst);
+        _aidToNameMethod = aidType.GetMethod("ToName", AnyInst, null, Type.EmptyTypes, null)
+            ?? aidType.GetMethod("ToNameWithoutOwnerName", AnyInst, null, Type.EmptyTypes, null);
+
+        var worldType = _aidHomeWorldField?.FieldType ?? _aidHomeWorldProp?.PropertyType;
+        if (worldType is not null && !worldType.IsPrimitive)
+        {
+            _worldIdInnerField = worldType.GetField("Id", AnyInst);
+            _worldIdInnerProp = worldType.GetProperty("Id", AnyInst);
+        }
+
+        var idxType = _aidIndexField?.FieldType ?? _aidIndexProp?.PropertyType;
+        if (idxType is not null && !idxType.IsPrimitive)
+        {
+            _objIdxInnerField = idxType.GetField("Index", AnyInst);
+            _objIdxInnerProp = idxType.GetProperty("Index", AnyInst);
+        }
+
+        var npcIdType = _aidDataIdField?.FieldType ?? _aidDataIdProp?.PropertyType;
+        if (npcIdType is not null && !npcIdType.IsPrimitive)
+        {
+            _npcIdInnerField = npcIdType.GetField("Id", AnyInst);
+            _npcIdInnerProp = npcIdType.GetProperty("Id", AnyInst);
+        }
+    }
+
+    private bool TryExtractEditorTarget(object? aidObj, out CustomizePlusEditorTarget target)
+    {
+        target = default!;
+        if (aidObj is null)
+            return false;
+
+        var rawType = _aidTypeField?.GetValue(aidObj) ?? _aidTypeProp?.GetValue(aidObj);
+        if (rawType is null)
+            return false;
+
+        var idType = Convert.ToByte(rawType);
+        if (idType is 0 or 6)
+            return false;
+
+        var rawKind = _aidKindField?.GetValue(aidObj) ?? _aidKindProp?.GetValue(aidObj);
+        var objKind = rawKind is not null ? Convert.ToByte(rawKind) : (byte)0;
+
+        ushort indexOrWorld = 0;
+        if (idType is 1 or 2)
+        {
+            var rawWorld = _aidHomeWorldField?.GetValue(aidObj) ?? _aidHomeWorldProp?.GetValue(aidObj);
+            indexOrWorld = ReadUInt16Member(rawWorld, _worldIdInnerField, _worldIdInnerProp);
+        }
+        else if (idType is 3 or 4)
+        {
+            var rawIdx = _aidIndexField?.GetValue(aidObj) ?? _aidIndexProp?.GetValue(aidObj);
+            indexOrWorld = ReadUInt16Member(rawIdx, _objIdxInnerField, _objIdxInnerProp);
+        }
+        else if (idType == 5)
+        {
+            var rawRet = _aidRetainerField?.GetValue(aidObj) ?? _aidRetainerProp?.GetValue(aidObj);
+            indexOrWorld = rawRet is not null ? Convert.ToUInt16(rawRet) : (ushort)0;
+        }
+
+        var rawDataId = _aidDataIdField?.GetValue(aidObj) ?? _aidDataIdProp?.GetValue(aidObj);
+        var dataId = ReadUInt32Member(rawDataId, _npcIdInnerField, _npcIdInnerProp);
+
+        var name = string.Empty;
+        if (idType is 1 or 2 or 5)
+        {
+            var rawPlayerName = _aidPlayerNameField?.GetValue(aidObj) ?? _aidPlayerNameProp?.GetValue(aidObj);
+            name = rawPlayerName?.ToString()?.Trim() ?? string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(name) && _aidToNameMethod is not null)
+        {
+            var toName = _aidToNameMethod.Invoke(aidObj, null)?.ToString()?.Trim() ?? string.Empty;
+            if (!toName.Equals("Unknown Object", StringComparison.OrdinalIgnoreCase) &&
+                !toName.Equals("Invalid", StringComparison.OrdinalIgnoreCase))
+            {
+                name = toName;
+            }
+        }
+
+        target = new CustomizePlusEditorTarget(idType, objKind, indexOrWorld, dataId, name);
+        return true;
+    }
+
+    private static ushort ReadUInt16Member(object? val, FieldInfo? innerField, PropertyInfo? innerProp)
+    {
+        if (val is null)
+            return 0;
+        if (val is ushort u)
+            return u;
+        if (val.GetType().IsEnum || val is IConvertible)
+        {
+            try { return Convert.ToUInt16(val); }
+            catch { /* fall through */ }
+        }
+        var inner = innerField?.GetValue(val) ?? innerProp?.GetValue(val);
+        return inner is not null ? Convert.ToUInt16(inner) : (ushort)0;
+    }
+
+    private static uint ReadUInt32Member(object? val, FieldInfo? innerField, PropertyInfo? innerProp)
+    {
+        if (val is null)
+            return 0;
+        if (val is uint u)
+            return u;
+        if (val.GetType().IsEnum || val is IConvertible)
+        {
+            try { return Convert.ToUInt32(val); }
+            catch { /* fall through */ }
+        }
+        var inner = innerField?.GetValue(val) ?? innerProp?.GetValue(val);
+        return inner is not null ? Convert.ToUInt32(inner) : 0u;
+    }
+
+    private static MemberAccessor ResolveMember(Type type, BindingFlags flags, params string[] names)
+    {
+        for (var i = 0; i < names.Length; i++)
+        {
+            var name = names[i];
+            var prop = type.GetProperty(name, flags);
+            if (prop is not null && prop.GetIndexParameters().Length == 0)
+                return new MemberAccessor(prop, null);
+
+            var field = type.GetField(name, flags);
+            if (field is not null)
+                return new MemberAccessor(null, field);
+        }
+        return default;
+    }
+
+    private static Type? GetMemberType(in MemberAccessor acc) =>
+        acc.Property?.PropertyType ?? acc.Field?.FieldType;
+
+    private static bool ReadBoolMember(object? target, in MemberAccessor acc, bool fallback = false)
+    {
+        var raw = acc.GetValue(target);
+        if (raw is bool b)
+            return b;
+        if (raw is IConvertible)
+        {
+            try { return Convert.ToBoolean(raw); }
+            catch { /* ignore */ }
+        }
+        return fallback;
+    }
+
+    private static Vector3 ReadVector3Member(object? target, in MemberAccessor acc, Vector3 fallback)
+    {
+        var raw = acc.GetValue(target);
+        if (raw is null)
+            return fallback;
+        if (raw is Vector3 v)
+            return v;
+
+        const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var rt = raw.GetType();
+        var xRaw = rt.GetField("X", AnyInst)?.GetValue(raw) ?? rt.GetProperty("X", AnyInst)?.GetValue(raw);
+        var yRaw = rt.GetField("Y", AnyInst)?.GetValue(raw) ?? rt.GetProperty("Y", AnyInst)?.GetValue(raw);
+        var zRaw = rt.GetField("Z", AnyInst)?.GetValue(raw) ?? rt.GetProperty("Z", AnyInst)?.GetValue(raw);
+        if (xRaw is not null && yRaw is not null && zRaw is not null)
+        {
+            try
+            {
+                return new Vector3(Convert.ToSingle(xRaw), Convert.ToSingle(yRaw), Convert.ToSingle(zRaw));
+            }
+            catch
+            {
+                // fall through
+            }
+        }
+        return fallback;
+    }
+
+    private void ResetRuntimeReflectionCache()
+    {
+        _cplusAlcRef = null;
+        _editorManagerObj = null;
+        _edIsActive = default;
+        _edIsPaused = default;
+        _edProfile = default;
+        _edCharacter = default;
+        _edProfEnabled = default;
+        _edProfChars = default;
+        _profileManagerObj = null;
+        _pmProfiles = default;
+        _cpProfUniqueId = default;
+        _cpProfName = default;
+        _cpProfEnabled = default;
+        _cpProfTemplates = default;
+        _cpProfDisabledTemplates = default;
+        _cpTplUniqueId = default;
+        _cpTplBones = default;
+        _cpBtTrans = default;
+        _cpBtRot = default;
+        _cpBtScale = default;
+        _cpBtChildScale = default;
+        _cpBtPropTrans = default;
+        _cpBtPropRot = default;
+        _cpBtPropScale = default;
+        _cpBtChildIndep = default;
+        _cutsceneServiceObj = null;
+        _csGetParentIdxMethod = null;
+        _armatureManagerObj = null;
+        _amArmatures = default;
+        _armProfile = default;
+        _armActorId = default;
+        _armIsBuilt = default;
+        _armIsVisible = default;
+        _aidTypeField = null;
+        _aidTypeProp = null;
+        _aidKindField = null;
+        _aidKindProp = null;
+        _aidHomeWorldField = null;
+        _aidHomeWorldProp = null;
+        _aidIndexField = null;
+        _aidIndexProp = null;
+        _aidRetainerField = null;
+        _aidRetainerProp = null;
+        _aidDataIdField = null;
+        _aidDataIdProp = null;
+        _aidPlayerNameField = null;
+        _aidPlayerNameProp = null;
+        _aidToNameMethod = null;
+        _worldIdInnerField = null;
+        _worldIdInnerProp = null;
+        _objIdxInnerField = null;
+        _objIdxInnerProp = null;
+        _npcIdInnerField = null;
+        _npcIdInnerProp = null;
     }
 }

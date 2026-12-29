@@ -1334,21 +1334,7 @@ export function buildCatalogMdlPack(
   }
   mdls.push(compileSingleSubmeshMdl(`${code}_h0001_hir.mdl`, hairB.toSubmesh(`${code}_hir`, 1, `${boss.name} Hair`, hairMat, 'hair'), statureProp));
 
-  // 3. Headgear / Crown / Halo-tiara _met.mdl (when applicable)
-  if (pal.hasCrown) {
-    const metMat = `mt_${code}_met.mtrl`;
-    textures.set(metMat, createProceduralFabricTexture(pal.headgear, pal.topAccent, 'metal'));
-    const metB = new MeshBuilder();
-    metB.addLathe(
-      [
-        {y: 1.655, rx: 0.092, rz: 0.094, cz: 0.002, bone: 'j_kao'},
-        {y: 1.725, rx: 0.104, rz: 0.102, cz: 0.004, bone: 'j_kao'},
-        {y: 1.765, rx: 0.062, rz: 0.062, cz: 0.004, bone: 'j_kao'},
-      ],
-      14,
-    );
-    mdls.push(compileSingleSubmeshMdl(`${code}_e0001_met.mdl`, metB.toSubmesh(`${code}_met`, 2, `${boss.name} Crown`, metMat, 'head'), statureProp));
-  }
+  // 3. Headgear / Crown / Halo-tiara _met.mdl is resolved alongside equipment overrides in Section 5 so it is emitted once per pack.
 
   // 4. Segmented Underlying Body Sections (Chest & Torso, Arms & Hands, Pelvis & Legs, Feet)
   const modTag = bodyModId === 'native' ? '' : ` · ${bodyModId.replace('_skeleton', '').replace('_', '+').toUpperCase()}`;
@@ -1478,9 +1464,15 @@ export function buildCatalogMdlPack(
   };
 
   const headGear = resolveSlotGear('head', pal.headgear);
-  if (headGear.itemId > 0 && (pal.hasCrown || (glam?.applyEquipment && glam.equippedSlots.head?.itemId))) {
-    const metMat = `mt_${code}_glam_met.mtrl`;
-    textures.set(metMat, createProceduralFabricTexture(headGear.rgb, pal.topAccent, 'metal'));
+  const hasGlamHeadOverride = Boolean(glam?.applyEquipment && glam.equippedSlots.head?.apply);
+  const shouldEmitHeadgear = hasGlamHeadOverride ? headGear.itemId > 0 : pal.hasCrown;
+  if (shouldEmitHeadgear) {
+    const headItemId = hasGlamHeadOverride ? headGear.itemId : 1;
+    const headRgb = hasGlamHeadOverride ? headGear.rgb : pal.headgear;
+    const headMat = hasGlamHeadOverride ? `mt_${code}_glam_met.mtrl` : `mt_${code}_met.mtrl`;
+    const headSubName = hasGlamHeadOverride ? `${code}_glam_met` : `${code}_met`;
+    const headLabel = hasGlamHeadOverride ? `${headGear.tag} Headgear` : `${boss.name} Crown`;
+    textures.set(headMat, createProceduralFabricTexture(headRgb, pal.topAccent, 'metal'));
     const metB = new MeshBuilder();
     metB.addLathe(
       [
@@ -1492,8 +1484,8 @@ export function buildCatalogMdlPack(
     );
     mdls.push(
       compileSingleSubmeshMdl(
-        `${code}_e${String(headGear.itemId).padStart(4, '0')}_met.mdl`,
-        metB.toSubmesh(`${code}_glam_met`, 2, `${headGear.tag} Headgear`, metMat, 'head'),
+        `${code}_e${String(headItemId).padStart(4, '0')}_met.mdl`,
+        metB.toSubmesh(headSubName, 2, headLabel, headMat, 'head'),
         statureProp,
       ),
     );

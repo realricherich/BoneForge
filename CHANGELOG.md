@@ -1,39 +1,48 @@
 # Changelog
 
-Quick overview of changes across BoneForge commits and releases.
+Quick tl;dr of changes across BoneForge releases.
+
+## v1.1.9.6
+- Fixed Customize+ live template reflection missing public propagation and child-scaling fields (`PropagateTranslation`, `PropagateRotation`, `PropagateScale`, `ChildScalingIndependent`), which caused parent bone scaling/rotation/translation not to propagate to child facial/body bones.
+- Fixed root `DrawObject` scaling persistence between frames so full-body/root transforms match direct Customize+ profile application cleanly without post-render resets.
+- Removed template/profile enumeration file limits on disk fallback.
 
 ## v1.1.9.5
-- **Customize+ Incognito ImGui Stack Fix**: Fixed toggling **Incognito Mode** in the Customize+ tab underflowing ImGui's global style color stack and corrupting Dalamud text until game restart.
-- **Invalid/Face Parity & Customize+ UI Windows**: Fixed Customize+ Euler `(X, Y, Z)` rotation axes, stopped forcing RigFix scale clamping on vanilla profiles, matched `MainRootBone` (`n_root`) transforms, switched subtree propagation to exact Customize+ model-space matrix transforms (stopping NPC face/eye skewing), removed cross-partial body-to-face propagation, strictly gated `ChildScaling`, and preserved disk fork/rig-fix extensions (`RigFixes`, `Constraints`, `PropagationFalloff`) while following Customize+ settings across Character Select, Try-On, Character Window, Inspect, and Cards.
-- **Untargetable Fallback Priority**: Moved the **Others** (`untargetable`) group strictly below **Base** and **Player** groups so broader or player-specific assignments always take precedence over untargetables.
-- **Single Highest-Priority Profile Enforcement**: Fixed named NPC/cutscene target matching and UI fallback checks so base Customize+ profiles (including named characters) strictly override and block duplicate BoneForge temporary profiles or Direct Havok hooks.
-- **Glamourer Actor-Type & Form-Scope Filters**: Added toggles on saved NPC profiles to restrict application by actor type (**Event NPC**, **Battle NPC**, **Cutscene**, **Player**) and **Form Scope** (**All Forms**, **Humanoid Only**, **Non-Humanoid Only**).
-- **Settings & Customize+ Revert All**: Moved **Reset Settings to Default** under **BoneForge Core & UI** with a hover warning and confirmation modal, and made **Revert All** in Customize+ temporarily unload all active profiles until **Apply Now**.
-- **Customize+ Sync Hitch Fix**: Cached disk templates, profile fork extensions, and raw IPC payloads per watcher revision and short-circuited unchanged live-sync checks to eliminate periodic 1-second frame hitches.
+- Fixed ImGui text corruption when toggling Customize+ Incognito Mode.
+- Fixed Customize+ face/body skewing on NPCs and UI screens, and matched saved Customize+ templates directly (root scaling, child bones, and propagation) across all windows.
+- Lowered **Others** (`untargetable`) priority beneath **Base** and **Player** groups.
+- Enforced a single highest-priority Customize+ profile per character so named Customize+ profiles aren't doubled up or overridden.
+- Added actor-type and form-scope filters to saved Glamourer NPC profiles.
+- Moved **Reset Settings to Default** under **BoneForge Core & UI**, and updated Customize+ **Revert All** to temporarily unload profiles until **Apply Now**.
+- Fixed periodic 1-second frame hitches caused by Customize+ sync checks.
+- Fixed crashes during character redraws and cutscene transitions.
+- Fixed Customize+ profiles failing to apply to NPCs with custom faces or model IDs (e.g., Sphene), duplicating in cutscenes, or differing between cutscenes and gameplay.
+- Fixed Auto-Follow Live Target tracking displaying the wrong NPC instead of the active target.
+- Disabled BoneForge Customize+ profile application on any model currently being edited in Customize+'s template editor so edits don't double up.
 
 ## v1.1.9.4
-- **Customize+ Priority & Own Settings**: Applied BoneForge Customize+ group profiles at lower priority (`-10000`), followed Customize+'s own settings so named character profiles are never overwritten, and respected paused/disabled Customize+ profiles and plugin state.
-- **Others Fallback & Original Gender Detection**: Renamed the untargetable group to **Others**, lowered its priority beneath matching race/gender groups, fixed original pre-Glamourer gender/race detection across GPose/cutscenes and cached characters, and added a **Preserve Original Pre-Glamourer Gender** toggle in Settings.
-- **Exact ModelPose Parity & Animation Stability**: Bracketed direct fallback transforms with pre/post `RenderManager.Render` restoration so native Havok poses are never polluted between frames, fixed Customize+ Euler `(Y, X, Z)` axis order, removed sheared matrix decomposition in propagation, and synced cross-skeleton head/hair/accessory attachments without twitching or skewing.
+- Lowered BoneForge Customize+ group priority so native named Customize+ profiles take precedence, and respected paused/disabled Customize+ settings.
+- Renamed untargetable fallback to **Others**, improved original pre-Glamourer gender detection, and added a toggle for it in Settings.
+- Fixed pose pollution, jitter, and skewing on directly injected fallback models.
 
 ## v1.1.9.3
-- **Customize+ Incognito Mode**: Added an **Incognito Mode** toggle button in the Customize+ tab to rename profiles to their short IDs.
+- Added **Incognito Mode** in the Customize+ tab to mask profile names with short IDs.
 
 ## v1.1.9.2
-- **Customize+ Group Assignments**: Added a Penumbra-style two-pane tab to assign Customize+ profiles to PCs, NPCs, children, elderly, minions, mounts, fashion accessories, and untargetable models directly via groups, with live profile sync and Shift+Click pause/restore.
-- **Direct Injection & Cleanup**: Enabled Customize+ and NPC profiles to apply even on actors flagged as invalid, unloaded affected models back to default when toggling off any plugin integration, and added a hover warning + confirmation popup to **Clear All Groups**.
-- **Performance & Structure**: Split the plugin into modular assemblies (`Models`, `Externals`, `GameData`, `Api`, `Runtime`, `Windows`, `BoneForge`), throttled Customize+ IPC polling, and fixed redraw/Havok sync loops causing frame stutters and HDR brightness flicker.
+- Added Customize+ group assignments for PCs, NPCs, children, elderly, minions, mounts, fashion accessories, and others with live sync and Shift+Click pause/restore.
+- Enabled Customize+ and NPC profiles on invalid-flagged actors, clean unloads when disabling integrations, and a confirmation popup on **Clear All Groups**.
+- Fixed frame stutters and brightness flicker during injection sync.
 
 ## v1.1.7.0 – v1.1.8.0
-- **Settings & UI Cleanup**: Added the **Settings** tab for BoneForge, Glamourer, Penumbra, and Customize+ toggles, moved **Model Viewer** next to Diagnostics, and simplified the window title to `Boneforge`.
-- **Workflow & Versioning**: Removed redundant guardrails/redirections, added the **Datapath Race Swapper** selector and expanded diagnostics, updated `README.md`, and refined the 4-part version bumping and zip packaging scripts.
+- Added the **Settings** tab, reordered **Model Viewer**, and updated the window title to `Boneforge`.
+- Added the **Datapath Race Swapper** and expanded diagnostics.
 
 ## v1.1.5.0 – v1.1.6.0
-- **Skeleton & Preview Fixes**: Fixed skeleton bone hierarchy, native demi-human `.sklb` loading, bone positioning, and 3D preview rendering.
-- **IPC Stability**: Improved character creation state tracking and default bone application for IPC-injected actors.
+- Fixed skeleton hierarchy, demi-human `.sklb` loading, bone positioning, and 3D preview rendering.
+- Improved character creation tracking and default bone application.
 
 ## v1.1.4.0
-- **Diagnostics & Animations**: Added the **Mod & Animation Diagnostics** tab, fixed Penumbra mod detection, merged the race swapper into Model Viewer, and improved facial and cutscene animation translation.
+- Added **Mod & Animation Diagnostics**, fixed Penumbra mod detection, and improved facial and cutscene animation translation.
 
 ## v1.0.0.0 – v1.1.3.0
-- **Initial Release & Packaging**: Launched the BoneForge Dalamud plugin and companion app with Penumbra/Glamourer NPC overrides, cutscene bone fixes, plugin icon, and Dalamud custom repository update/zip packaging fixes.
+- Launched BoneForge with Penumbra/Glamourer NPC overrides, cutscene bone fixes, and repository packaging.

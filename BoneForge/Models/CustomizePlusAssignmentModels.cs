@@ -1,4 +1,16 @@
+using System.Numerics;
+
 namespace BoneForge.Models;
+
+public readonly record struct CustomizePlusBoneTransform(
+    Vector3 Translation,
+    Vector3 RotationDeg,
+    Vector3 Scaling,
+    Vector3 ChildScaling,
+    bool PropagateTranslation = false,
+    bool PropagateRotation = false,
+    bool PropagateScale = false,
+    bool ChildScalingIndependent = false);
 
 public enum CustomizePlusAssignmentMode
 {
@@ -31,7 +43,7 @@ public sealed record CustomizePlusCharacterTarget(
     string Name,
     ushort WorldId,
     byte ObjectKind,
-    ushort DataId);
+    uint DataId);
 
 public sealed record CustomizePlusSavedProfileInfo(
     Guid UniqueId,

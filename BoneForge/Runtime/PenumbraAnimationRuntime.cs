@@ -19,7 +19,9 @@ using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Math.Quaternion;
 using FFXIVClientStructs.Havok.Common.Base.Math.Vector;
 using Lumina.Excel.Sheets;
+using CSClientObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.ClientObjectManager;
 using CSGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using CSGameObjectManager = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObjectManager;
 
 namespace BoneForge.Runtime;
 
@@ -115,8 +117,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private readonly IPluginLog _log;
     private readonly PenumbraGlamourerIpc _ipc;
 
-    private readonly Dictionary<nint, (nint ActorAddress, PenumbraGlamourerIpc.CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta)> _pendingCreatedActors = [];
+    private readonly Dictionary<nint, (nint ActorAddress, PenumbraGlamourerIpc.CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta, long CreatedTick)> _pendingCreatedActors = [];
     private readonly Dictionary<nint, ConvertedActorMeta> _convertedActorsByDrawObj = [];
+    private readonly object _runtimeLock = new();
+    private readonly HashSet<nint> _dyingDrawObjs = [];
+    private volatile int _convertedActorCount;
+    private readonly Dictionary<nint, long> _lastAutoApplyAttemptByAddress = [];
 
     private Hook<ResolvePapPathDelegate>? _resolvePapHook;
     private Hook<ResolveTmbPathDelegate>? _resolveTmbHook;
@@ -130,13 +136,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private readonly Dictionary<string, SklbSkeletonSnapshot> _sklbSnapshotCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<nint, SklbSkeletonSnapshot> _targetSnapshotCache = [];
     private readonly Dictionary<(SklbSkeletonSnapshot Src, nint TgtPtr), bool> _retargetNeededCache = [];
-    private readonly Dictionary<nint, nint> _papByBindingPtr = [];
+    private readonly Dictionary<nint, (nint AnimPtr, string PapPath)> _papPathByBindingPtr = [];
     private readonly Dictionary<string, nint> _papPathToDrawObj = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<nint, (short[] OriginalIndices, nint AppliedSkeletonPtr, nint AnimationPtr, string FaceSig)> _remappedBindings = [];
     private readonly Dictionary<string, HashSet<string>?> _weightedBonesByMdlKey = new(StringComparer.Ordinal);
     private readonly Dictionary<nint, string> _weightedFaceBonesSigByDrawObj = [];
     private readonly Dictionary<(nint TgtSkelPtr, string FaceSig), WeightedFaceFoldMap?> _weightedFaceFoldMapCache = [];
-    private readonly Dictionary<nint, nint> _scratchCtrlToPap = [];
+    private readonly Dictionary<nint, string> _scratchCtrlToPapPath = [];
     private bool[] _scratchCrossDriven = [];
     private bool[] _scratchFaceCrossDriven = [];
     private int[] _scratchFaceMappedSrcIdx = [];
@@ -157,13 +163,32 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private Quaternion[] _scratchTgtAnimModel = [];
     private byte[] _scratchTgtState = [];
 
-    private nint _activeCreatingActorPtr;
+    private readonly List<(nint ActorAddr, long Tick)> _activeCreatingActors = [];
     private long _lastGlamourerScanTick;
     private bool _hooksSubscribed;
 
     public System.Action? BeforeRender;
     public System.Action? AfterRender;
     public Action<nint>? OnCharacterBaseDestroyed;
+    public Action<nint, nint>? OnCharacterBaseCreated;
+
+    public bool IsActorDrawBusy(nint actorAddress)
+    {
+        if (actorAddress == nint.Zero)
+            return false;
+
+        lock (_runtimeLock)
+        {
+            if (!_pendingCreatedActors.TryGetValue(actorAddress, out var pending))
+                return false;
+
+            if (Environment.TickCount64 - pending.CreatedTick < 2000)
+                return true;
+
+            _pendingCreatedActors.Remove(actorAddress);
+            return false;
+        }
+    }
 
     public PenumbraAnimationRuntime(
         Configuration config,
@@ -202,18 +227,21 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private void OnGlamourerProfileCacheInvalidated()
     {
-        _papRouteCache.Clear();
-        _tmbRouteCache.Clear();
-        _papClipsCache.Clear();
-        _papPathToDrawObj.Clear();
+        lock (_runtimeLock)
+        {
+            _papRouteCache.Clear();
+            _tmbRouteCache.Clear();
+            _papClipsCache.Clear();
+            _papPathToDrawObj.Clear();
+        }
     }
 
     private unsafe IReadOnlyList<(int ObjectIndex, nint ActorAddress, nint DrawObjPtr)> GetRuntimeAfflictedActors()
     {
-        if (_convertedActorsByDrawObj.Count == 0)
+        if (_convertedActorCount == 0)
             return [];
 
-        var list = new List<(int, nint, nint)>();
+        var candidates = new List<(int ObjectIndex, nint ActorAddress, nint DrawObjPtr)>();
         foreach (var obj in _objectTable)
         {
             if (obj is null || obj.Address == nint.Zero)
@@ -221,20 +249,37 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
             var csObj = (CSGameObject*)obj.Address;
             var drawPtr = csObj != null ? (nint)csObj->DrawObject : nint.Zero;
-            if (drawPtr != nint.Zero && _convertedActorsByDrawObj.ContainsKey(drawPtr))
-                list.Add((obj.ObjectIndex, obj.Address, drawPtr));
+            if (drawPtr != nint.Zero)
+                candidates.Add((obj.ObjectIndex, obj.Address, drawPtr));
+        }
+
+        if (candidates.Count == 0)
+            return [];
+
+        var list = new List<(int, nint, nint)>();
+        lock (_runtimeLock)
+        {
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                var c = candidates[i];
+                if (_convertedActorsByDrawObj.ContainsKey(c.DrawObjPtr))
+                    list.Add(c);
+            }
         }
         return list;
     }
 
     private void UnloadAnimationRoutingInternal()
     {
-        _papRouteCache.Clear();
-        _tmbRouteCache.Clear();
-        _papClipsCache.Clear();
-        _papPathToDrawObj.Clear();
-        _weightedFaceBonesSigByDrawObj.Clear();
-        RestoreAllRemappedBindings();
+        lock (_runtimeLock)
+        {
+            _papRouteCache.Clear();
+            _tmbRouteCache.Clear();
+            _papClipsCache.Clear();
+            _papPathToDrawObj.Clear();
+            _weightedFaceBonesSigByDrawObj.Clear();
+            RestoreAllRemappedBindingsLocked();
+        }
     }
 
     private unsafe bool SyncRuntimeActorOnDesignApplied(
@@ -246,20 +291,26 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (drawObjPtr == nint.Zero)
             return false;
 
-        if (_convertedActorsByDrawObj.TryGetValue(drawObjPtr, out var existingMeta))
+        lock (_runtimeLock)
         {
-            if (existingMeta.TranslateNativeMotionsToHuman != profile.TranslateNativeMotionsToHuman)
-            {
-                _convertedActorsByDrawObj[drawObjPtr] = existingMeta with
-                {
-                    TranslateNativeMotionsToHuman = profile.TranslateNativeMotionsToHuman,
-                };
-                _papRouteCache.Clear();
-                _tmbRouteCache.Clear();
-                return true;
-            }
+            if (_dyingDrawObjs.Contains(drawObjPtr))
+                return false;
 
-            return false;
+            if (_convertedActorsByDrawObj.TryGetValue(drawObjPtr, out var existingMeta))
+            {
+                if (existingMeta.TranslateNativeMotionsToHuman != profile.TranslateNativeMotionsToHuman)
+                {
+                    _convertedActorsByDrawObj[drawObjPtr] = existingMeta with
+                    {
+                        TranslateNativeMotionsToHuman = profile.TranslateNativeMotionsToHuman,
+                    };
+                    _papRouteCache.Clear();
+                    _tmbRouteCache.Clear();
+                    return true;
+                }
+
+                return false;
+            }
         }
 
         if (HasNativeAssetOrModelId(profile, effectiveModelCharaId))
@@ -281,8 +332,18 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 string.Empty,
                 string.Empty,
                 TranslateNativeMotionsToHuman: false);
-            _convertedActorsByDrawObj[drawObjPtr] = faceOnlyMeta;
-            SyncConvertedActorAnimationBindings(cb, faceOnlyMeta);
+
+            PrewarmActorResources(cb, faceOnlyMeta);
+
+            lock (_runtimeLock)
+            {
+                if (!_dyingDrawObjs.Contains(drawObjPtr))
+                {
+                    _convertedActorsByDrawObj[drawObjPtr] = faceOnlyMeta;
+                    _convertedActorCount = _convertedActorsByDrawObj.Count;
+                    SyncConvertedActorAnimationBindings(cb, faceOnlyMeta, allowIpcAndObjectTable: false);
+                }
+            }
         }
 
         return false;
@@ -290,14 +351,18 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private void RevertRuntimeActor(nint drawObjPtr)
     {
-        if (drawObjPtr != nint.Zero)
+        lock (_runtimeLock)
         {
-            _convertedActorsByDrawObj.Remove(drawObjPtr);
-            _weightedFaceBonesSigByDrawObj.Remove(drawObjPtr);
-        }
+            if (drawObjPtr != nint.Zero)
+            {
+                _convertedActorsByDrawObj.Remove(drawObjPtr);
+                _convertedActorCount = _convertedActorsByDrawObj.Count;
+                _weightedFaceBonesSigByDrawObj.Remove(drawObjPtr);
+            }
 
-        if (_convertedActorsByDrawObj.Count == 0)
-            RestoreAllRemappedBindings();
+            if (_convertedActorsByDrawObj.Count == 0 && _remappedBindings.Count > 0)
+                RestoreAllRemappedBindingsLocked();
+        }
     }
 
     private void TrySubscribePenumbraHooks()
@@ -429,11 +494,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     {
         matchedProfileModelId = 0;
         var actorAddr = (nint)chara;
+        var slotId = _ipc.ExtractSlotIdentity(chara);
 
-        if (_ipc.SuppressedActorAddresses.Contains(actorAddr))
+        if (_ipc.IsActorSuppressed(actorAddr, slotId))
             return null;
 
-        if (_ipc.ManualOverridesByAddress.TryGetValue(actorAddr, out var manual))
+        if (_ipc.TryGetManualOverride(actorAddr, slotId, out var manual))
         {
             matchedProfileModelId = manual.Profile.ModelId;
             return manual.Compiled;
@@ -450,13 +516,15 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (parentIdx >= 0 && parentIdx < _objectTable.Length)
                 {
                     var parentObj = _objectTable[parentIdx];
-                    if (parentObj is not null &&
-                        parentObj.Address != nint.Zero &&
-                        !_ipc.SuppressedActorAddresses.Contains(parentObj.Address) &&
-                        _ipc.ManualOverridesByAddress.TryGetValue(parentObj.Address, out var parentManual))
+                    if (parentObj is not null && parentObj.Address != nint.Zero)
                     {
-                        matchedProfileModelId = parentManual.Profile.ModelId;
-                        return parentManual.Compiled;
+                        var parentSlotId = _ipc.ExtractSlotIdentity((Character*)parentObj.Address);
+                        if (!_ipc.IsActorSuppressed(parentObj.Address, parentSlotId) &&
+                            _ipc.TryGetManualOverride(parentObj.Address, parentSlotId, out var parentManual))
+                        {
+                            matchedProfileModelId = parentManual.Profile.ModelId;
+                            return parentManual.Compiled;
+                        }
                     }
                 }
             }
@@ -619,8 +687,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 }
             }
 
-            _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled, nativeMeta);
-            _activeCreatingActorPtr = gameObjectPtr;
+            var nowTick = Environment.TickCount64;
+            lock (_runtimeLock)
+            {
+                _pendingCreatedActors[gameObjectPtr] = (gameObjectPtr, compiled, nativeMeta, nowTick);
+                _activeCreatingActors.RemoveAll(e => e.ActorAddr == gameObjectPtr || nowTick - e.Tick > 1500);
+                _activeCreatingActors.Add((gameObjectPtr, nowTick));
+            }
             _log.Debug($"BoneForge transformed CreatingCharacterBase for '{actorName}' (Model {incomingModelId} -> {compiled.TargetModelId}, Native={nativeMeta?.NativeCode ?? "Human"}).");
         }
         catch (Exception ex)
@@ -631,14 +704,26 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private unsafe void OnCreatedCharacterBase(nint gameObjectPtr, Guid collectionId, nint drawObjectPtr)
     {
-        if (_activeCreatingActorPtr == gameObjectPtr)
-            _activeCreatingActorPtr = nint.Zero;
-
         if (gameObjectPtr == nint.Zero)
             return;
 
-        if (!_pendingCreatedActors.Remove(gameObjectPtr, out var pending))
+        (nint ActorAddress, PenumbraGlamourerIpc.CompiledGlamourerOverride Compiled, ConvertedActorMeta? NativeMeta, long CreatedTick) pending;
+        var hasPending = false;
+        lock (_runtimeLock)
+        {
+            _activeCreatingActors.RemoveAll(e => e.ActorAddr == gameObjectPtr);
+            if (drawObjectPtr != nint.Zero)
+                _dyingDrawObjs.Remove(drawObjectPtr);
+
+            hasPending = _pendingCreatedActors.Remove(gameObjectPtr, out pending);
+        }
+
+        if (!hasPending)
+        {
+            if (drawObjectPtr != nint.Zero)
+                OnCharacterBaseCreated?.Invoke(gameObjectPtr, drawObjectPtr);
             return;
+        }
 
         try
         {
@@ -647,6 +732,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 var chara = (Character*)gameObjectPtr;
                 var cb = (CharacterBase*)drawObjectPtr;
                 var c = pending.Compiled;
+                var slotId = _ipc.ExtractSlotIdentity(chara);
 
                 if (cb->GetModelType() == CharacterBase.ModelType.Human)
                 {
@@ -684,27 +770,62 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                         string.Empty,
                         TranslateNativeMotionsToHuman: false);
 
-                    _convertedActorsByDrawObj[drawObjectPtr] = effectiveMeta;
-                    if (pending.NativeMeta is not null)
+                    PrewarmActorResources(cb, effectiveMeta);
+
+                    lock (_runtimeLock)
                     {
-                        _papRouteCache.Clear();
-                        _tmbRouteCache.Clear();
+                        if (!_dyingDrawObjs.Contains(drawObjectPtr))
+                        {
+                            _convertedActorsByDrawObj[drawObjectPtr] = effectiveMeta;
+                            _convertedActorCount = _convertedActorsByDrawObj.Count;
+                            if (pending.NativeMeta is not null)
+                            {
+                                _papRouteCache.Clear();
+                                _tmbRouteCache.Clear();
+                            }
+                            SyncConvertedActorAnimationBindings(cb, effectiveMeta, allowIpcAndObjectTable: false);
+                        }
                     }
-                    SyncConvertedActorAnimationBindings(cb, effectiveMeta);
                 }
 
-                _ipc.AppliedGlamourerByAddress[pending.ActorAddress] = (drawObjectPtr, c.Signature);
+                // For pure Human actors when Glamourer is active with equipment/customization changes,
+                // let ProcessAutoGlamourerProfiles perform a clean state sync without forcing another redraw.
+                var keepPendingGlamourerSync =
+                    pending.NativeMeta is null &&
+                    _config.EnableGlamourerIntegration &&
+                    _ipc.IsGlamourerAvailable &&
+                    (c.ApplyEquipment || c.ApplyCustomization);
+
+                if (keepPendingGlamourerSync)
+                    _ipc.AppliedGlamourerByAddress.Remove(pending.ActorAddress);
+                else
+                    _ipc.AppliedGlamourerByAddress[pending.ActorAddress] = (drawObjectPtr, c.Signature, slotId);
             }
         }
         catch (Exception ex)
         {
             _log.Debug($"OnCreatedCharacterBase post-apply warning: {ex.Message}");
         }
+
+        if (drawObjectPtr != nint.Zero)
+            OnCharacterBaseCreated?.Invoke(gameObjectPtr, drawObjectPtr);
     }
 
     public unsafe void ProcessAutoGlamourerProfiles(IObjectTable objectTable, Configuration config)
     {
-        _activeCreatingActorPtr = nint.Zero;
+        var now = Environment.TickCount64;
+        lock (_runtimeLock)
+        {
+            if (_activeCreatingActors.Count > 0)
+                _activeCreatingActors.RemoveAll(e => now - e.Tick > 1500);
+
+            if (_pendingCreatedActors.Count > 0)
+            {
+                foreach (var kv in _pendingCreatedActors.Where(p => now - p.Value.CreatedTick > 2500).Select(p => p.Key).ToList())
+                    _pendingCreatedActors.Remove(kv);
+            }
+        }
+
         if (_resolvePapHook is null || _resolveTmbHook is null)
             TryEnsureHumanPathHooksFromObjectTable();
 
@@ -713,7 +834,6 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!_ipc.IsGlamourerAvailable && !_ipc.IsPenumbraAvailable)
             return;
 
-        var now = Environment.TickCount64;
         _ipc.SyncLinkedGlamourerDesigns(config, now);
 
         if (!_ipc.ForceGlamourerScan && now - _lastGlamourerScanTick < 350)
@@ -735,6 +855,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             _ipc.AppliedGlamourerByAddress.Clear();
         if (_ipc.LastRedrawTickByAddress.Count > 512)
             _ipc.LastRedrawTickByAddress.Clear();
+        if (_lastAutoApplyAttemptByAddress.Count > 512)
+            _lastAutoApplyAttemptByAddress.Clear();
 
         foreach (var obj in objectTable)
         {
@@ -742,7 +864,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 continue;
 
             var actorAddr = obj.Address;
-            if (_ipc.SuppressedActorAddresses.Contains(actorAddr))
+            bool isDrawPending;
+            lock (_runtimeLock)
+            {
+                isDrawPending = _pendingCreatedActors.ContainsKey(actorAddr);
+            }
+            if (isDrawPending)
                 continue;
 
             var csObj = (CSGameObject*)actorAddr;
@@ -752,6 +879,10 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 continue;
 
             var chara = (Character*)actorAddr;
+            var slotId = _ipc.ExtractSlotIdentity(chara);
+            if (_ipc.IsActorSuppressed(actorAddr, slotId))
+                continue;
+
             var (actorName, mc1, mc2) = _ipc.ExtractActorIdentity(chara);
             var effMc = mc2 > 0 ? mc2 : mc1;
             var drawModelType = drawObj->GetObjectType() == ObjectType.CharacterBase
@@ -759,7 +890,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 : (CharacterBase.ModelType?)null;
 
             GlamourerNpcProfile? matched = null;
-            if (_ipc.ManualOverridesByAddress.TryGetValue(actorAddr, out var manual))
+            if (_ipc.TryGetManualOverride(actorAddr, slotId, out var manual))
             {
                 matched = manual.Profile;
             }
@@ -776,7 +907,10 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             }
 
             if (matched is null)
+            {
+                _ipc.AppliedGlamourerByAddress.Remove(actorAddr);
                 continue;
+            }
 
             var signature = _ipc.BuildProfileSignature(matched);
             var currentModelType = drawModelType ?? 0;
@@ -784,28 +918,45 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
             var hasPendingSyncRedraw = _ipc.PendingSyncRedrawProfileIds.Contains(matched.Id) && config.AutoRedrawOnDesignSync;
             if (!hasPendingSyncRedraw &&
-                _ipc.AppliedGlamourerByAddress.TryGetValue(actorAddr, out var prev) &&
+                _ipc.TryGetAppliedGlamourer(actorAddr, slotId, out var prev) &&
                 prev.DrawObjPtr == drawPtr &&
                 prev.Signature == signature)
             {
-                if (!isNativeNonHuman &&
-                    currentModelType == CharacterBase.ModelType.Human &&
-                    !_convertedActorsByDrawObj.ContainsKey(drawPtr))
+                if (!isNativeNonHuman && currentModelType == CharacterBase.ModelType.Human)
                 {
-                    var cb = (CharacterBase*)drawObj;
-                    TryEnsureHumanPathHooks((Human*)cb);
-                    TryEnsureCreateAnimControlHook();
-                    TryEnsureFinishAnimationHook();
-                    var faceOnlyMeta = new ConvertedActorMeta(
-                        actorAddr,
-                        obj.ObjectIndex,
-                        0,
-                        0,
-                        string.Empty,
-                        string.Empty,
-                        TranslateNativeMotionsToHuman: false);
-                    _convertedActorsByDrawObj[drawPtr] = faceOnlyMeta;
-                    SyncConvertedActorAnimationBindings(cb, faceOnlyMeta);
+                    bool needsRegister;
+                    lock (_runtimeLock)
+                    {
+                        needsRegister = !_dyingDrawObjs.Contains(drawPtr) && !_convertedActorsByDrawObj.ContainsKey(drawPtr);
+                    }
+
+                    if (needsRegister)
+                    {
+                        var cb = (CharacterBase*)drawObj;
+                        TryEnsureHumanPathHooks((Human*)cb);
+                        TryEnsureCreateAnimControlHook();
+                        TryEnsureFinishAnimationHook();
+                        var faceOnlyMeta = new ConvertedActorMeta(
+                            actorAddr,
+                            obj.ObjectIndex,
+                            0,
+                            0,
+                            string.Empty,
+                            string.Empty,
+                            TranslateNativeMotionsToHuman: false);
+
+                        PrewarmActorResources(cb, faceOnlyMeta);
+
+                        lock (_runtimeLock)
+                        {
+                            if (!_dyingDrawObjs.Contains(drawPtr) && !_convertedActorsByDrawObj.ContainsKey(drawPtr))
+                            {
+                                _convertedActorsByDrawObj[drawPtr] = faceOnlyMeta;
+                                _convertedActorCount = _convertedActorsByDrawObj.Count;
+                                SyncConvertedActorAnimationBindings(cb, faceOnlyMeta, allowIpcAndObjectTable: false);
+                            }
+                        }
+                    }
                 }
 
                 continue;
@@ -827,31 +978,31 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (!config.EnableGlamourerIntegration && !hasPenumbraSwaps)
                     continue;
 
-                if (!forceRedraw && _ipc.LastRedrawTickByAddress.TryGetValue(actorAddr, out var lastRedraw) && now - lastRedraw < 1500)
+                if (!forceRedraw && _lastAutoApplyAttemptByAddress.TryGetValue(actorAddr, out var lastAttempt) && now - lastAttempt < 1500)
                     continue;
 
-                var (ok, _) = _ipc.ApplyGlamourerDesignToNpc(obj.ObjectIndex, string.IsNullOrWhiteSpace(actorName) ? $"Model#{effMc}" : actorName, matched, forceRedraw);
+                var (ok, _) = _ipc.ApplyGlamourerDesignToNpc(
+                    obj.ObjectIndex,
+                    string.IsNullOrWhiteSpace(actorName) ? $"Model#{effMc}" : actorName,
+                    matched,
+                    forceRedraw,
+                    registerAsManualOverride: false);
                 if (ok)
-                {
-                    _ipc.LastRedrawTickByAddress[actorAddr] = now;
-                    var postDraw = (nint)csObj->DrawObject;
-                    if (!_ipc.AppliedGlamourerByAddress.ContainsKey(actorAddr) && postDraw != nint.Zero)
-                        _ipc.AppliedGlamourerByAddress[actorAddr] = (postDraw, signature);
-                }
+                    _lastAutoApplyAttemptByAddress[actorAddr] = now;
             }
             else if ((config.EnableGlamourerIntegration && _ipc.IsGlamourerAvailable) || hasPenumbraSwaps)
             {
-                if (!forceRedraw && _ipc.LastRedrawTickByAddress.TryGetValue(actorAddr, out var lastRedraw) && now - lastRedraw < 1500)
+                if (!forceRedraw && _lastAutoApplyAttemptByAddress.TryGetValue(actorAddr, out var lastAttempt) && now - lastAttempt < 1500)
                     continue;
 
-                var (ok, _) = _ipc.ApplyGlamourerDesignToNpc(obj.ObjectIndex, actorName, matched, forceRedraw);
+                var (ok, _) = _ipc.ApplyGlamourerDesignToNpc(
+                    obj.ObjectIndex,
+                    actorName,
+                    matched,
+                    forceRedraw,
+                    registerAsManualOverride: false);
                 if (ok)
-                {
-                    _ipc.LastRedrawTickByAddress[actorAddr] = now;
-                    var postDraw = (nint)csObj->DrawObject;
-                    if (!_ipc.AppliedGlamourerByAddress.ContainsKey(actorAddr) && postDraw != nint.Zero)
-                        _ipc.AppliedGlamourerByAddress[actorAddr] = (postDraw, signature);
-                }
+                    _lastAutoApplyAttemptByAddress[actorAddr] = now;
             }
         }
     }
@@ -1019,24 +1170,74 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
     }
 
-    private unsafe ConvertedActorMeta? TryGetOrBridgeConvertedMeta(CharacterBase* charaBase)
+    private static unsafe bool IsLiveGameObjectPointer(nint actorAddr)
+    {
+        if (actorAddr == nint.Zero)
+            return false;
+
+        var gom = CSGameObjectManager.Instance();
+        if (gom != null)
+        {
+            var sorted = gom->Objects.IndexSorted;
+            for (var i = 0; i < sorted.Length; i++)
+            {
+                if ((nint)sorted[i].Value == actorAddr)
+                    return true;
+            }
+        }
+
+        var com = CSClientObjectManager.Instance();
+        if (com != null)
+        {
+            var bcs = com->BattleCharas;
+            for (var i = 0; i < bcs.Length; i++)
+            {
+                if ((nint)bcs[i].BattleChara == actorAddr)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private unsafe ConvertedActorMeta? TryGetOrBridgeConvertedMetaLocked(CharacterBase* charaBase)
     {
         if (charaBase == null)
             return null;
 
-        if (_convertedActorsByDrawObj.TryGetValue((nint)charaBase, out var meta))
+        var cbPtr = (nint)charaBase;
+        if (_dyingDrawObjs.Contains(cbPtr))
+            return null;
+
+        if (_convertedActorsByDrawObj.TryGetValue(cbPtr, out var meta))
             return meta;
 
-        if (_activeCreatingActorPtr != nint.Zero &&
-            _pendingCreatedActors.TryGetValue(_activeCreatingActorPtr, out var pending) &&
-            pending.NativeMeta is not null)
+        if (_activeCreatingActors.Count > 0)
         {
-            var creatingChara = (Character*)_activeCreatingActorPtr;
-            var existingDraw = creatingChara->GameObject.DrawObject;
-            if (existingDraw == null || (nint)existingDraw == (nint)charaBase)
+            var now = Environment.TickCount64;
+            for (var i = _activeCreatingActors.Count - 1; i >= 0; i--)
             {
-                _convertedActorsByDrawObj[(nint)charaBase] = pending.NativeMeta;
-                return pending.NativeMeta;
+                var entry = _activeCreatingActors[i];
+                if (now - entry.Tick > 1500)
+                {
+                    _activeCreatingActors.RemoveAt(i);
+                    continue;
+                }
+
+                if (_pendingCreatedActors.TryGetValue(entry.ActorAddr, out var pending) &&
+                    pending.NativeMeta is not null &&
+                    IsLiveGameObjectPointer(entry.ActorAddr))
+                {
+                    var creatingChara = (Character*)entry.ActorAddr;
+                    var existingDraw = creatingChara->GameObject.DrawObject;
+                    if ((existingDraw == null || (nint)existingDraw == cbPtr) &&
+                        charaBase->GetModelType() == CharacterBase.ModelType.Human)
+                    {
+                        _convertedActorsByDrawObj[cbPtr] = pending.NativeMeta;
+                        _convertedActorCount = _convertedActorsByDrawObj.Count;
+                        return pending.NativeMeta;
+                    }
+                }
             }
         }
 
@@ -1150,17 +1351,76 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private unsafe void CharacterBaseDestroyDetour(CharacterBase* charaBase)
     {
+        var cbPtr = (nint)charaBase;
         try
         {
-            if (charaBase != null)
-                OnCharacterBaseDestroyed?.Invoke((nint)charaBase);
+            if (cbPtr != nint.Zero)
+            {
+                lock (_runtimeLock)
+                {
+                    _dyingDrawObjs.Add(cbPtr);
+                    _convertedActorsByDrawObj.Remove(cbPtr);
+                    _convertedActorCount = _convertedActorsByDrawObj.Count;
+                    _weightedFaceBonesSigByDrawObj.Remove(cbPtr);
+
+                    RestoreExclusiveBindingsOnCharacterBaseLocked(charaBase);
+
+                    if (_papPathToDrawObj.Count > 0)
+                    {
+                        foreach (var k in _papPathToDrawObj.Where(p => p.Value == cbPtr).Select(p => p.Key).ToList())
+                            _papPathToDrawObj.Remove(k);
+                    }
+
+                    if (charaBase->Skeleton != null && charaBase->Skeleton->PartialSkeletons != null)
+                    {
+                        for (var p = 0; p < charaBase->Skeleton->PartialSkeletonCount; p++)
+                        {
+                            var pose = charaBase->Skeleton->PartialSkeletons[p].GetHavokPose(0);
+                            if (pose != null && pose->Skeleton != null)
+                            {
+                                var skelPtr = (nint)pose->Skeleton;
+                                _targetSnapshotCache.Remove(skelPtr);
+
+                                if (_retargetNeededCache.Count > 0)
+                                {
+                                    foreach (var k in _retargetNeededCache.Keys.Where(k => k.TgtPtr == skelPtr).ToList())
+                                        _retargetNeededCache.Remove(k);
+                                }
+
+                                if (_weightedFaceFoldMapCache.Count > 0)
+                                {
+                                    foreach (var k in _weightedFaceFoldMapCache.Keys.Where(k => k.TgtSkelPtr == skelPtr).ToList())
+                                        _weightedFaceFoldMapCache.Remove(k);
+                                }
+                            }
+                        }
+                    }
+
+                    if (_convertedActorsByDrawObj.Count == 0 && _remappedBindings.Count > 0)
+                        RestoreAllRemappedBindingsLocked(excludeDrawObj: cbPtr);
+                }
+
+                _ipc.OnDrawObjectDestroyed(cbPtr);
+                OnCharacterBaseDestroyed?.Invoke(cbPtr);
+            }
         }
         catch
         {
             // Never interrupt CharacterBase.Destroy
         }
 
-        _characterBaseDestroyHook!.Original(charaBase);
+        try
+        {
+            _characterBaseDestroyHook!.Original(charaBase);
+        }
+        finally
+        {
+            if (cbPtr != nint.Zero)
+            {
+                lock (_runtimeLock)
+                    _dyingDrawObjs.Remove(cbPtr);
+            }
+        }
     }
 
     private unsafe byte* ResolvePapPathDetour(
@@ -1174,7 +1434,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!_config.EnablePenumbraAnimPathRouting || charaBase == null || ret == null || pathBuffer == null || pathBufferSize <= 1)
             return ret;
 
-        var meta = TryGetOrBridgeConvertedMeta(charaBase);
+        ConvertedActorMeta? meta;
+        lock (_runtimeLock)
+        {
+            if (_convertedActorCount == 0 && _activeCreatingActors.Count == 0)
+                return ret;
+            meta = TryGetOrBridgeConvertedMetaLocked(charaBase);
+        }
         if (meta is null || string.IsNullOrEmpty(meta.NativeCode))
             return ret;
 
@@ -1212,7 +1478,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!_config.EnablePenumbraAnimPathRouting || charaBase == null || ret == null || pathBuffer == null || pathBufferSize <= 1)
             return ret;
 
-        var meta = TryGetOrBridgeConvertedMeta(charaBase);
+        ConvertedActorMeta? meta;
+        lock (_runtimeLock)
+        {
+            if (_convertedActorCount == 0 && _activeCreatingActors.Count == 0)
+                return ret;
+            meta = TryGetOrBridgeConvertedMetaLocked(charaBase);
+        }
         if (meta is null || string.IsNullOrEmpty(meta.NativeCode))
             return ret;
 
@@ -1245,11 +1517,15 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (string.IsNullOrWhiteSpace(path) || cbPtr == nint.Zero)
             return;
 
-        if (_papPathToDrawObj.Count > 2048)
-            _papPathToDrawObj.Clear();
-
         var norm = path.Replace('\\', '/');
-        _papPathToDrawObj[norm] = cbPtr;
+        lock (_runtimeLock)
+        {
+            if (_dyingDrawObjs.Contains(cbPtr))
+                return;
+            if (_papPathToDrawObj.Count > 2048)
+                _papPathToDrawObj.Clear();
+            _papPathToDrawObj[norm] = cbPtr;
+        }
     }
 
     private string? ResolveBestAnimationPath(ConvertedActorMeta meta, string humanPath, string animName, bool isTmb)
@@ -1257,10 +1533,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!humanPath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        var cache = isTmb ? _tmbRouteCache : _papRouteCache;
         var cacheKey = $"{meta.ObjectIndex}|{meta.NativeCode}|{meta.TranslateNativeMotionsToHuman}|{humanPath}|{animName}";
-        if (cache.TryGetValue(cacheKey, out var cached))
-            return cached;
+        lock (_runtimeLock)
+        {
+            var cache = isTmb ? _tmbRouteCache : _papRouteCache;
+            if (cache.TryGetValue(cacheKey, out var cached))
+                return cached;
+        }
 
         var isResidentFace = !isTmb &&
                              (humanPath.Contains("/resident/face.pap", StringComparison.OrdinalIgnoreCase) ||
@@ -1326,9 +1605,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             chosen = PickFirstCandidate(moddedOnly: true) ?? PickFirstCandidate(moddedOnly: false);
         }
 
-        if (cache.Count > 1024)
-            cache.Clear();
-        cache[cacheKey] = chosen;
+        lock (_runtimeLock)
+        {
+            var cache = isTmb ? _tmbRouteCache : _papRouteCache;
+            if (cache.Count > 1024)
+                cache.Clear();
+            cache[cacheKey] = chosen;
+        }
         return chosen;
     }
 
@@ -1336,12 +1619,20 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     {
         var resolved = _ipc.ResolvePenumbraPath(gamePath, objectIndex);
         var cacheKey = !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved) ? resolved : gamePath;
-        if (!_papClipsCache.TryGetValue(cacheKey, out var clips))
+        HashSet<string>? clips;
+        bool found;
+        lock (_runtimeLock)
+            found = _papClipsCache.TryGetValue(cacheKey, out clips);
+
+        if (!found)
         {
             clips = ReadPapClipNames(gamePath, resolved);
-            if (_papClipsCache.Count > 512)
-                _papClipsCache.Clear();
-            _papClipsCache[cacheKey] = clips;
+            lock (_runtimeLock)
+            {
+                if (_papClipsCache.Count > 512)
+                    _papClipsCache.Clear();
+                _papClipsCache[cacheKey] = clips;
+            }
         }
 
         if (clips is null || clips.Count == 0)
@@ -1394,12 +1685,20 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         var resolved = _ipc.ResolvePenumbraPath(gamePath, objectIndex);
         var cacheKey = !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved) ? resolved : gamePath;
 
-        if (!_papClipsCache.TryGetValue(cacheKey, out var clips))
+        HashSet<string>? clips;
+        bool found;
+        lock (_runtimeLock)
+            found = _papClipsCache.TryGetValue(cacheKey, out clips);
+
+        if (!found)
         {
             clips = ReadPapClipNames(gamePath, resolved);
-            if (_papClipsCache.Count > 512)
-                _papClipsCache.Clear();
-            _papClipsCache[cacheKey] = clips;
+            lock (_runtimeLock)
+            {
+                if (_papClipsCache.Count > 512)
+                    _papClipsCache.Clear();
+                _papClipsCache[cacheKey] = clips;
+            }
         }
 
         // If header could not be parsed cleanly, do not block existing behavior
@@ -1483,6 +1782,32 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         span[written] = 0;
     }
 
+    private unsafe void RecordPapPathForBindingLocked(hkaAnimationBinding* binding, PartialAnimationPackResourceHandle* pap)
+    {
+        if (binding == null || pap == null)
+            return;
+
+        var path = pap->FileName.ToString();
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        if (_papPathByBindingPtr.Count > 2048)
+            _papPathByBindingPtr.Clear();
+        _papPathByBindingPtr[(nint)binding] = ((nint)binding->Animation.ptr, path);
+    }
+
+    private unsafe string? TryGetCachedPapPathLocked(hkaAnimationBinding* binding)
+    {
+        if (binding == null || !_papPathByBindingPtr.TryGetValue((nint)binding, out var entry))
+            return null;
+
+        if (entry.AnimPtr == (nint)binding->Animation.ptr)
+            return entry.PapPath;
+
+        _papPathByBindingPtr.Remove((nint)binding);
+        return null;
+    }
+
     private unsafe void CreateAnimationControlDetour(
         AnimationController* controller,
         hkaAnimationBinding* animationBinding,
@@ -1497,32 +1822,32 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             if (controller != null && animationBinding != null)
             {
                 pap = controller->PapResourceHandle;
-                if (pap != null)
+                lock (_runtimeLock)
                 {
-                    if (_papByBindingPtr.Count > 2048)
-                        _papByBindingPtr.Clear();
-                    _papByBindingPtr[(nint)animationBinding] = (nint)pap;
-                }
+                    if (pap != null)
+                        RecordPapPathForBindingLocked(animationBinding, pap);
 
-                if (_convertedActorsByDrawObj.Count > 0 || _activeCreatingActorPtr != nint.Zero)
-                {
-                    matched = FindConvertedActorForController(controller, pap, animationBinding);
-                    if (matched is { TargetCbPtr: not 0 } preMatch &&
-                        (preMatch.PartialIndex == 1 ? _config.EnableFacialAnimationTranslation : _config.EnableDemiHumanAnimationTranslation))
+                    if (_convertedActorCount > 0 || _activeCreatingActors.Count > 0)
                     {
-                        var targetCb = (CharacterBase*)preMatch.TargetCbPtr;
-                        if (targetCb->Skeleton != null && preMatch.PartialIndex >= 0 && preMatch.PartialIndex < targetCb->Skeleton->PartialSkeletonCount)
+                        matched = FindConvertedActorForControllerLocked(controller, pap, animationBinding);
+                        if (matched is { TargetCbPtr: not 0 } preMatch &&
+                            !_dyingDrawObjs.Contains(preMatch.TargetCbPtr) &&
+                            (preMatch.PartialIndex == 1 ? _config.EnableFacialAnimationTranslation : _config.EnableDemiHumanAnimationTranslation))
                         {
-                            var partial = &targetCb->Skeleton->PartialSkeletons[preMatch.PartialIndex];
-                            var pose = partial->GetHavokPose(0);
-                            if (pose != null && pose->Skeleton != null)
-                                TryRemapBindingForActor(animationBinding, pap, pose->Skeleton, preMatch.Meta, null, preMatch.PartialIndex, targetCb);
+                            var targetCb = (CharacterBase*)preMatch.TargetCbPtr;
+                            if (targetCb->Skeleton != null && preMatch.PartialIndex >= 0 && preMatch.PartialIndex < targetCb->Skeleton->PartialSkeletonCount)
+                            {
+                                var partial = &targetCb->Skeleton->PartialSkeletons[preMatch.PartialIndex];
+                                var pose = partial->GetHavokPose(0);
+                                if (pose != null && pose->Skeleton != null)
+                                    TryRemapBindingForActor(animationBinding, pap, pose->Skeleton, preMatch.Meta, null, preMatch.PartialIndex, targetCb, allowIpcAndObjectTable: false);
+                            }
                         }
-                    }
-                    else
-                    {
-                        // Never let an unconverted actor construct a control against a remapped binding
-                        RestoreBindingIfRemapped(animationBinding);
+                        else
+                        {
+                            // Never let an unconverted actor construct a control against a remapped binding
+                            RestoreBindingIfRemapped(animationBinding);
+                        }
                     }
                 }
             }
@@ -1536,34 +1861,41 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
         try
         {
-            if ((_convertedActorsByDrawObj.Count == 0 && _activeCreatingActorPtr == nint.Zero) || controller == null || animationBinding == null)
+            if (controller == null || animationBinding == null)
                 return;
 
-            if (pap == null)
-                pap = controller->PapResourceHandle;
-            if (pap != null)
-                _papByBindingPtr[(nint)animationBinding] = (nint)pap;
-
-            var ctrl = controller->HavokAnimationControl;
-            if (ctrl != null && ctrl->Mapper != null)
+            lock (_runtimeLock)
             {
-                RestoreBindingIfRemapped(animationBinding);
-                return;
-            }
+                if (_convertedActorCount == 0 && _activeCreatingActors.Count == 0)
+                    return;
 
-            matched ??= FindConvertedActorForController(controller, pap, animationBinding);
-            if (matched is { TargetCbPtr: not 0 } m &&
-                (m.PartialIndex == 1 ? _config.EnableFacialAnimationTranslation : _config.EnableDemiHumanAnimationTranslation))
-            {
-                var targetCb = (CharacterBase*)m.TargetCbPtr;
-                if (targetCb->Skeleton != null && m.PartialIndex >= 0 && m.PartialIndex < targetCb->Skeleton->PartialSkeletonCount)
+                if (pap == null)
+                    pap = controller->PapResourceHandle;
+                if (pap != null)
+                    RecordPapPathForBindingLocked(animationBinding, pap);
+
+                var ctrl = controller->HavokAnimationControl;
+                if (ctrl != null && ctrl->Mapper != null)
                 {
-                    var partial = &targetCb->Skeleton->PartialSkeletons[m.PartialIndex];
-                    var pose = partial->GetHavokPose(0);
-                    if (pose != null && pose->Skeleton != null)
+                    RestoreBindingIfRemapped(animationBinding);
+                    return;
+                }
+
+                matched ??= FindConvertedActorForControllerLocked(controller, pap, animationBinding);
+                if (matched is { TargetCbPtr: not 0 } m &&
+                    !_dyingDrawObjs.Contains(m.TargetCbPtr) &&
+                    (m.PartialIndex == 1 ? _config.EnableFacialAnimationTranslation : _config.EnableDemiHumanAnimationTranslation))
+                {
+                    var targetCb = (CharacterBase*)m.TargetCbPtr;
+                    if (targetCb->Skeleton != null && m.PartialIndex >= 0 && m.PartialIndex < targetCb->Skeleton->PartialSkeletonCount)
                     {
-                        TryRemapBindingForActor(animationBinding, pap, pose->Skeleton, m.Meta, ctrl, m.PartialIndex, targetCb);
-                        ZeroUnmappedTrackWeights(ctrl, animationBinding);
+                        var partial = &targetCb->Skeleton->PartialSkeletons[m.PartialIndex];
+                        var pose = partial->GetHavokPose(0);
+                        if (pose != null && pose->Skeleton != null)
+                        {
+                            TryRemapBindingForActor(animationBinding, pap, pose->Skeleton, m.Meta, ctrl, m.PartialIndex, targetCb, allowIpcAndObjectTable: false);
+                            ZeroUnmappedTrackWeights(ctrl, animationBinding);
+                        }
                     }
                 }
             }
@@ -1574,12 +1906,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
     }
 
-    private unsafe (nint TargetCbPtr, int PartialIndex, ConvertedActorMeta Meta)? FindConvertedActorForController(
+    private unsafe (nint TargetCbPtr, int PartialIndex, ConvertedActorMeta Meta)? FindConvertedActorForControllerLocked(
         AnimationController* controller,
         PartialAnimationPackResourceHandle* pap,
         hkaAnimationBinding* binding)
     {
-        var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
+        var papPath = pap != null ? pap->FileName.ToString() : (TryGetCachedPapPathLocked(binding) ?? string.Empty);
         var normPapPath = !string.IsNullOrEmpty(papPath) ? papPath.Replace('\\', '/') : string.Empty;
         var isFacePap = !string.IsNullOrEmpty(normPapPath) &&
                         (normPapPath.Contains("/animation/f", StringComparison.OrdinalIgnoreCase) ||
@@ -1591,7 +1923,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         // 1. Check active converted DrawObjects directly (works even while GameObject.DrawObject is still NULL during creation)
         foreach (var (cbPtr, meta) in _convertedActorsByDrawObj)
         {
-            if (cbPtr == nint.Zero)
+            if (cbPtr == nint.Zero || _dyingDrawObjs.Contains(cbPtr))
                 continue;
 
             var cb = (CharacterBase*)cbPtr;
@@ -1607,13 +1939,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                             return (cbPtr, p, meta);
                     }
 
-                    foreach (var acPtr in partial->AnimationControllers)
+                    foreach (var acPtr in partial->AnimationControllersFixed)
                     {
                         if ((nint)acPtr.Value == (nint)controller)
                             return (cbPtr, p, meta);
                     }
 
-                    foreach (var acPtr in partial->AnimationControllersEasingOut)
+                    foreach (var acPtr in partial->AnimationControllersEasingOutFixed)
                     {
                         if ((nint)acPtr.Value == (nint)controller)
                             return (cbPtr, p, meta);
@@ -1645,49 +1977,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!string.IsNullOrEmpty(normPapPath) &&
             _papPathToDrawObj.TryGetValue(normPapPath, out var mappedCbPtr) &&
             mappedCbPtr != nint.Zero &&
+            !_dyingDrawObjs.Contains(mappedCbPtr) &&
             _convertedActorsByDrawObj.TryGetValue(mappedCbPtr, out var mappedMeta))
         {
             var mappedCb = (CharacterBase*)mappedCbPtr;
             var fallbackPartial = isFacePap && mappedCb->Skeleton != null && mappedCb->Skeleton->PartialSkeletonCount > 1 ? 1 : 0;
             return (mappedCbPtr, fallbackPartial, mappedMeta);
-        }
-
-        // 2. If inside CreatingCharacterBase -> CreatedCharacterBase before ResolvePapPath fired, resolve PartialSkeleton owner from listeners
-        if (_activeCreatingActorPtr != nint.Zero &&
-            _pendingCreatedActors.TryGetValue(_activeCreatingActorPtr, out var pending) &&
-            pending.NativeMeta is not null &&
-            listeners.Length > 0)
-        {
-            var listenerOffset = (nint)(&((PartialSkeleton*)0)->IAnimationControllerListener);
-            for (var i = 0; i < listeners.Length; i++)
-            {
-                var lPtr = (nint)listeners[i].Value;
-                if (lPtr == nint.Zero)
-                    continue;
-
-                var partial = (PartialSkeleton*)(lPtr - listenerOffset);
-                var skel = partial->Skeleton;
-                if (skel == null || skel->Owner == null || skel->PartialSkeletons == null)
-                    continue;
-
-                var ownerCb = skel->Owner;
-                var ownerPtr = (nint)ownerCb;
-                var partialIdx = -1;
-                for (var p = 0; p < skel->PartialSkeletonCount; p++)
-                {
-                    if (&skel->PartialSkeletons[p] == partial)
-                    {
-                        partialIdx = p;
-                        break;
-                    }
-                }
-
-                if (partialIdx >= 0)
-                {
-                    _convertedActorsByDrawObj[ownerPtr] = pending.NativeMeta;
-                    return (ownerPtr, partialIdx, pending.NativeMeta);
-                }
-            }
         }
 
         return null;
@@ -1701,30 +1996,75 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         var containers = cb->SkeletonAnimationContainers;
         for (var i = 0; i < containers.Length; i++)
         {
-            ref var c = ref containers[i];
-            foreach (var p in c.PapVector1)
+            var layers = containers[i].LayerAnimationContainers;
+            for (var l = 0; l < layers.Length; l++)
             {
-                if ((nint)p.Value == (nint)pap) return true;
-            }
-            foreach (var p in c.PapVector2)
-            {
-                if ((nint)p.Value == (nint)pap) return true;
-            }
-            foreach (var p in c.PapVector3)
-            {
-                if ((nint)p.Value == (nint)pap) return true;
+                var packVectors = layers[l].AllAnimationPackVectors;
+                for (var v = 0; v < packVectors.Length; v++)
+                {
+                    foreach (var p in packVectors[v])
+                    {
+                        if ((nint)p.Value == (nint)pap) return true;
+                    }
+                }
             }
         }
 
         return false;
     }
 
-    private unsafe void ProcessConvertedActorAnimations()
+    private unsafe void PrewarmActorResources(CharacterBase* cb, ConvertedActorMeta meta)
     {
-        if (_convertedActorsByDrawObj.Count == 0)
+        if (cb == null)
             return;
 
+        if (_config.EnableFacialAnimationTranslation)
+            _ = GetWeightedFaceBones(cb, meta.ObjectIndex, out _, allowIpc: true);
+
+        if (!string.IsNullOrEmpty(meta.NativeCode) && !string.IsNullOrEmpty(meta.NativeFolder))
+        {
+            _ = GetSklbSnapshot($"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb", allowIpcAndObjectTable: true);
+            _ = GetSklbSnapshot($"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/face/f0001/skl_{meta.NativeCode}f0001.sklb", allowIpcAndObjectTable: true);
+        }
+
+        if (cb->Skeleton != null && cb->Skeleton->PartialSkeletons != null)
+        {
+            for (var p = 0; p < cb->Skeleton->PartialSkeletonCount; p++)
+            {
+                var partial = &cb->Skeleton->PartialSkeletons[p];
+                var pose = partial->GetHavokPose(0);
+                var targetBoneCount = pose != null && pose->Skeleton != null ? pose->Skeleton->Bones.Length : 0;
+
+                foreach (var acPtr in partial->AnimationControllersFixed)
+                {
+                    var ac = acPtr.Value;
+                    if (ac == null || ac->HavokAnimationControl == null)
+                        continue;
+                    var b = ac->HavokAnimationControl->Binding.ptr;
+                    if (b == null)
+                        continue;
+                    var cachedPapPath = ac->PapResourceHandle != null ? ac->PapResourceHandle->FileName.ToString() : null;
+                    _ = ResolveSourceSkeletonSnapshot(ac->PapResourceHandle, b, meta, targetBoneCount, p, cachedPapPath, allowIpcAndObjectTable: true);
+                }
+            }
+        }
+    }
+
+    private unsafe void ProcessConvertedActorAnimations()
+    {
+        if (_convertedActorCount == 0)
+            return;
+
+        Dictionary<nint, ConvertedActorMeta> snapshot;
+        lock (_runtimeLock)
+        {
+            if (_convertedActorsByDrawObj.Count == 0)
+                return;
+            snapshot = new Dictionary<nint, ConvertedActorMeta>(_convertedActorsByDrawObj);
+        }
+
         var liveDrawObjs = new HashSet<nint>();
+        var liveTargets = new List<(nint CbPtr, ConvertedActorMeta Meta)>();
         foreach (var obj in _objectTable)
         {
             if (obj is null || obj.Address == nint.Zero)
@@ -1736,73 +2076,93 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
                 continue;
 
-            if (_convertedActorsByDrawObj.TryGetValue(drawPtr, out var meta))
+            if (snapshot.TryGetValue(drawPtr, out var meta))
             {
                 liveDrawObjs.Add(drawPtr);
-                SyncConvertedActorAnimationBindings((CharacterBase*)drawObj, meta);
+                var cb = (CharacterBase*)drawObj;
+                PrewarmActorResources(cb, meta);
+                liveTargets.Add((drawPtr, meta));
             }
         }
 
-        if (liveDrawObjs.Count != _convertedActorsByDrawObj.Count)
+        lock (_runtimeLock)
         {
-            foreach (var key in _convertedActorsByDrawObj.Keys.ToList())
+            for (var i = 0; i < liveTargets.Count; i++)
             {
-                if (!liveDrawObjs.Contains(key))
-                {
-                    _convertedActorsByDrawObj.Remove(key);
-                    _weightedFaceBonesSigByDrawObj.Remove(key);
-                }
+                var (ptr, meta) = liveTargets[i];
+                if (!_dyingDrawObjs.Contains(ptr) && _convertedActorsByDrawObj.ContainsKey(ptr))
+                    SyncConvertedActorAnimationBindings((CharacterBase*)ptr, meta, allowIpcAndObjectTable: false);
             }
-        }
 
-        if (_convertedActorsByDrawObj.Count == 0 && _remappedBindings.Count > 0)
-            RestoreAllRemappedBindings();
+            if (liveDrawObjs.Count != _convertedActorsByDrawObj.Count)
+            {
+                foreach (var key in _convertedActorsByDrawObj.Keys.ToList())
+                {
+                    if (!liveDrawObjs.Contains(key))
+                    {
+                        _convertedActorsByDrawObj.Remove(key);
+                        _weightedFaceBonesSigByDrawObj.Remove(key);
+                    }
+                }
+                _convertedActorCount = _convertedActorsByDrawObj.Count;
+            }
+
+            if (_convertedActorsByDrawObj.Count == 0 && _remappedBindings.Count > 0)
+                RestoreAllRemappedBindingsLocked();
+        }
     }
 
-    private unsafe void CollectPartialControllerPaps(PartialSkeleton* partial)
+    private unsafe void CollectPartialControllerPapsLocked(PartialSkeleton* partial)
     {
-        _scratchCtrlToPap.Clear();
+        _scratchCtrlToPapPath.Clear();
         if (partial == null)
             return;
 
-        foreach (var acPtr in partial->AnimationControllers)
+        foreach (var acPtr in partial->AnimationControllersFixed)
         {
             var ac = acPtr.Value;
             if (ac == null || ac->HavokAnimationControl == null)
                 continue;
             if (ac->PapResourceHandle != null)
             {
-                _scratchCtrlToPap[(nint)ac->HavokAnimationControl] = (nint)ac->PapResourceHandle;
+                var papPath = ac->PapResourceHandle->FileName.ToString();
+                if (!string.IsNullOrWhiteSpace(papPath))
+                    _scratchCtrlToPapPath[(nint)ac->HavokAnimationControl] = papPath;
                 var b = ac->HavokAnimationControl->Binding.ptr;
                 if (b != null)
-                    _papByBindingPtr[(nint)b] = (nint)ac->PapResourceHandle;
+                    RecordPapPathForBindingLocked(b, ac->PapResourceHandle);
             }
         }
 
-        foreach (var acPtr in partial->AnimationControllersEasingOut)
+        foreach (var acPtr in partial->AnimationControllersEasingOutFixed)
         {
             var ac = acPtr.Value;
             if (ac == null || ac->HavokAnimationControl == null)
                 continue;
             if (ac->PapResourceHandle != null)
             {
-                _scratchCtrlToPap[(nint)ac->HavokAnimationControl] = (nint)ac->PapResourceHandle;
+                var papPath = ac->PapResourceHandle->FileName.ToString();
+                if (!string.IsNullOrWhiteSpace(papPath))
+                    _scratchCtrlToPapPath[(nint)ac->HavokAnimationControl] = papPath;
                 var b = ac->HavokAnimationControl->Binding.ptr;
                 if (b != null)
-                    _papByBindingPtr[(nint)b] = (nint)ac->PapResourceHandle;
+                    RecordPapPathForBindingLocked(b, ac->PapResourceHandle);
             }
         }
     }
 
-    private unsafe void SyncConvertedActorAnimationBindings(CharacterBase* cb, ConvertedActorMeta meta)
+    private unsafe void SyncConvertedActorAnimationBindings(
+        CharacterBase* cb,
+        ConvertedActorMeta meta,
+        bool allowIpcAndObjectTable = true)
     {
-        if (cb == null || cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null)
+        if (cb == null || cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null || _dyingDrawObjs.Contains((nint)cb))
             return;
 
         var hasNativeCode = !string.IsNullOrEmpty(meta.NativeCode);
         var faceSig = string.Empty;
         var weightedFaceBones = _config.EnableFacialAnimationTranslation
-            ? GetWeightedFaceBones(cb, meta.ObjectIndex, out faceSig)
+            ? GetWeightedFaceBones(cb, meta.ObjectIndex, out faceSig, allowIpcAndObjectTable)
             : null;
         _weightedFaceBonesSigByDrawObj[(nint)cb] = faceSig;
 
@@ -1822,7 +2182,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             if (pose == null || pose->Skeleton == null)
                 continue;
 
-            CollectPartialControllerPaps(partial);
+            CollectPartialControllerPapsLocked(partial);
 
             var targetSkel = pose->Skeleton;
             var animSkelCount = partial->HavokAnimatedSkeletons.Length;
@@ -1849,18 +2209,26 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     }
 
                     PartialAnimationPackResourceHandle* pap = null;
-                    if (_scratchCtrlToPap.TryGetValue((nint)ctrl, out var ctrlPapPtr) && ctrlPapPtr != nint.Zero)
-                        pap = (PartialAnimationPackResourceHandle*)ctrlPapPtr;
-                    else if (_papByBindingPtr.TryGetValue((nint)binding, out var papPtr) && papPtr != nint.Zero)
-                        pap = (PartialAnimationPackResourceHandle*)papPtr;
+                    string? cachedPapPath = null;
+                    if (_scratchCtrlToPapPath.TryGetValue((nint)ctrl, out var ctrlPapPath) && !string.IsNullOrEmpty(ctrlPapPath))
+                    {
+                        cachedPapPath = ctrlPapPath;
+                    }
                     else
                     {
-                        pap = FindPapForBindingOnCharacterBase(cb, binding);
-                        if (pap != null)
-                            _papByBindingPtr[(nint)binding] = (nint)pap;
+                        cachedPapPath = TryGetCachedPapPathLocked(binding);
+                        if (string.IsNullOrEmpty(cachedPapPath))
+                        {
+                            pap = FindPapForBindingOnCharacterBase(cb, binding);
+                            if (pap != null)
+                            {
+                                RecordPapPathForBindingLocked(binding, pap);
+                                cachedPapPath = pap->FileName.ToString();
+                            }
+                        }
                     }
 
-                    TryRemapBindingForActor(binding, pap, targetSkel, meta, ctrl, p, cb, p == 1 ? weightedFaceBones : null, p == 1 ? faceSig : string.Empty);
+                    TryRemapBindingForActor(binding, pap, targetSkel, meta, ctrl, p, cb, p == 1 ? weightedFaceBones : null, p == 1 ? faceSig : string.Empty, cachedPapPath, allowIpcAndObjectTable);
                     ZeroUnmappedTrackWeights(ctrl, binding);
                 }
             }
@@ -1877,21 +2245,18 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         var containers = cb->SkeletonAnimationContainers;
         for (var i = 0; i < containers.Length; i++)
         {
-            ref var c = ref containers[i];
-            foreach (var p in c.PapVector1)
+            var layers = containers[i].LayerAnimationContainers;
+            for (var l = 0; l < layers.Length; l++)
             {
-                var pap = (PartialAnimationPackResourceHandle*)p.Value;
-                if (PapContainsBinding(pap, binding)) return pap;
-            }
-            foreach (var p in c.PapVector2)
-            {
-                var pap = (PartialAnimationPackResourceHandle*)p.Value;
-                if (PapContainsBinding(pap, binding)) return pap;
-            }
-            foreach (var p in c.PapVector3)
-            {
-                var pap = (PartialAnimationPackResourceHandle*)p.Value;
-                if (PapContainsBinding(pap, binding)) return pap;
+                var packVectors = layers[l].AllAnimationPackVectors;
+                for (var v = 0; v < packVectors.Length; v++)
+                {
+                    foreach (var p in packVectors[v])
+                    {
+                        var pap = p.Value;
+                        if (PapContainsBinding(pap, binding)) return pap;
+                    }
+                }
             }
         }
 
@@ -1933,19 +2298,29 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private unsafe void FinishAnimationDetour(Skeleton* skel, float deltaTime)
     {
+        if (_convertedActorCount == 0)
+        {
+            _finishAnimHook!.Original(skel, deltaTime);
+            return;
+        }
+
         try
         {
             if (skel != null && skel->Owner != null)
             {
-                if (_convertedActorsByDrawObj.Count > 0 &&
-                    _convertedActorsByDrawObj.TryGetValue((nint)skel->Owner, out var meta))
+                var ownerPtr = (nint)skel->Owner;
+                lock (_runtimeLock)
                 {
-                    var cb = (CharacterBase*)skel->Owner;
-                    SyncConvertedActorAnimationBindings(cb, meta);
-                    if (_config.EnableDemiHumanAnimationTranslation)
-                        StabilizeConvertedBodyPose(skel, meta);
-                    if (_config.EnableFacialAnimationTranslation)
-                        StabilizeConvertedFacePose(skel, meta);
+                    if (!_dyingDrawObjs.Contains(ownerPtr) &&
+                        _convertedActorsByDrawObj.TryGetValue(ownerPtr, out var meta))
+                    {
+                        var cb = (CharacterBase*)ownerPtr;
+                        SyncConvertedActorAnimationBindings(cb, meta, allowIpcAndObjectTable: false);
+                        if (_config.EnableDemiHumanAnimationTranslation)
+                            StabilizeConvertedBodyPose(skel, meta);
+                        if (_config.EnableFacialAnimationTranslation)
+                            StabilizeConvertedFacePose(skel, meta);
+                    }
                 }
             }
         }
@@ -1976,7 +2351,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             ? ExtractSklbFullCode(partial->SkeletonResourceHandle->FileName.ToString())
             : null;
 
-        CollectPartialControllerPaps(partial);
+        CollectPartialControllerPapsLocked(partial);
 
         EnsureCapacity(ref _scratchCrossDriven, boneCount);
         Array.Clear(_scratchCrossDriven, 0, boneCount);
@@ -2003,15 +2378,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     continue;
 
                 var binding = ctrl->Binding.ptr;
-                PartialAnimationPackResourceHandle* pap = null;
-                if (_scratchCtrlToPap.TryGetValue((nint)ctrl, out var ctrlPapPtr) && ctrlPapPtr != nint.Zero)
-                    pap = (PartialAnimationPackResourceHandle*)ctrlPapPtr;
-                else if (_papByBindingPtr.TryGetValue((nint)binding, out var papPtr) && papPtr != nint.Zero)
-                    pap = (PartialAnimationPackResourceHandle*)papPtr;
+                var papPath = _scratchCtrlToPapPath.TryGetValue((nint)ctrl, out var ctrlPapPath) && !string.IsNullOrEmpty(ctrlPapPath)
+                    ? ctrlPapPath
+                    : (TryGetCachedPapPathLocked(binding) ?? string.Empty);
 
-                var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
                 var origSkelName = binding->OriginalSkeletonName.String ?? string.Empty;
-                var srcCode = ExtractSklbFullCode(origSkelName) ?? ExtractSklbFullCodeFromPapPath(papPath);
+                var srcCode = ExtractSklbFullCode(origSkelName) ?? ExtractSklbFullCodeFromPapPath(papPath, allowIpc: false);
 
                 var wasRemapped = _remappedBindings.ContainsKey((nint)binding);
                 var differentCode = !string.IsNullOrEmpty(srcCode) &&
@@ -2033,7 +2405,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (w > maxCrossWeight)
                     maxCrossWeight = w;
 
-                var snap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkel->Bones.Length);
+                var snap = ResolveSourceSkeletonSnapshot(null, binding, meta, targetSkel->Bones.Length, cachedPapPath: papPath, allowIpcAndObjectTable: false);
                 if (snap != null && w > dominantWeight)
                 {
                     dominantWeight = w;
@@ -2138,7 +2510,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             ? ExtractSklbFullCode(partial->SkeletonResourceHandle->FileName.ToString())
             : null;
 
-        CollectPartialControllerPaps(partial);
+        CollectPartialControllerPapsLocked(partial);
 
         EnsureCapacity(ref _scratchFaceCrossDriven, boneCount);
         EnsureCapacity(ref _scratchFaceMappedSrcIdx, boneCount);
@@ -2174,15 +2546,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     continue;
 
                 var binding = ctrl->Binding.ptr;
-                PartialAnimationPackResourceHandle* pap = null;
-                if (_scratchCtrlToPap.TryGetValue((nint)ctrl, out var ctrlPapPtr) && ctrlPapPtr != nint.Zero)
-                    pap = (PartialAnimationPackResourceHandle*)ctrlPapPtr;
-                else if (_papByBindingPtr.TryGetValue((nint)binding, out var papPtr) && papPtr != nint.Zero)
-                    pap = (PartialAnimationPackResourceHandle*)papPtr;
+                var papPath = _scratchCtrlToPapPath.TryGetValue((nint)ctrl, out var ctrlPapPath) && !string.IsNullOrEmpty(ctrlPapPath)
+                    ? ctrlPapPath
+                    : (TryGetCachedPapPathLocked(binding) ?? string.Empty);
 
-                var papPath = pap != null ? pap->FileName.ToString() : string.Empty;
                 var origSkelName = binding->OriginalSkeletonName.String ?? string.Empty;
-                var srcCode = ExtractSklbFullCode(origSkelName) ?? ExtractSklbFullCodeFromPapPath(papPath);
+                var srcCode = ExtractSklbFullCode(origSkelName) ?? ExtractSklbFullCodeFromPapPath(papPath, allowIpc: false);
 
                 var wasRemapped = _remappedBindings.TryGetValue((nint)binding, out var remapInfo);
                 var differentCode = !string.IsNullOrEmpty(srcCode) &&
@@ -2204,7 +2573,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (w > maxCrossWeight)
                     maxCrossWeight = w;
 
-                var snap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkel->Bones.Length, partialIndex: 1);
+                var snap = ResolveSourceSkeletonSnapshot(null, binding, meta, targetSkel->Bones.Length, partialIndex: 1, cachedPapPath: papPath, allowIpcAndObjectTable: false);
                 if (snap != null && w > dominantWeight)
                 {
                     dominantWeight = w;
@@ -2249,7 +2618,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             }
         }
 
-        var weightedFaceBones = GetWeightedFaceBones(cb, meta.ObjectIndex, out var faceSig);
+        var weightedFaceBones = GetWeightedFaceBones(cb, meta.ObjectIndex, out var faceSig, allowIpc: false);
         var hasWeightedSubset = weightedFaceBones is { Count: > 0 };
 
         if (!hasCrossControl && !hasWeightedSubset)
@@ -2843,23 +3212,22 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (bindingPtr == nint.Zero)
             return false;
 
-        foreach (var obj in _objectTable)
+        bool CheckDrawObj(CSGameObject* csObj)
         {
-            if (obj is null || obj.Address == nint.Zero)
-                continue;
+            if (csObj == null)
+                return false;
 
-            var chara = (Character*)obj.Address;
-            var drawObj = chara->GameObject.DrawObject;
+            var drawObj = csObj->DrawObject;
             var drawPtr = (nint)drawObj;
             if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
-                continue;
+                return false;
 
-            if (_convertedActorsByDrawObj.ContainsKey(drawPtr))
-                continue;
+            if (_dyingDrawObjs.Contains(drawPtr) || _convertedActorsByDrawObj.ContainsKey(drawPtr))
+                return false;
 
             var cb = (CharacterBase*)drawObj;
             if (cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null)
-                continue;
+                return false;
 
             for (var p = 0; p < cb->Skeleton->PartialSkeletonCount; p++)
             {
@@ -2868,14 +3236,14 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 if (pose == null || (nint)pose->Skeleton == targetSkeletonPtr)
                     continue;
 
-                foreach (var acPtr in partial->AnimationControllers)
+                foreach (var acPtr in partial->AnimationControllersFixed)
                 {
                     var ac = acPtr.Value;
                     if (ac != null && ac->HavokAnimationControl != null && (nint)ac->HavokAnimationControl->Binding.ptr == bindingPtr)
                         return true;
                 }
 
-                foreach (var acPtr in partial->AnimationControllersEasingOut)
+                foreach (var acPtr in partial->AnimationControllersEasingOutFixed)
                 {
                     var ac = acPtr.Value;
                     if (ac != null && ac->HavokAnimationControl != null && (nint)ac->HavokAnimationControl->Binding.ptr == bindingPtr)
@@ -2894,6 +3262,30 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                             return true;
                     }
                 }
+            }
+
+            return false;
+        }
+
+        var gom = CSGameObjectManager.Instance();
+        if (gom != null)
+        {
+            var sorted = gom->Objects.IndexSorted;
+            for (var i = 0; i < sorted.Length; i++)
+            {
+                if (CheckDrawObj(sorted[i].Value))
+                    return true;
+            }
+        }
+
+        var com = CSClientObjectManager.Instance();
+        if (com != null)
+        {
+            var bcs = com->BattleCharas;
+            for (var i = 0; i < bcs.Length; i++)
+            {
+                if (CheckDrawObj((CSGameObject*)bcs[i].BattleChara))
+                    return true;
             }
         }
 
@@ -3255,7 +3647,11 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                (path.Contains("/face/", StringComparison.OrdinalIgnoreCase) && path.EndsWith("_etc.mdl", StringComparison.OrdinalIgnoreCase));
     }
 
-    private unsafe HashSet<string>? GetWeightedFaceBones(CharacterBase* cb, int objectIndex, out string cacheSig)
+    private unsafe HashSet<string>? GetWeightedFaceBones(
+        CharacterBase* cb,
+        int objectIndex,
+        out string cacheSig,
+        bool allowIpc = true)
     {
         cacheSig = string.Empty;
         if (cb == null)
@@ -3287,7 +3683,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 continue;
 
             var span = mdlHandle->GetDataSpan();
-            var resolved = span.Length < 68 ? _ipc.ResolvePenumbraPath(normPath, objectIndex) : string.Empty;
+            var resolved = span.Length < 68 && allowIpc ? _ipc.ResolvePenumbraPath(normPath, objectIndex) : string.Empty;
             var lenTag = span.Length >= 68
                 ? span.Length.ToString()
                 : (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved) ? $"disk:{new FileInfo(resolved).Length}" : "loading");
@@ -3298,21 +3694,49 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             sigBuilder.Append(normPath).Append(':').Append(lenTag);
 
             var mdlKey = $"{normPath}|{resolved}|{lenTag}";
-            if (!_weightedBonesByMdlKey.TryGetValue(mdlKey, out var parsedSet))
+            HashSet<string>? parsedSet;
+            bool foundCached;
+            if (allowIpc)
+            {
+                lock (_runtimeLock)
+                    foundCached = _weightedBonesByMdlKey.TryGetValue(mdlKey, out parsedSet);
+            }
+            else
+            {
+                foundCached = _weightedBonesByMdlKey.TryGetValue(mdlKey, out parsedSet);
+            }
+
+            if (!foundCached)
             {
                 if (span.Length >= 68)
                     parsedSet = HavokBinaryReader.ExtractWeightedMdlBones(span);
-                else if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+                else if (allowIpc && !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
                 {
                     try { parsedSet = HavokBinaryReader.ExtractWeightedMdlBones(File.ReadAllBytes(resolved)); }
                     catch { parsedSet = null; }
                 }
+                else
+                {
+                    continue;
+                }
 
                 if (parsedSet is not null || !string.Equals(lenTag, "loading", StringComparison.Ordinal))
                 {
-                    if (_weightedBonesByMdlKey.Count > 256)
-                        _weightedBonesByMdlKey.Clear();
-                    _weightedBonesByMdlKey[mdlKey] = parsedSet;
+                    if (allowIpc)
+                    {
+                        lock (_runtimeLock)
+                        {
+                            if (_weightedBonesByMdlKey.Count > 256)
+                                _weightedBonesByMdlKey.Clear();
+                            _weightedBonesByMdlKey[mdlKey] = parsedSet;
+                        }
+                    }
+                    else
+                    {
+                        if (_weightedBonesByMdlKey.Count > 256)
+                            _weightedBonesByMdlKey.Clear();
+                        _weightedBonesByMdlKey[mdlKey] = parsedSet;
+                    }
                 }
             }
 
@@ -3427,13 +3851,15 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         int partialIndex = -1,
         CharacterBase* targetCb = null,
         HashSet<string>? weightedFaceBones = null,
-        string faceSig = "")
+        string faceSig = "",
+        string? cachedPapPath = null,
+        bool allowIpcAndObjectTable = true)
     {
         if (binding == null || targetSkeleton == null || targetSkeleton->Bones.Length == 0)
             return;
 
         if (partialIndex == 1 && weightedFaceBones is null && targetCb != null)
-            weightedFaceBones = GetWeightedFaceBones(targetCb, meta.ObjectIndex, out faceSig);
+            weightedFaceBones = GetWeightedFaceBones(targetCb, meta.ObjectIndex, out faceSig, allowIpcAndObjectTable);
 
         var bindingPtr = (nint)binding;
         var targetSkelPtr = (nint)targetSkeleton;
@@ -3463,7 +3889,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (HasConflictingUnconvertedActorUsingBinding(bindingPtr, targetSkelPtr))
             return;
 
-        var sourceSnap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkeleton->Bones.Length, partialIndex);
+        var sourceSnap = ResolveSourceSkeletonSnapshot(pap, binding, meta, targetSkeleton->Bones.Length, partialIndex, cachedPapPath, allowIpcAndObjectTable);
         if (sourceSnap is null || sourceSnap.BoneNames.Length == 0)
             return;
 
@@ -3631,7 +4057,9 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         hkaAnimationBinding* binding,
         ConvertedActorMeta? meta,
         int targetBoneCount = 0,
-        int partialIndex = -1)
+        int partialIndex = -1,
+        string? cachedPapPath = null,
+        bool allowIpcAndObjectTable = true)
     {
         if (pap != null && pap->HavokAnimationContainer != null)
         {
@@ -3644,15 +4072,15 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             }
         }
 
-        var papPath = pap != null ? pap->FileName.ToString() : null;
+        var papPath = pap != null ? pap->FileName.ToString() : cachedPapPath;
         var origSkelName = binding->OriginalSkeletonName.String;
-        var sklbPath = InferSklbPathFromPapPath(papPath)
+        var sklbPath = InferSklbPathFromPapPath(papPath, allowIpcAndObjectTable)
                        ?? InferSklbPathFromOriginalSkeletonName(origSkelName)
                        ?? InferSklbPathFromOriginalSkeletonName(papPath);
 
         if (!string.IsNullOrEmpty(sklbPath))
         {
-            var direct = GetSklbSnapshot(sklbPath);
+            var direct = GetSklbSnapshot(sklbPath, allowIpcAndObjectTable);
             if (direct is not null)
                 return direct;
 
@@ -3665,7 +4093,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 var baseFallback = InferSklbPathFromOriginalSkeletonName(rootCode);
                 if (!string.IsNullOrEmpty(baseFallback) && !string.Equals(baseFallback, sklbPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    var fallbackSnap = GetSklbSnapshot(baseFallback);
+                    var fallbackSnap = GetSklbSnapshot(baseFallback, allowIpcAndObjectTable);
                     if (fallbackSnap is not null)
                         return fallbackSnap;
                 }
@@ -3696,18 +4124,18 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 }
             }
 
-            if ((isNativeOrCut || (pap == null && anyTrackOutOfRange)) && !mentionsHumanCode)
+            if ((isNativeOrCut || (string.IsNullOrEmpty(papPath) && anyTrackOutOfRange)) && !mentionsHumanCode)
             {
                 if (partialIndex == 1)
                 {
                     var faceSklb = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/face/f0001/skl_{meta.NativeCode}f0001.sklb";
-                    var faceSnap = GetSklbSnapshot(faceSklb);
+                    var faceSnap = GetSklbSnapshot(faceSklb, allowIpcAndObjectTable);
                     if (faceSnap is not null)
                         return faceSnap;
                 }
 
                 var baseSklb = $"chara/{meta.NativeFolder}/{meta.NativeCode}/skeleton/base/b0001/skl_{meta.NativeCode}b0001.sklb";
-                return GetSklbSnapshot(baseSklb);
+                return GetSklbSnapshot(baseSklb, allowIpcAndObjectTable);
             }
         }
 
@@ -3727,13 +4155,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         return r.Success ? $"{r.Value.ToLowerInvariant()}b0001" : null;
     }
 
-    private string? ExtractSklbFullCodeFromPapPath(string? papPath)
+    private string? ExtractSklbFullCodeFromPapPath(string? papPath, bool allowIpc = true)
     {
-        var sklb = InferSklbPathFromPapPath(papPath);
+        var sklb = InferSklbPathFromPapPath(papPath, allowIpc);
         return sklb is not null ? ExtractSklbFullCode(sklb) : null;
     }
 
-    private string? InferSklbPathFromPapPath(string? papPath)
+    private string? InferSklbPathFromPapPath(string? papPath, bool allowIpc = true)
     {
         if (string.IsNullOrWhiteSpace(papPath))
             return null;
@@ -3754,8 +4182,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (folder == "demihuman" && slot.StartsWith("f", StringComparison.Ordinal))
         {
             var faceSklb = $"chara/demihuman/{code}/skeleton/face/{slot}/skl_{code}{slot}.sklb";
-            if (_dataManager.FileExists(faceSklb) || _ipc.IsPathModdedInPenumbra(faceSklb))
+            if (_dataManager.FileExists(faceSklb) ||
+                _sklbSnapshotCache.ContainsKey(faceSklb) ||
+                (allowIpc && _ipc.IsPathModdedInPenumbra(faceSklb)))
+            {
                 return faceSklb;
+            }
         }
 
         return folder switch
@@ -3809,52 +4241,65 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         return $"chara/{folder}/{rootCode}/skeleton/{category}/{subCode}/skl_{rootCode}{subCode}.sklb";
     }
 
-    private unsafe SklbSkeletonSnapshot? GetSklbSnapshot(string sklbPath)
+    private unsafe SklbSkeletonSnapshot? GetSklbSnapshot(string sklbPath, bool allowIpcAndObjectTable = true)
     {
-        if (_sklbSnapshotCache.TryGetValue(sklbPath, out var cached))
+        if (allowIpcAndObjectTable)
+        {
+            lock (_runtimeLock)
+            {
+                if (_sklbSnapshotCache.TryGetValue(sklbPath, out var cached))
+                    return cached;
+            }
+        }
+        else if (_sklbSnapshotCache.TryGetValue(sklbPath, out var cached))
+        {
             return cached;
+        }
 
         var code = ExtractSklbFullCode(sklbPath) ?? string.Empty;
 
-        // First check if any live unconverted actor already has this exact skeleton handle loaded
-        try
+        if (allowIpcAndObjectTable)
         {
-            foreach (var obj in _objectTable)
+            // First check if any live unconverted actor already has this exact skeleton handle loaded
+            try
             {
-                if (obj is null || obj.Address == nint.Zero)
-                    continue;
-                var chara = (Character*)obj.Address;
-                var drawObj = chara->GameObject.DrawObject;
-                if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
-                    continue;
-                var cb = (CharacterBase*)drawObj;
-                if (cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null)
-                    continue;
-                for (var p = 0; p < cb->Skeleton->PartialSkeletonCount; p++)
+                foreach (var obj in _objectTable)
                 {
-                    var sh = cb->Skeleton->PartialSkeletons[p].SkeletonResourceHandle;
-                    if (sh == null || sh->HavokSkeleton == null || sh->HavokSkeleton->Bones.Length == 0)
+                    if (obj is null || obj.Address == nint.Zero)
                         continue;
-                    var loadedName = sh->FileName.ToString().Replace('\\', '/');
-                    if (string.Equals(loadedName, sklbPath, StringComparison.OrdinalIgnoreCase))
+                    var chara = (Character*)obj.Address;
+                    var drawObj = chara->GameObject.DrawObject;
+                    if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+                        continue;
+                    var cb = (CharacterBase*)drawObj;
+                    if (cb->Skeleton == null || cb->Skeleton->PartialSkeletons == null)
+                        continue;
+                    for (var p = 0; p < cb->Skeleton->PartialSkeletonCount; p++)
                     {
-                        var liveSnap = BuildSnapshotFromHkaSkeleton(sh->HavokSkeleton, code);
-                        CacheSklbSnapshot(sklbPath, liveSnap);
-                        return liveSnap;
+                        var sh = cb->Skeleton->PartialSkeletons[p].SkeletonResourceHandle;
+                        if (sh == null || sh->HavokSkeleton == null || sh->HavokSkeleton->Bones.Length == 0)
+                            continue;
+                        var loadedName = sh->FileName.ToString().Replace('\\', '/');
+                        if (string.Equals(loadedName, sklbPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var liveSnap = BuildSnapshotFromHkaSkeleton(sh->HavokSkeleton, code);
+                            CacheSklbSnapshot(sklbPath, liveSnap, takeLock: true);
+                            return liveSnap;
+                        }
                     }
                 }
             }
-        }
-        catch
-        {
-            // Fall through to ResourceHandle lookup
+            catch
+            {
+                // Fall through to ResourceHandle lookup
+            }
         }
 
         // Read native SKLB directly when Penumbra redirects this SKLB to a different race/code (e.g. BoneForge's own dXXXX -> cXXXX swap)
         SklbSkeletonSnapshot? result = null;
         try
         {
-            var resolved = _ipc.ResolvePenumbraPath(sklbPath);
+            var resolved = allowIpcAndObjectTable ? _ipc.ResolvePenumbraPath(sklbPath) : string.Empty;
             var resolvedCode = ExtractSklbFullCode(resolved);
             var isCrossRaceSwap = !string.IsNullOrEmpty(resolved) &&
                                   !string.Equals(resolved, sklbPath, StringComparison.OrdinalIgnoreCase) &&
@@ -3862,7 +4307,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                                   !string.IsNullOrEmpty(resolvedCode) &&
                                   !string.Equals(resolvedCode, code, StringComparison.OrdinalIgnoreCase);
 
-            if (!isCrossRaceSwap && !string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            if (allowIpcAndObjectTable && !isCrossRaceSwap && !string.IsNullOrEmpty(resolved) && File.Exists(resolved))
             {
                 var parsedMod = HavokBinaryReader.ParseSklb(File.ReadAllBytes(resolved));
                 if (parsedMod is not null && parsedMod.BoneNames.Length > 0)
@@ -3880,7 +4325,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 }
             }
 
-            if (result is null && !isCrossRaceSwap && _dataManager.FileExists(sklbPath))
+            if (allowIpcAndObjectTable && result is null && !isCrossRaceSwap && _dataManager.FileExists(sklbPath))
             {
                 var handle = SkeletonResourceHandle.GetSync(sklbPath, nint.Zero, nint.Zero, 0);
                 if (handle != null)
@@ -3907,7 +4352,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
 
         if (result is not null)
-            CacheSklbSnapshot(sklbPath, result);
+            CacheSklbSnapshot(sklbPath, result, takeLock: allowIpcAndObjectTable);
 
         return result;
     }
@@ -3989,11 +4434,23 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         };
     }
 
-    private void CacheSklbSnapshot(string sklbPath, SklbSkeletonSnapshot snap)
+    private void CacheSklbSnapshot(string sklbPath, SklbSkeletonSnapshot snap, bool takeLock = true)
     {
-        if (_sklbSnapshotCache.Count > 256)
-            _sklbSnapshotCache.Clear();
-        _sklbSnapshotCache[sklbPath] = snap;
+        if (takeLock)
+        {
+            lock (_runtimeLock)
+            {
+                if (_sklbSnapshotCache.Count > 256)
+                    _sklbSnapshotCache.Clear();
+                _sklbSnapshotCache[sklbPath] = snap;
+            }
+        }
+        else
+        {
+            if (_sklbSnapshotCache.Count > 256)
+                _sklbSnapshotCache.Clear();
+            _sklbSnapshotCache[sklbPath] = snap;
+        }
     }
 
     private static unsafe SklbSkeletonSnapshot BuildSnapshotFromHkaSkeleton(hkaSkeleton* skel, string code)
@@ -4078,25 +4535,163 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
         if (_remappedBindings.Remove((nint)binding, out var entry))
         {
-            var count = Math.Min(entry.OriginalIndices.Length, binding->TransformTrackToBoneIndices.Length);
-            for (var i = 0; i < count; i++)
-                binding->TransformTrackToBoneIndices[i] = entry.OriginalIndices[i];
+            if (entry.AnimationPtr == (nint)binding->Animation.ptr &&
+                entry.OriginalIndices.Length == binding->TransformTrackToBoneIndices.Length)
+            {
+                for (var i = 0; i < entry.OriginalIndices.Length; i++)
+                    binding->TransformTrackToBoneIndices[i] = entry.OriginalIndices[i];
+            }
         }
     }
 
-    private unsafe void RestoreAllRemappedBindings()
+    private static unsafe void CollectCharacterBaseBindings(CharacterBase* cb, HashSet<nint> outBindings)
     {
+        if (cb == null)
+            return;
+
+        var containers = cb->SkeletonAnimationContainers;
+        for (var i = 0; i < containers.Length; i++)
+        {
+            var layers = containers[i].LayerAnimationContainers;
+            for (var l = 0; l < layers.Length; l++)
+            {
+                var packVectors = layers[l].AllAnimationPackVectors;
+                for (var v = 0; v < packVectors.Length; v++)
+                {
+                    foreach (var p in packVectors[v])
+                    {
+                        var pap = p.Value;
+                        if (pap == null ||
+                            !pap->FileName.ToString().EndsWith(".pap", StringComparison.OrdinalIgnoreCase) ||
+                            pap->HavokAnimationContainer == null)
+                        {
+                            continue;
+                        }
+                        var bindings = pap->HavokAnimationContainer->Bindings;
+                        for (var b = 0; b < bindings.Length; b++)
+                        {
+                            if (bindings[b].ptr != null)
+                                outBindings.Add((nint)bindings[b].ptr);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cb->Skeleton != null && cb->Skeleton->PartialSkeletons != null)
+        {
+            for (var p = 0; p < cb->Skeleton->PartialSkeletonCount; p++)
+            {
+                var partial = &cb->Skeleton->PartialSkeletons[p];
+                foreach (var acPtr in partial->AnimationControllersFixed)
+                {
+                    var ac = acPtr.Value;
+                    if (ac != null && ac->HavokAnimationControl != null && ac->HavokAnimationControl->Binding.ptr != null)
+                        outBindings.Add((nint)ac->HavokAnimationControl->Binding.ptr);
+                }
+                foreach (var acPtr in partial->AnimationControllersEasingOutFixed)
+                {
+                    var ac = acPtr.Value;
+                    if (ac != null && ac->HavokAnimationControl != null && ac->HavokAnimationControl->Binding.ptr != null)
+                        outBindings.Add((nint)ac->HavokAnimationControl->Binding.ptr);
+                }
+                for (var a = 0; a < partial->HavokAnimatedSkeletons.Length; a++)
+                {
+                    var animSkel = partial->GetHavokAnimatedSkeleton(a);
+                    if (animSkel == null)
+                        continue;
+                    for (var c = 0; c < animSkel->AnimationControls.Length; c++)
+                    {
+                        var ctrl = animSkel->AnimationControls[c].Value;
+                        if (ctrl != null && ctrl->Binding.ptr != null)
+                            outBindings.Add((nint)ctrl->Binding.ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    private unsafe void CollectLiveAnimationBindingsLocked(HashSet<nint> liveBindings, nint excludeDrawObj = 0)
+    {
+        void ScanCsObj(CSGameObject* csObj)
+        {
+            if (csObj == null)
+                return;
+            var drawObj = csObj->DrawObject;
+            var drawPtr = (nint)drawObj;
+            if (drawObj == null || drawPtr == excludeDrawObj || _dyingDrawObjs.Contains(drawPtr))
+                return;
+            if (drawObj->GetObjectType() == ObjectType.CharacterBase)
+                CollectCharacterBaseBindings((CharacterBase*)drawObj, liveBindings);
+        }
+
+        var gom = CSGameObjectManager.Instance();
+        if (gom != null)
+        {
+            var sorted = gom->Objects.IndexSorted;
+            for (var i = 0; i < sorted.Length; i++)
+                ScanCsObj(sorted[i].Value);
+        }
+
+        var com = CSClientObjectManager.Instance();
+        if (com != null)
+        {
+            var bcs = com->BattleCharas;
+            for (var i = 0; i < bcs.Length; i++)
+                ScanCsObj((CSGameObject*)bcs[i].BattleChara);
+        }
+    }
+
+    private unsafe void RestoreExclusiveBindingsOnCharacterBaseLocked(CharacterBase* cb)
+    {
+        if (cb == null || _remappedBindings.Count == 0)
+            return;
+
+        var cbBindings = new HashSet<nint>();
+        CollectCharacterBaseBindings(cb, cbBindings);
+        if (cbBindings.Count == 0)
+            return;
+
+        var otherConvertedBindings = new HashSet<nint>();
+        foreach (var otherCbPtr in _convertedActorsByDrawObj.Keys)
+        {
+            if (otherCbPtr == nint.Zero || otherCbPtr == (nint)cb || _dyingDrawObjs.Contains(otherCbPtr))
+                continue;
+            CollectCharacterBaseBindings((CharacterBase*)otherCbPtr, otherConvertedBindings);
+        }
+
+        foreach (var bindingPtr in cbBindings)
+        {
+            if (!otherConvertedBindings.Contains(bindingPtr) && _remappedBindings.ContainsKey(bindingPtr))
+                RestoreBindingIfRemapped((hkaAnimationBinding*)bindingPtr);
+        }
+    }
+
+    private unsafe void RestoreAllRemappedBindingsLocked(nint excludeDrawObj = 0)
+    {
+        if (_remappedBindings.Count == 0)
+            return;
+
+        var liveBindings = new HashSet<nint>();
+        CollectLiveAnimationBindingsLocked(liveBindings, excludeDrawObj);
+
         foreach (var (bindingPtr, entry) in _remappedBindings)
         {
+            if (!liveBindings.Contains(bindingPtr))
+                continue;
+
             try
             {
                 var binding = (hkaAnimationBinding*)bindingPtr;
                 if (binding == null)
                     continue;
 
-                var count = Math.Min(entry.OriginalIndices.Length, binding->TransformTrackToBoneIndices.Length);
-                for (var i = 0; i < count; i++)
-                    binding->TransformTrackToBoneIndices[i] = entry.OriginalIndices[i];
+                if (entry.AnimationPtr == (nint)binding->Animation.ptr &&
+                    entry.OriginalIndices.Length == binding->TransformTrackToBoneIndices.Length)
+                {
+                    for (var i = 0; i < entry.OriginalIndices.Length; i++)
+                        binding->TransformTrackToBoneIndices[i] = entry.OriginalIndices[i];
+                }
             }
             catch
             {
@@ -4115,6 +4710,10 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             _ipc.SyncRuntimeActorOnDesignApplied = null;
         if (ReferenceEquals(_ipc.RevertRuntimeActor?.Target, this))
             _ipc.RevertRuntimeActor = null;
+        if (ReferenceEquals(_ipc.GetRuntimeAfflictedActors?.Target, this))
+            _ipc.GetRuntimeAfflictedActors = null;
+        if (ReferenceEquals(_ipc.RestoreRuntimeBindings?.Target, this))
+            _ipc.RestoreRuntimeBindings = null;
 
         _resolvePapHook?.Dispose();
         _resolvePapHook = null;
@@ -4129,26 +4728,33 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _characterBaseDestroyHook?.Dispose();
         _characterBaseDestroyHook = null;
 
-        RestoreAllRemappedBindings();
-
         if (_hooksSubscribed)
         {
             _ipc.UnsubscribeCharacterBaseHooks(OnCreatingCharacterBase, OnCreatedCharacterBase);
             _hooksSubscribed = false;
         }
 
-        _pendingCreatedActors.Clear();
-        _convertedActorsByDrawObj.Clear();
-        _papRouteCache.Clear();
-        _tmbRouteCache.Clear();
-        _papClipsCache.Clear();
-        _sklbSnapshotCache.Clear();
-        _targetSnapshotCache.Clear();
-        _retargetNeededCache.Clear();
-        _papByBindingPtr.Clear();
-        _papPathToDrawObj.Clear();
-        _weightedBonesByMdlKey.Clear();
-        _weightedFaceBonesSigByDrawObj.Clear();
-        _weightedFaceFoldMapCache.Clear();
+        lock (_runtimeLock)
+        {
+            RestoreAllRemappedBindingsLocked();
+
+            _pendingCreatedActors.Clear();
+            _activeCreatingActors.Clear();
+            _convertedActorsByDrawObj.Clear();
+            _convertedActorCount = 0;
+            _dyingDrawObjs.Clear();
+            _lastAutoApplyAttemptByAddress.Clear();
+            _papRouteCache.Clear();
+            _tmbRouteCache.Clear();
+            _papClipsCache.Clear();
+            _sklbSnapshotCache.Clear();
+            _targetSnapshotCache.Clear();
+            _retargetNeededCache.Clear();
+            _papPathByBindingPtr.Clear();
+            _papPathToDrawObj.Clear();
+            _weightedBonesByMdlKey.Clear();
+            _weightedFaceBonesSigByDrawObj.Clear();
+            _weightedFaceFoldMapCache.Clear();
+        }
     }
 }

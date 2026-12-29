@@ -160,9 +160,7 @@ public sealed partial class MainWindow
                     ImGui.SameLine(0, 6f);
                     if (ImGui.SmallButton("Inspect Live##prof_insp_live"))
                     {
-                        _selectedCatalogId = null;
-                        _selectedGameNpc = null;
-                        _selectedLiveObjectId = liveObj.EntityId;
+                        SelectLiveActor(liveObj);
                         _statusMessage = $"Inspecting live DrawObject for {liveObj.Name.TextValue}.";
                     }
                 }

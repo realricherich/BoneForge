@@ -49,6 +49,8 @@ public sealed partial class MainWindow
             if (ImGui.Checkbox("Follow Target##mv_follow", ref _autoFollowGameTarget))
             {
                 _config.AutoFollowGameTarget = _autoFollowGameTarget;
+                if (_autoFollowGameTarget)
+                    _lastObservedTargetAddress = nint.Zero;
                 _pluginInterface.SavePluginConfig(_config);
             }
             DrawHelpTooltip("Follow Game Target", "Automatically switches the viewer to whichever character or NPC you target in-game or in GPose.");
@@ -57,9 +59,7 @@ public sealed partial class MainWindow
                 ImGui.SameLine(0, 8f);
                 if (ImGui.SmallButton("Inspect Live##mv_live"))
                 {
-                    _selectedCatalogId = null;
-                    _selectedGameNpc = null;
-                    _selectedLiveObjectId = liveObj.EntityId;
+                    SelectLiveActor(liveObj);
                     _statusMessage = $"Inspecting live DrawObject for {liveObj.Name.TextValue}.";
                 }
             }
@@ -72,9 +72,11 @@ public sealed partial class MainWindow
             var liveActors = new List<IGameObject>();
             if (_npcCategoryFilter is 0 or 1 && expCode == "ALL")
             {
-                var seenIds = new HashSet<uint>();
+                var seenAddrs = new HashSet<nint>();
                 foreach (var obj in _objectTable)
                 {
+                    if (obj is null || obj.Address == nint.Zero)
+                        continue;
                     if (obj is not ICharacter && obj.ObjectKind is not (ObjectKind.BattleNpc or ObjectKind.EventNpc or ObjectKind.Companion))
                         continue;
                     var n = obj.Name.TextValue;
@@ -82,7 +84,7 @@ public sealed partial class MainWindow
                         continue;
                     if (!string.IsNullOrEmpty(q) && !n.Contains(q, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    if (seenIds.Add(obj.EntityId))
+                    if (seenAddrs.Add(obj.Address))
                         liveActors.Add(obj);
                     if (liveActors.Count >= 32)
                         break;
@@ -162,12 +164,10 @@ public sealed partial class MainWindow
             {
                 foreach (var actor in liveActors)
                 {
-                    var isSel = !ctx.IsCatalogModel && ctx.LiveObject?.EntityId == actor.EntityId;
-                    if (ImGui.Selectable($"[LIVE] {actor.Name.TextValue} · #{actor.ObjectIndex}##sb_live_{actor.EntityId}", isSel))
+                    var isSel = !ctx.IsCatalogModel && ctx.LiveObject?.Address == actor.Address;
+                    if (ImGui.Selectable($"[LIVE] {actor.Name.TextValue} · #{actor.ObjectIndex}##sb_live_{actor.ObjectIndex}_{actor.Address}", isSel))
                     {
-                        _selectedCatalogId = null;
-                        _selectedGameNpc = null;
-                        _selectedLiveObjectId = actor.EntityId;
+                        SelectLiveActor(actor);
                         _statusMessage = $"Inspecting live DrawObject for {actor.Name.TextValue}.";
                     }
                 }
@@ -204,7 +204,7 @@ public sealed partial class MainWindow
                     {
                         _selectedGameNpc = gNpc;
                         _selectedCatalogId = null;
-                        _selectedLiveObjectId = null;
+                        ClearLiveActorSelection();
                         for (var h = 0; h < HumanBases.Length; h++)
                         {
                             if (gNpc.AssetCode.StartsWith(HumanBases[h].Code, StringComparison.OrdinalIgnoreCase))

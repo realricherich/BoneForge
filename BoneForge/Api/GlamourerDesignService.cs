@@ -726,7 +726,8 @@ public sealed partial class PenumbraGlamourerIpc
         int objectIndex,
         string actorName,
         GlamourerNpcProfile profile,
-        bool forceRedraw = false)
+        bool forceRedraw = false,
+        bool registerAsManualOverride = true)
     {
         var effectiveDatapathSwaps = profile.TranslateNativeMotionsToHuman
             ? null
@@ -741,7 +742,7 @@ public sealed partial class PenumbraGlamourerIpc
             var cleared = ClearPenumbraTempModForActor(objectIndex, actorName);
             if (cleared)
             {
-                try { _penumbraRedrawObject.InvokeAction(objectIndex, 0); } catch { /* ignore */ }
+                TriggerSafeObjectRedraw(objectIndex);
                 return (true, $"Cleared datapath swaps and redrew '{actorName}'.");
             }
             return (false, "Enable Apply Equipment, Apply Customization, or add Datapath Swaps on the profile.");
@@ -764,8 +765,15 @@ public sealed partial class PenumbraGlamourerIpc
             return (false, "Failed to compile Glamourer design override.");
 
         var state = InspectLiveActorState(objectIndex);
+        ActorSlotIdentity slotIdentity = default;
         if (state.ActorAddress != nint.Zero)
+        {
+            unsafe
+            {
+                slotIdentity = ExtractSlotIdentity((Character*)state.ActorAddress);
+            }
             _suppressedActorAddresses.Remove(state.ActorAddress);
+        }
 
         var designBaseCode = ResolveHumanBaseCodeFromCustomize(compiled.CustomizeBytes);
 
@@ -778,9 +786,9 @@ public sealed partial class PenumbraGlamourerIpc
             {
                 if (state.ActorAddress != nint.Zero)
                 {
-                    _manualOverridesByAddress[state.ActorAddress] = (profile.Clone(), compiled);
+                    if (registerAsManualOverride)
+                        _manualOverridesByAddress[state.ActorAddress] = (profile.Clone(), compiled, slotIdentity);
                     _appliedGlamourerByAddress.Remove(state.ActorAddress);
-                    _lastRedrawTickByAddress[state.ActorAddress] = Environment.TickCount64;
                 }
 
                 var (collId, _) = ResolveEffectiveCollection(objectIndex, state.DrawObjPtr);
@@ -853,11 +861,16 @@ public sealed partial class PenumbraGlamourerIpc
 
         if (!IsGlamourerAvailable || !_config.EnableGlamourerIntegration)
         {
-            if ((forceRedraw || swapsChanged || modsChanged) && IsPenumbraAvailable)
+            var needPenumbraRedraw = (forceRedraw || swapsChanged || modsChanged) && IsPenumbraAvailable;
+            if (needPenumbraRedraw)
             {
                 if (state.ActorAddress != nint.Zero)
-                    _lastRedrawTickByAddress[state.ActorAddress] = Environment.TickCount64;
+                    _appliedGlamourerByAddress.Remove(state.ActorAddress);
                 TriggerSafeObjectRedraw(objectIndex, state.ActorAddress);
+            }
+            else if (anyApplied && state.ActorAddress != nint.Zero && state.DrawObjPtr != nint.Zero)
+            {
+                _appliedGlamourerByAddress[state.ActorAddress] = (state.DrawObjPtr, compiled.Signature, slotIdentity);
             }
 
             if (!_config.EnableGlamourerIntegration)
@@ -874,8 +887,8 @@ public sealed partial class PenumbraGlamourerIpc
 
         try
         {
-            if (state.ActorAddress != nint.Zero)
-                _manualOverridesByAddress[state.ActorAddress] = (profile.Clone(), compiled);
+            if (state.ActorAddress != nint.Zero && registerAsManualOverride)
+                _manualOverridesByAddress[state.ActorAddress] = (profile.Clone(), compiled, slotIdentity);
 
             var payload = BuildSafeDesignPayload(designObj, profile);
             ulong flags = 1ul;
@@ -891,7 +904,6 @@ public sealed partial class PenumbraGlamourerIpc
                     return (false, $"Glamourer ApplyState returned code {ec} and Penumbra IPC is unavailable for '{actorName}'.");
             }
 
-            var isCutsceneActor = objectIndex >= 200;
             var runtimeNeedsRedraw = state.DrawObjPtr != nint.Zero &&
                                      (SyncRuntimeActorOnDesignApplied?.Invoke(
                                          state.DrawObjPtr,
@@ -899,18 +911,14 @@ public sealed partial class PenumbraGlamourerIpc
                                          profile,
                                          state.EffectiveModelCharaId) ?? false);
 
-            var shouldRedraw = glamourerRejected || forceRedraw || swapsChanged || modsChanged || runtimeNeedsRedraw || !profile.CutsceneSafeMode || (hasDatapathOrFileSwaps && !isCutsceneActor);
+            var shouldRedraw = glamourerRejected || forceRedraw || swapsChanged || modsChanged || runtimeNeedsRedraw;
             if (shouldRedraw && IsPenumbraAvailable)
             {
                 if (state.ActorAddress != nint.Zero)
-                {
                     _appliedGlamourerByAddress.Remove(state.ActorAddress);
-                    _lastRedrawTickByAddress[state.ActorAddress] = Environment.TickCount64;
-                }
                 TriggerSafeObjectRedraw(objectIndex, state.ActorAddress);
             }
-
-            if (state.ActorAddress != nint.Zero)
+            else if (state.ActorAddress != nint.Zero)
             {
                 var currentDrawPtr = state.DrawObjPtr;
                 unsafe
@@ -920,8 +928,8 @@ public sealed partial class PenumbraGlamourerIpc
                         currentDrawPtr = (nint)csObj->DrawObject;
                 }
 
-                if (!_appliedGlamourerByAddress.ContainsKey(state.ActorAddress) && currentDrawPtr != nint.Zero)
-                    _appliedGlamourerByAddress[state.ActorAddress] = (currentDrawPtr, compiled.Signature);
+                if (currentDrawPtr != nint.Zero)
+                    _appliedGlamourerByAddress[state.ActorAddress] = (currentDrawPtr, compiled.Signature, slotIdentity);
             }
 
             return (true, glamourerRejected
@@ -943,7 +951,12 @@ public sealed partial class PenumbraGlamourerIpc
 
         if (state.ActorAddress != nint.Zero)
         {
-            _suppressedActorAddresses.Add(state.ActorAddress);
+            ActorSlotIdentity slotIdentity;
+            unsafe
+            {
+                slotIdentity = ExtractSlotIdentity((Character*)state.ActorAddress);
+            }
+            _suppressedActorAddresses[state.ActorAddress] = slotIdentity;
             _manualOverridesByAddress.Remove(state.ActorAddress);
             _appliedGlamourerByAddress.Remove(state.ActorAddress);
         }
@@ -1337,8 +1350,9 @@ public sealed partial class PenumbraGlamourerIpc
                     {
                         foreach (var addr in _manualOverridesByAddress.Keys.ToList())
                         {
-                            if (string.Equals(_manualOverridesByAddress[addr].Profile.Id, profile.Id, StringComparison.OrdinalIgnoreCase))
-                                _manualOverridesByAddress[addr] = (profile.Clone(), recompiled);
+                            var cur = _manualOverridesByAddress[addr];
+                            if (string.Equals(cur.Profile.Id, profile.Id, StringComparison.OrdinalIgnoreCase))
+                                _manualOverridesByAddress[addr] = (profile.Clone(), recompiled, cur.Identity);
                         }
                     }
 

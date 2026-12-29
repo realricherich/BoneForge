@@ -72,6 +72,8 @@ public sealed partial class MainWindow
                 {
                     _config.AutoFollowGameTarget = followTarget;
                     _autoFollowGameTarget = followTarget;
+                    if (followTarget)
+                        _lastObservedTargetAddress = nint.Zero;
                     changed = true;
                 }
 
@@ -382,19 +384,19 @@ public sealed partial class MainWindow
                 }
 
                 var cplusFallback = _config.CustomizePlusInjectUntargetableFallback;
-                if (ImGui.Checkbox("Direct Havok Fallback for Others, Mounts & Fashion##set_cplus_fb", ref cplusFallback))
+                if (ImGui.Checkbox("Apply Groups to Others, Minions, Mounts & Fashion##set_cplus_fb", ref cplusFallback))
                 {
                     _config.CustomizePlusInjectUntargetableFallback = cplusFallback;
                     if (!cplusFallback)
                     {
                         var unloaded = _customizePlusRuntime.RevertDirectFallbackActors();
                         if (unloaded > 0)
-                            _statusMessage = $"Disabled direct Havok fallback and unloaded {unloaded} afflicted model(s) to default.";
+                            _statusMessage = $"Disabled Customize+ entity groups and unloaded {unloaded} afflicted model(s) to default.";
                     }
                     _customizePlusRuntime.InvalidateAssignments();
                     changed = true;
                 }
-                DrawHelpTooltip("Direct Havok Fallback", "Applies Customize+ bone transforms (including rig fixes, constraints, and child scaling) via FinishAnimation Havok hooks whenever Customize+ rejects Others, untargetable actors, mounts, minions, or fashion accessories.");
+                DrawHelpTooltip("Others, Minions, Mounts & Fashion", "Applies saved Customize+ templates directly onto non-character entities (Others, Minions, Mounts, and Fashion Accessories) during rendering.");
 
                 var cplusPreserveOrigGender = _config.CustomizePlusPreserveOriginalGender;
                 if (ImGui.Checkbox("Preserve Original Pre-Glamourer Gender##set_cplus_orig_gender", ref cplusPreserveOrigGender))

@@ -11,7 +11,7 @@ public sealed partial class MainWindow
     private void DrawCustomizePlusAssignmentsTab(IGameObject? liveObj)
     {
         var profiles = _cplusIpc.GetSavedProfiles();
-        var (ipcCount, directCount, _) = _customizePlusRuntime.GetActiveInjectionCounts();
+        var (directCount, _) = _customizePlusRuntime.GetActiveInjectionCounts();
 
         // Status & Runtime Action Toolbar (settings/options live cleanly in the Settings tab)
         var cplusColor = _cplusIpc.IsAvailable
@@ -19,8 +19,8 @@ public sealed partial class MainWindow
             : new Vector4(0.95f, 0.62f, 0.34f, 1f);
         ImGui.TextColored(cplusColor,
             _cplusIpc.IsAvailable
-                ? $"Customize+ {_cplusIpc.ApiVersionText} · Active: {ipcCount} IPC / {directCount} Direct Havok"
-                : $"Customize+ {_cplusIpc.ApiVersionText} · Direct Havok Fallback: {directCount}");
+                ? $"Customize+ {_cplusIpc.ApiVersionText} · Active: {directCount} Direct"
+                : $"Customize+ {_cplusIpc.ApiVersionText} · Direct Mode: {directCount}");
 
         if (!_config.EnableCustomizePlusIntegration || !_config.EnableCustomizePlusGroupInjection)
         {
@@ -78,19 +78,16 @@ public sealed partial class MainWindow
         // Live target resolution preview bar (using original pre-Glamourer gender/race when enabled & respecting Customize+'s own active profiles)
         if (liveObj is not null)
         {
-            IGameObject? cutsceneParent = null;
-            if (liveObj.ObjectIndex >= 200)
-            {
-                var pIdx = _penumbraGlamourerIpc.GetCutsceneParentIndex(liveObj.ObjectIndex);
-                if (pIdx >= 0 && pIdx < _objectTable.Length && pIdx != liveObj.ObjectIndex)
-                    cutsceneParent = _objectTable[pIdx];
-            }
+            var cutsceneParent = liveObj.ObjectIndex >= 200
+                ? _customizePlusRuntime.ResolveCutsceneParentObjectForUi(liveObj)
+                : null;
 
             var classified = RaceGenderCatalog.ClassifyLiveActor(
                 liveObj,
                 _dataManager,
                 preferOriginalAppearance: _config.CustomizePlusPreserveOriginalGender,
-                cutsceneParentObj: cutsceneParent);
+                cutsceneParentObj: cutsceneParent,
+                localPlayerObj: _objectTable.LocalPlayer);
             var yieldedNativeName = _customizePlusRuntime.GetYieldedCustomizePlusProfileName(liveObj, classified);
             var targetLabel = incognito && classified.IsPlayerCharacter ? "Incognito" : classified.Name;
 

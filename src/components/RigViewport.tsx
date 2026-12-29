@@ -353,8 +353,34 @@ export function RigViewport({
   );
 
   const activeSourceMdls = useMemo(() => {
+    const ensureUniqueSubmeshIds = (mdls: typeof catalogPack.mdls) => {
+      const seenIds = new Set<string>();
+      let changed = false;
+      const normalized = mdls.map((mdl) => {
+        let mdlChanged = false;
+        const nextSubs = mdl.submeshes.map((sub) => {
+          if (!seenIds.has(sub.id)) {
+            seenIds.add(sub.id);
+            return sub;
+          }
+          mdlChanged = true;
+          changed = true;
+          let suffix = 2;
+          let candidate = `${sub.id}~${suffix}`;
+          while (seenIds.has(candidate)) {
+            suffix += 1;
+            candidate = `${sub.id}~${suffix}`;
+          }
+          seenIds.add(candidate);
+          return {...sub, id: candidate};
+        });
+        return mdlChanged ? {...mdl, submeshes: nextSubs} : mdl;
+      });
+      return changed ? normalized : mdls;
+    };
+
     const rawImported = customMdls.length > 0 ? customMdls : decodedExternalBundle.mdls;
-    if (rawImported.length === 0) return catalogPack.mdls;
+    if (rawImported.length === 0) return ensureUniqueSubmeshIds(catalogPack.mdls);
 
     const retargeted = retargetImportedMdlsToBase(catalogPack.mdls, rawImported);
     const importedSlots = new Set(retargeted.flatMap((m) => m.submeshes.map((s) => s.clothSlot)));
@@ -367,7 +393,7 @@ export function RigViewport({
       }))
       .filter((mdl) => mdl.submeshes.length > 0);
 
-    return [...preservedBaseMdls, ...retargeted];
+    return ensureUniqueSubmeshIds([...preservedBaseMdls, ...retargeted]);
   }, [customMdls, decodedExternalBundle.mdls, catalogPack.mdls]);
 
   const activeMtrlHints = useMemo(() => {
@@ -542,7 +568,7 @@ export function RigViewport({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.setSize(width, height);
+    renderer.setSize(width, height, false);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.display = 'block';
@@ -807,13 +833,24 @@ export function RigViewport({
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
+    let resizeRafId = 0;
+    let lastResizeW = width;
+    let lastResizeH = height;
     const ro = new ResizeObserver(() => {
-      const w = Math.max(container.clientWidth, 200);
-      const h = Math.max(container.clientHeight, 260);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-      requestRender();
+      if (disposed) return;
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        if (disposed) return;
+        const w = Math.max(Math.round(container.clientWidth), 200);
+        const h = Math.max(Math.round(container.clientHeight), 260);
+        if (w === lastResizeW && h === lastResizeH) return;
+        lastResizeW = w;
+        lastResizeH = h;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+        requestRender();
+      });
     });
     ro.observe(container);
 
@@ -839,6 +876,7 @@ export function RigViewport({
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
+      cancelAnimationFrame(resizeRafId);
       clearTimeout(frameId);
       ro.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);

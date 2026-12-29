@@ -37,12 +37,14 @@ public sealed partial class MainWindow : Window, IDisposable
     private string _statusMessage = string.Empty;
     private bool _overwriteOnImport = true;
     private bool _autoFollowGameTarget = true;
-    private uint _lastObservedTargetId = 0;
+    private nint _lastObservedTargetAddress = nint.Zero;
     private int _selectedHumanBaseIndex = 0;
 
     // Direct Catalog / Live / ENpc Model Inspection state
     private string? _selectedCatalogId = "titania";
-    private uint? _selectedLiveObjectId = null;
+    private nint _selectedLiveObjectAddress = nint.Zero;
+    private ushort _selectedLiveObjectIndex = 0;
+    private bool _liveSelectionFromAutoFollow = false;
     private GameModelAssetLoader.GameNpcMatch? _selectedGameNpc;
     private string _lastGameNpcQuery = string.Empty;
     private List<GameModelAssetLoader.GameNpcMatch> _cachedGameNpcMatches = [];
@@ -274,7 +276,7 @@ public sealed partial class MainWindow : Window, IDisposable
             var first = _demihumanDatabase[0];
             _selectedCatalogId = first.Id;
             _selectedGameNpc = null;
-            _selectedLiveObjectId = null;
+            ClearLiveActorSelection();
             _selectedBoneName = first.HumanConversionRules.FirstOrDefault()?.BoneName
                 ?? first.UniqueNativeBones.FirstOrDefault();
         }
@@ -298,17 +300,28 @@ public sealed partial class MainWindow : Window, IDisposable
             _statusMessage = "Synced updated design(s) live to NPC profiles.";
         }
 
-        var explicitTarget = _targetManager.Target ?? _targetManager.GPoseTarget;
-        if (_autoFollowGameTarget && explicitTarget is not null && explicitTarget.EntityId != _lastObservedTargetId)
+        var explicitTarget = _targetManager.GPoseTarget ?? _targetManager.Target;
+        var explicitTargetAddr = explicitTarget?.Address ?? nint.Zero;
+        if (_autoFollowGameTarget)
         {
-            _lastObservedTargetId = explicitTarget.EntityId;
-            _selectedCatalogId = null;
-            _selectedGameNpc = null;
-            _selectedLiveObjectId = explicitTarget.EntityId;
+            if (explicitTarget is not null)
+            {
+                if (explicitTargetAddr != _lastObservedTargetAddress)
+                {
+                    _lastObservedTargetAddress = explicitTargetAddr;
+                    SelectLiveActor(explicitTarget, fromAutoFollow: true);
+                }
+            }
+            else
+            {
+                _lastObservedTargetAddress = nint.Zero;
+                if (_liveSelectionFromAutoFollow)
+                    ClearLiveActorSelection();
+            }
         }
-        else if (explicitTarget is null)
+        else
         {
-            _lastObservedTargetId = 0;
+            _lastObservedTargetAddress = nint.Zero;
         }
 
         var liveObj = ResolveLiveTarget();
@@ -402,18 +415,50 @@ public sealed partial class MainWindow : Window, IDisposable
         }
     }
 
+    private void SelectLiveActor(IGameObject actor, bool fromAutoFollow = false)
+    {
+        _selectedCatalogId = null;
+        _selectedGameNpc = null;
+        _selectedLiveObjectAddress = actor.Address;
+        _selectedLiveObjectIndex = (ushort)actor.ObjectIndex;
+        _liveSelectionFromAutoFollow = fromAutoFollow;
+    }
+
+    private void ClearLiveActorSelection()
+    {
+        _selectedLiveObjectAddress = nint.Zero;
+        _selectedLiveObjectIndex = 0;
+        _liveSelectionFromAutoFollow = false;
+    }
+
     private IGameObject? ResolveLiveTarget()
     {
-        if (_selectedLiveObjectId is uint objId)
+        var explicitTarget = _targetManager.GPoseTarget ?? _targetManager.Target;
+        if (_selectedLiveObjectAddress != nint.Zero)
         {
+            if (explicitTarget is not null && explicitTarget.Address == _selectedLiveObjectAddress)
+                return explicitTarget;
+
+            if (_selectedLiveObjectIndex < _objectTable.Length)
+            {
+                var byIdx = _objectTable[_selectedLiveObjectIndex];
+                if (byIdx is not null && byIdx.Address == _selectedLiveObjectAddress)
+                    return byIdx;
+            }
+
             foreach (var obj in _objectTable)
             {
-                if (obj.EntityId == objId)
+                if (obj is not null && obj.Address == _selectedLiveObjectAddress)
+                {
+                    _selectedLiveObjectIndex = (ushort)obj.ObjectIndex;
                     return obj;
+                }
             }
+
+            ClearLiveActorSelection();
         }
 
-        return _targetManager.Target ?? _targetManager.GPoseTarget;
+        return explicitTarget;
     }
 
     private IGameObject? ResolveEffectiveNpcTarget(InspectionContext ctx, IGameObject? liveObj)
@@ -459,7 +504,7 @@ public sealed partial class MainWindow : Window, IDisposable
             return liveMc > 0 && modelIds.Contains(liveMc);
         }
 
-        var directTarget = _targetManager.Target ?? _targetManager.GPoseTarget;
+        var directTarget = _targetManager.GPoseTarget ?? _targetManager.Target;
         if (directTarget is not null && MatchesCatalogActor(directTarget, allowPlayer: false))
             return directTarget;
 
@@ -611,7 +656,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (liveObj is not null)
         {
             var rules = _boneInjector.GetRulesForObject(liveObj);
-            var liveKey = $"live_{liveObj.EntityId}";
+            var liveKey = $"live_{liveObj.ObjectIndex}_{liveObj.Address}";
             var now = Environment.TickCount64;
             ActorSkeletonSnapshot? snap;
             if (_cachedSnapshot is not null &&
@@ -632,7 +677,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
             return new InspectionContext(
                 false,
-                liveObj.EntityId.ToString(),
+                $"{liveObj.EntityId}_{liveObj.ObjectIndex}",
                 liveObj.Name.TextValue,
                 $"Model {snap?.ModelId ?? 0}",
                 snap?.ModelId ?? 0,
@@ -672,7 +717,7 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         _selectedCatalogId = id;
         _selectedGameNpc = null;
-        _selectedLiveObjectId = null;
+        ClearLiveActorSelection();
         _modelViewer.BodyModPreset = _activeBodyModStatuses.GetValueOrDefault(id)?.Preset ?? BodyModProportionPreset.Native;
 
         var boss = BodyModPacks.BossPresets.FirstOrDefault(b =>
