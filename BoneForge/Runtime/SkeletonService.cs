@@ -59,6 +59,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     private readonly object _poseWriteLock = new();
     private readonly Dictionary<nint, LastWrittenDrawScaleState> _lastWrittenDrawObjScales = [];
     private readonly Dictionary<nint, LastWrittenDrawPositionState> _lastWrittenDrawObjPositions = [];
+    private readonly Dictionary<nint, Vector3> _preYieldEditorBaseScales = [];
     private readonly HashSet<nint> _scaledCharaBasesThisFrame = [];
     private readonly List<PendingPoseRestore> _pendingPoseRestores = [];
     private readonly List<PendingPositionRestore> _pendingPositionRestores = [];
@@ -569,6 +570,48 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         }
     }
 
+    public void RecordBaseScaleForEditorYield(CharacterBase* charaBase)
+    {
+        if (charaBase is null)
+            return;
+
+        lock (_poseWriteLock)
+        {
+            var cbPtr = (nint)charaBase;
+            if (_lastWrittenDrawObjScales.TryGetValue(cbPtr, out var prev))
+            {
+                _preYieldEditorBaseScales[cbPtr] = prev.BaseScale;
+                return;
+            }
+
+            if (!_preYieldEditorBaseScales.ContainsKey(cbPtr))
+            {
+                _preYieldEditorBaseScales[cbPtr] = new Vector3(
+                    SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.X),
+                    SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.Y),
+                    SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.Z));
+            }
+        }
+    }
+
+    public void RestoreBaseScaleAfterEditorExit(CharacterBase* charaBase)
+    {
+        if (charaBase is null)
+            return;
+
+        lock (_poseWriteLock)
+        {
+            var cbPtr = (nint)charaBase;
+            _lastWrittenDrawObjScales.Remove(cbPtr);
+            if (_preYieldEditorBaseScales.Remove(cbPtr, out var baseScale))
+            {
+                charaBase->DrawObject.Object.Scale.X = baseScale.X;
+                charaBase->DrawObject.Object.Scale.Y = baseScale.Y;
+                charaBase->DrawObject.Object.Scale.Z = baseScale.Z;
+            }
+        }
+    }
+
     public bool ApplyCustomizePlusTransformsToCharacterBase(
         CharacterBase* charaBase,
         IReadOnlyDictionary<string, CustomizePlusBoneTransform> boneTransforms,
@@ -661,18 +704,19 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
                     if (IsModifiedScale(rootScale))
                     {
-                        var curDrawScale = new Vector3(
-                            charaBase->DrawObject.Object.Scale.X,
-                            charaBase->DrawObject.Object.Scale.Y,
-                            charaBase->DrawObject.Object.Scale.Z);
-                        if (!IsFinite(curDrawScale))
-                            curDrawScale = Vector3.One;
+                        var sanitizedCurScale = new Vector3(
+                            SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.X),
+                            SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.Y),
+                            SanitizeScaleComponent(charaBase->DrawObject.Object.Scale.Z));
 
-                        var baseDrawScale = _lastWrittenDrawObjScales.TryGetValue(cbPtr, out var prevDraw)
+                        // Preserve any Penumbra/game scaling (e.g. .cmp RSP height mods or actor scale) and layer n_root on top.
+                        // Refresh BaseScale automatically whenever external scaling changes DrawObject.Object.Scale.
+                        var baseDrawScale = _lastWrittenDrawObjScales.TryGetValue(cbPtr, out var prevDraw) &&
+                                            Vector3.DistanceSquared(sanitizedCurScale, prevDraw.WrittenScale) < 1e-5f
                             ? prevDraw.BaseScale
-                            : curDrawScale;
+                            : sanitizedCurScale;
 
-                        var targetDrawScale = rootScale;
+                        var targetDrawScale = ClampVector(baseDrawScale * rootScale);
 
                         _lastWrittenDrawObjScales[cbPtr] = new LastWrittenDrawScaleState
                         {
@@ -743,6 +787,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 for (var tIdx = 0; tIdx < _cpTopoOrder.Count; tIdx++)
                 {
                     var i = _cpTopoOrder[tIdx];
+
                     if ((p == 0 && i == 0) || !_cpHasEdit[i])
                         continue;
 
@@ -790,7 +835,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                     if (anyPropagation && (tr.PropagateTranslation || tr.PropagateRotation || tr.PropagateScale))
                     {
                         var sourcePos = new Vector3(trPtr->Translation.X, trPtr->Translation.Y, trPtr->Translation.Z);
-                        var afterRot = new Quaternion(trPtr->Rotation.X, trPtr->Rotation.Y, trPtr->Rotation.Z, trPtr->Rotation.W);
+                        var afterRot = SafeNormalize(new Quaternion(trPtr->Rotation.X, trPtr->Rotation.Y, trPtr->Rotation.Z, trPtr->Rotation.W));
                         var afterScale = new Vector3(trPtr->Scale.X, trPtr->Scale.Y, trPtr->Scale.Z);
 
                         var childScaleToUse = tr.ChildScalingIndependent
@@ -807,15 +852,16 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
                         if (propTrans || propRot || propScale)
                         {
-                            var deltaPos = sourcePos - initialPos;
+                            var safeInitRot = SafeNormalize(initialRot);
+                            var deltaPos = propTrans ? (sourcePos - initialPos) : Vector3.Zero;
                             var deltaRot = propRot
-                                ? afterRot * (initialRot.LengthSquared() > 1e-6f ? Quaternion.Inverse(initialRot) : Quaternion.Identity)
+                                ? SafeNormalize(afterRot * Quaternion.Inverse(safeInitRot))
                                 : Quaternion.Identity;
                             var deltaScale = propScale
                                 ? new Vector3(
-                                    initialScale.X != 0f ? childScaleToUse.X / initialScale.X : 1f,
-                                    initialScale.Y != 0f ? childScaleToUse.Y / initialScale.Y : 1f,
-                                    initialScale.Z != 0f ? childScaleToUse.Z / initialScale.Z : 1f)
+                                    MathF.Abs(initialScale.X) > 1e-6f ? childScaleToUse.X / initialScale.X : 1f,
+                                    MathF.Abs(initialScale.Y) > 1e-6f ? childScaleToUse.Y / initialScale.Y : 1f,
+                                    MathF.Abs(initialScale.Z) > 1e-6f ? childScaleToUse.Z / initialScale.Z : 1f)
                                 : Vector3.One;
 
                             PropagateSubtreeModelPose(
@@ -824,7 +870,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                                 pose,
                                 i,
                                 boneCount,
-                                sourcePos,
+                                initialPos,
                                 deltaPos,
                                 deltaRot,
                                 deltaScale,
@@ -965,6 +1011,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
             _pendingPositionRestores.RemoveAll(r => r.CharaBasePtr == cbPtr);
             _lastWrittenDrawObjScales.Remove(cbPtr);
             _lastWrittenDrawObjPositions.Remove(cbPtr);
+            _preYieldEditorBaseScales.Remove(cbPtr);
         }
     }
 
@@ -975,6 +1022,15 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         lock (_poseWriteLock)
         {
             _lastWrittenDrawObjPositions.Clear();
+            if (liveDrawObjs is null)
+            {
+                _preYieldEditorBaseScales.Clear();
+            }
+            else
+            {
+                foreach (var k in _preYieldEditorBaseScales.Keys.Where(k => !liveDrawObjs.Contains(k)).ToList())
+                    _preYieldEditorBaseScales.Remove(k);
+            }
         }
     }
 
@@ -1068,7 +1124,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
         hkaPose* pose,
         int rootBoneIdx,
         int boneCount,
-        Vector3 sourcePos,
+        Vector3 initialPos,
         Vector3 deltaPos,
         Quaternion deltaRot,
         Vector3 deltaScale,
@@ -1092,9 +1148,9 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 continue;
 
             SaveOriginalBoneIfNeeded(cbPtr, partialIdx, pose, c, recordForPostRenderRestore);
-
             var access = &pose->ModelPose.Data[c];
-            var offset = new Vector3(access->Translation.X, access->Translation.Y, access->Translation.Z) - sourcePos;
+
+            var offset = new Vector3(access->Translation.X, access->Translation.Y, access->Translation.Z) - initialPos;
             var matrix = GetHavokMatrix(access);
 
             if (propScale)
@@ -1109,9 +1165,14 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 offset = Vector3.Transform(offset, deltaRot);
             }
 
-            matrix.Translation = deltaPos + sourcePos + offset;
-            if (IsFinite(matrix.Translation))
+            matrix.Translation = initialPos + (propTrans ? deltaPos : Vector3.Zero) + offset;
+            if (IsFinite(matrix.Translation) &&
+                float.IsFinite(matrix.M11) &&
+                float.IsFinite(matrix.M22) &&
+                float.IsFinite(matrix.M33))
+            {
                 SetHavokMatrix(access, matrix);
+            }
 
             var grandChildren = _cpChildLists[c];
             for (var g = 0; g < grandChildren.Count; g++)
@@ -1208,6 +1269,9 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
 
         return new Vector3(ClampAngle(rotVec.X), ClampAngle(rotVec.Y), ClampAngle(rotVec.Z));
     }
+
+    private static float SanitizeScaleComponent(float v) =>
+        float.IsFinite(v) && MathF.Abs(v) > 1e-5f ? v : 1f;
 
     private static bool IsFinite(Vector3 v) =>
         float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
@@ -1313,7 +1377,7 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
                 DegreesToRadians(deltaRotDeg.Y * weight),
                 DegreesToRadians(deltaRotDeg.X * weight),
                 DegreesToRadians(deltaRotDeg.Z * weight));
-            var qCombined = Quaternion.Normalize(qOrig * qDelta);
+            var qCombined = SafeNormalize(qOrig * qDelta);
             local.Rotation = new hkQuaternionf
             {
                 X = qCombined.X,
@@ -1344,6 +1408,40 @@ public sealed unsafe class SkeletonService(IPluginLog log) : IDisposable
     }
 
     private static float DegreesToRadians(float deg) => deg * (MathF.PI / 180f);
+
+    public bool TryGetTrackedDrawScale(nint charaBasePtr, out Vector3 baseScale, out Vector3 writtenScale)
+    {
+        lock (_poseWriteLock)
+        {
+            if (charaBasePtr != nint.Zero && _lastWrittenDrawObjScales.TryGetValue(charaBasePtr, out var state))
+            {
+                baseScale = state.BaseScale;
+                writtenScale = state.WrittenScale;
+                return true;
+            }
+        }
+
+        baseScale = Vector3.One;
+        writtenScale = Vector3.One;
+        return false;
+    }
+
+    public bool TryGetTrackedDrawPosition(nint charaBasePtr, out Vector3 basePos, out Vector3 writtenPos)
+    {
+        lock (_poseWriteLock)
+        {
+            if (charaBasePtr != nint.Zero && _lastWrittenDrawObjPositions.TryGetValue(charaBasePtr, out var state))
+            {
+                basePos = state.BasePos;
+                writtenPos = state.WrittenPos;
+                return true;
+            }
+        }
+
+        basePos = Vector3.Zero;
+        writtenPos = Vector3.Zero;
+        return false;
+    }
 
     public void Dispose()
     {

@@ -43,6 +43,11 @@ public class Configuration : IPluginConfiguration
     public bool CustomizePlusIncognitoMode { get; set; } = false;
     public bool CustomizePlusPreserveOriginalGender { get; set; } = true;
 
+    // Miscellaneous Fixes Settings
+    public bool EnableCutsceneSpeakerFaceFocus { get; set; } = false;
+    public bool EnableCutsceneDynamicPanTime { get; set; } = false;
+    public float CutsceneSpeakerFaceFocusPanSeconds { get; set; } = 0.75f;
+
     public List<ActorBoneProfile> Profiles { get; set; } = [];
     public List<GlamourerNpcProfile> GlamourerProfiles { get; set; } = [];
     public List<CustomizePlusGroupAssignment> CustomizePlusGroupAssignments { get; set; } = [];

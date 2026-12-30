@@ -123,10 +123,13 @@ public sealed class CustomizePlusIpc : IDisposable
     private MemberAccessor _cpProfUniqueId;
     private MemberAccessor _cpProfName;
     private MemberAccessor _cpProfEnabled;
+    private MemberAccessor _cpProfType;
     private MemberAccessor _cpProfTemplates;
     private MemberAccessor _cpProfDisabledTemplates;
     private MemberAccessor _cpTplUniqueId;
     private MemberAccessor _cpTplBones;
+    private MemberAccessor _cpWrapTemplate;
+    private MemberAccessor _cpWrapEnabled;
     private MemberAccessor _cpBtTrans;
     private MemberAccessor _cpBtRot;
     private MemberAccessor _cpBtScale;
@@ -316,18 +319,18 @@ public sealed class CustomizePlusIpc : IDisposable
     public long GetProfileContentRevision(Guid uniqueId) =>
         uniqueId != Guid.Empty && _profileRevisionById.TryGetValue(uniqueId, out var rev) ? rev : 0L;
 
-    public bool SyncLiveUpdatesIfDue(IReadOnlyCollection<Guid> watchedProfileIds)
+    public bool SyncLiveUpdatesIfDue(IReadOnlyCollection<Guid> watchedProfileIds, bool force = false)
     {
         if (!_config.EnableCustomizePlusIntegration)
             return false;
 
         var now = Environment.TickCount64;
         var eventTriggered = _ipcEventPending || _diskChangedPending;
-        if (!_config.EnableCustomizePlusLiveSync && !eventTriggered)
+        if (!force && !_config.EnableCustomizePlusLiveSync && !eventTriggered)
             return false;
 
         var minIntervalMs = eventTriggered ? 200 : 1200;
-        if (now - _lastLiveSyncTick < minIntervalMs)
+        if (!force && now - _lastLiveSyncTick < minIntervalMs)
             return false;
 
         TryEnsureProfilesWatcher();
@@ -350,6 +353,8 @@ public sealed class CustomizePlusIpc : IDisposable
         }
 
         var anyChanged = false;
+
+        _ = GetOwnSettings(forceRefresh: force);
 
         var oldSig = _listSnapshotSignature;
         var refreshedList = GetSavedProfiles(forceRefresh: true, refreshAllMetadata: false);
@@ -1011,10 +1016,10 @@ public sealed class CustomizePlusIpc : IDisposable
         return Convert.ToHexString(bytes);
     }
 
-    public CustomizePlusOwnSettings GetOwnSettings()
+    public CustomizePlusOwnSettings GetOwnSettings(bool forceRefresh = false)
     {
         var now = Environment.TickCount64;
-        if (!_ipcEventPending && !_diskChangedPending && now - _lastOwnConfigCheckTick < 1000)
+        if (!forceRefresh && !_ipcEventPending && !_diskChangedPending && now - _lastOwnConfigCheckTick < 1000)
             return _ownSettings;
 
         _lastOwnConfigCheckTick = now;
@@ -1403,6 +1408,17 @@ public sealed class CustomizePlusIpc : IDisposable
                 if (ReadBoolMember(profObj, _cpProfEnabled, true) == false)
                     continue;
 
+                if (_cpProfType.IsValid)
+                {
+                    var pTypeVal = _cpProfType.GetValue(profObj);
+                    if (pTypeVal is not null &&
+                        (pTypeVal.ToString()?.Equals("Editor", StringComparison.OrdinalIgnoreCase) == true ||
+                         (pTypeVal is IConvertible && Convert.ToInt32(pTypeVal) == 2)))
+                    {
+                        continue;
+                    }
+                }
+
                 var pid = _cpProfUniqueId.GetValue(profObj) is Guid g ? g : Guid.Empty;
                 if (pid == Guid.Empty || isOwnedTempGuid(pid))
                     continue;
@@ -1603,10 +1619,20 @@ public sealed class CustomizePlusIpc : IDisposable
 
                 if (_cpProfTemplates.GetValue(profObj) is IEnumerable tplEnum)
                 {
-                    foreach (var tplObj in tplEnum)
+                    foreach (var rawEntry in tplEnum)
                     {
-                        if (tplObj is null)
+                        if (rawEntry is null)
                             continue;
+
+                        var tplObj = rawEntry;
+                        if (_cpWrapTemplate.IsValid)
+                        {
+                            if (_cpWrapEnabled.IsValid && ReadBoolMember(rawEntry, _cpWrapEnabled, true) == false)
+                                continue;
+                            var unwrapped = _cpWrapTemplate.GetValue(rawEntry);
+                            if (unwrapped is not null)
+                                tplObj = unwrapped;
+                        }
 
                         var tid = _cpTplUniqueId.GetValue(tplObj) is Guid tg ? tg : Guid.Empty;
                         if (tid != Guid.Empty && disabled.Contains(tid))
@@ -1762,11 +1788,19 @@ public sealed class CustomizePlusIpc : IDisposable
                         _cpProfUniqueId = ResolveMember(profType, AnyInst, "UniqueId");
                         _cpProfName = ResolveMember(profType, AnyInst, "Name");
                         _cpProfEnabled = ResolveMember(profType, AnyInst, "Enabled", "IsEnabled");
+                        _cpProfType = ResolveMember(profType, AnyInst, "ProfileType");
                         _cpProfTemplates = ResolveMember(profType, AnyInst, "Templates");
                         _cpProfDisabledTemplates = ResolveMember(profType, AnyInst, "DisabledTemplates");
                     }
 
                     var tplType = cplusAsm.GetType("CustomizePlus.Templates.Data.Template", throwOnError: false);
+                    var wrapType = GetMemberType(_cpProfTemplates)?.GetGenericArguments().FirstOrDefault();
+                    if (wrapType is not null && tplType is not null && wrapType != tplType && !tplType.IsAssignableFrom(wrapType))
+                    {
+                        _cpWrapTemplate = ResolveMember(wrapType, AnyInst, "Template");
+                        _cpWrapEnabled = ResolveMember(wrapType, AnyInst, "Enabled", "IsEnabled");
+                    }
+
                     if (tplType is not null)
                     {
                         _cpTplUniqueId = ResolveMember(tplType, AnyInst, "UniqueId");
@@ -2176,10 +2210,13 @@ public sealed class CustomizePlusIpc : IDisposable
         _cpProfUniqueId = default;
         _cpProfName = default;
         _cpProfEnabled = default;
+        _cpProfType = default;
         _cpProfTemplates = default;
         _cpProfDisabledTemplates = default;
         _cpTplUniqueId = default;
         _cpTplBones = default;
+        _cpWrapTemplate = default;
+        _cpWrapEnabled = default;
         _cpBtTrans = default;
         _cpBtRot = default;
         _cpBtScale = default;

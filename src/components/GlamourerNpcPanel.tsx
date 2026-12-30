@@ -402,10 +402,16 @@ export function GlamourerNpcPanel({
           typeof obj.Name === 'string' && obj.Name.trim()
             ? obj.Name.trim()
             : file.name.replace(/\.json$/i, '');
-        const identifier =
+        const baseIdentifier =
           typeof obj.Identifier === 'string' && obj.Identifier.trim()
             ? obj.Identifier.trim()
             : file.name.replace(/\.json$/i, '');
+        let identifier = baseIdentifier;
+        let dupSuffix = 2;
+        while (imported.some((item) => item.identifier === identifier)) {
+          identifier = `${baseIdentifier}~${dupSuffix}`;
+          dupSuffix += 1;
+        }
         const tags = Array.isArray(obj.Tags) ? obj.Tags.map((t) => String(t)) : [];
         const mods = extractGlamourerModsFromJson(text);
         const eqCount =
@@ -482,11 +488,17 @@ export function GlamourerNpcPanel({
         return;
       }
 
+      const seenIds = new Set<string>();
       const normalized: GlamourerNpcProfile[] = rawArray
         .map((item) => {
           const r = item as Record<string, unknown>;
+          let id = String(r.id ?? r.Id ?? makeProfileId()).trim() || makeProfileId();
+          while (seenIds.has(id)) {
+            id = makeProfileId();
+          }
+          seenIds.add(id);
           return {
-            id: String(r.id ?? r.Id ?? makeProfileId()),
+            id,
             profileName: String(r.profileName ?? r.ProfileName ?? r.actorNamePattern ?? r.ActorNamePattern ?? 'Imported NPC'),
             actorNamePattern: String(r.actorNamePattern ?? r.ActorNamePattern ?? ''),
             modelId: Number(r.modelId ?? r.ModelId ?? 0) || 0,

@@ -43,6 +43,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PenumbraGlamourerIpc _penumbraGlamourerIpc;
     private readonly PenumbraAnimationRuntime _penumbraAnimationRuntime;
     private readonly PenumbraAnimationDiagnostics _penumbraDiagnostics;
+    private readonly CutsceneCameraFaceFocusRuntime _cutsceneCameraRuntime;
     private readonly BoneInjector _boneInjector;
     private readonly MainWindow _mainWindow;
 
@@ -50,10 +51,13 @@ public sealed class Plugin : IDalamudPlugin
         IDalamudPluginInterface pluginInterface,
         ICommandManager commandManager,
         IFramework framework,
+        IClientState clientState,
+        ICondition condition,
         IObjectTable objectTable,
         ITargetManager targetManager,
         IDataManager dataManager,
         ITextureProvider textureProvider,
+        ISigScanner sigScanner,
         IGameInteropProvider gameInterop,
         IPluginLog pluginLog)
     {
@@ -72,12 +76,24 @@ public sealed class Plugin : IDalamudPlugin
         _modBoneImporter = new ModBoneImporter(BodyModPacks.ResolvePack);
         _customizePlusIpc = new CustomizePlusIpc(_pluginInterface, _config, pluginLog);
         _customizePlusRuntime = new CustomizePlusAssignmentRuntime(_config, _customizePlusIpc, _skeletonService, objectTable, dataManager, pluginLog);
+        _cutsceneCameraRuntime = new CutsceneCameraFaceFocusRuntime(
+            _config,
+            clientState,
+            condition,
+            objectTable,
+            sigScanner,
+            gameInterop,
+            _skeletonService,
+            _customizePlusIpc,
+            _customizePlusRuntime,
+            _penumbraGlamourerIpc,
+            pluginLog);
         _customizePlusRuntime.RequestActorRedraw = _penumbraGlamourerIpc.TriggerSafeObjectRedraw;
         _customizePlusRuntime.GetCutsceneParentIndex = _penumbraGlamourerIpc.GetCutsceneParentIndex;
         _customizePlusRuntime.IsActorDrawBusy = _penumbraAnimationRuntime.IsActorDrawBusy;
         _penumbraGlamourerIpc.IsActorDrawBusy = _penumbraAnimationRuntime.IsActorDrawBusy;
-        _penumbraAnimationRuntime.BeforeRender = _customizePlusRuntime.ApplyAllDirectFallbackForRender;
-        _penumbraAnimationRuntime.AfterRender = _customizePlusRuntime.RestoreAllDirectFallbackAfterRender;
+        _penumbraAnimationRuntime.BeforeRender = OnBeforeRenderFrame;
+        _penumbraAnimationRuntime.AfterRender = OnAfterRenderFrame;
         _penumbraAnimationRuntime.OnCharacterBaseDestroyed = _customizePlusRuntime.OnDrawObjectDestroyed;
         _penumbraAnimationRuntime.OnCharacterBaseCreated = _customizePlusRuntime.OnDrawObjectCreated;
         _boneInjector = new BoneInjector(_config, _skeletonService, objectTable, pluginLog);
@@ -177,6 +193,18 @@ public sealed class Plugin : IDalamudPlugin
         _boneInjector.OnFrameworkUpdate();
     }
 
+    private void OnBeforeRenderFrame()
+    {
+        _customizePlusRuntime.ApplyAllDirectFallbackForRender();
+        _cutsceneCameraRuntime.RefreshAfterBoneUpdates();
+    }
+
+    private void OnAfterRenderFrame()
+    {
+        _cutsceneCameraRuntime.CaptureRenderedFacesAfterRender();
+        _customizePlusRuntime.RestoreAllDirectFallbackAfterRender();
+    }
+
     public void Dispose()
     {
         _framework.Update -= OnFrameworkUpdate;
@@ -187,9 +215,9 @@ public sealed class Plugin : IDalamudPlugin
         _commandManager.RemoveHandler(CommandName);
         _windowSystem.RemoveAllWindows();
 
-        if (ReferenceEquals(_penumbraAnimationRuntime.BeforeRender?.Target, _customizePlusRuntime))
+        if (ReferenceEquals(_penumbraAnimationRuntime.BeforeRender?.Target, this))
             _penumbraAnimationRuntime.BeforeRender = null;
-        if (ReferenceEquals(_penumbraAnimationRuntime.AfterRender?.Target, _customizePlusRuntime))
+        if (ReferenceEquals(_penumbraAnimationRuntime.AfterRender?.Target, this))
             _penumbraAnimationRuntime.AfterRender = null;
         if (ReferenceEquals(_penumbraAnimationRuntime.OnCharacterBaseDestroyed?.Target, _customizePlusRuntime))
             _penumbraAnimationRuntime.OnCharacterBaseDestroyed = null;
@@ -202,6 +230,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _mainWindow.Dispose();
         _boneInjector.Dispose();
+        _cutsceneCameraRuntime.Dispose();
         _customizePlusRuntime.Dispose();
         _penumbraAnimationRuntime.Dispose();
         _penumbraGlamourerIpc.Dispose();

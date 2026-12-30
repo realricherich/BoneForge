@@ -97,6 +97,7 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
     private IReadOnlyDictionary<nint, DrawObjectHookEntry> _havokHooksSnapshot =
         new Dictionary<nint, DrawObjectHookEntry>();
     private readonly HashSet<nint> _liveDrawObjSet = [];
+    private readonly HashSet<nint> _editorYieldedDrawObjs = [];
     private long _lastIpcSyncTick;
     private long _lastEditorCheckTick;
     private string _lastEditorTargetSig = string.Empty;
@@ -150,6 +151,40 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
         }
 
         Volatile.Write(ref _havokHooksSnapshot, new Dictionary<nint, DrawObjectHookEntry>(_havokHooksByDrawObj));
+    }
+
+    public bool TryGetAppliedBoneMapForActor(
+        nint drawObjPtr,
+        ushort objIndex,
+        out IReadOnlyDictionary<string, CustomizePlusBoneTransform>? bones)
+    {
+        if (!_isTemporarilyUnloaded &&
+            _config.EnableCustomizePlusIntegration &&
+            _config.EnableCustomizePlusGroupInjection)
+        {
+            var snapshot = Volatile.Read(ref _havokHooksSnapshot);
+            if (drawObjPtr != nint.Zero &&
+                snapshot.TryGetValue(drawObjPtr, out var hookEntry) &&
+                hookEntry.Bones.Count > 0)
+            {
+                bones = hookEntry.Bones;
+                return true;
+            }
+
+            if (_activeByObjectIndex.TryGetValue(objIndex, out var active) &&
+                !active.YieldedToNative &&
+                active.Mode == CustomizePlusAssignmentMode.Profile &&
+                active.TargetProfileId is { } pid &&
+                pid != Guid.Empty)
+            {
+                bones = _cplusIpc.GetSavedProfileBoneMap(pid);
+                if (bones is not null && bones.Count > 0)
+                    return true;
+            }
+        }
+
+        bones = null;
+        return false;
     }
 
     public (int DirectCount, int DisabledCount) GetActiveInjectionCounts()
@@ -892,6 +927,8 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
 
     public void OnDrawObjectCreated(nint gameObjectPtr, nint drawObjPtr)
     {
+        if (drawObjPtr != nint.Zero)
+            _skeletonService.ForgetDrawObject((CharacterBase*)drawObjPtr);
         _forceResync = true;
     }
 
@@ -934,21 +971,6 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             return;
         }
 
-        // Poll / flush Customize+ live updates automatically so template edits, renames, toggles follow live
-        var watchedIds = _activeByObjectIndex.Values
-            .Where(s => !s.YieldedToNative && s.TargetProfileId is { } pid && pid != Guid.Empty)
-            .Select(s => s.TargetProfileId!.Value)
-            .Concat(_activeClientViewsByDrawObj.Values.Where(id => id != Guid.Empty))
-            .Distinct()
-            .ToArray();
-
-        if (_cplusIpc.SyncLiveUpdatesIfDue(watchedIds))
-        {
-            _localAssignRev++;
-            _forceResync = true;
-            ConfigSyncRevision++;
-        }
-
         var now = Environment.TickCount64;
         var resyncRequested = _forceResync;
 
@@ -963,6 +985,37 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             editorSig = ComputeEditorTargetsSignature(editorTargets);
             if (!string.Equals(editorSig, _lastEditorTargetSig, StringComparison.Ordinal))
                 resyncRequested = true;
+        }
+
+        var wasEditing = !string.IsNullOrEmpty(_lastEditorTargetSig);
+        var isEditingNow = !string.IsNullOrEmpty(editorSig);
+        var exitedEditor = wasEditing && !isEditingNow;
+        var editorChanged = !string.Equals(editorSig, _lastEditorTargetSig, StringComparison.Ordinal);
+
+        // Poll / flush Customize+ live updates automatically so template edits, renames, toggles, and Template Editor exits follow immediately
+        var watchedIds = _activeByObjectIndex.Values
+            .Where(s => !s.YieldedToNative && s.TargetProfileId is { } pid && pid != Guid.Empty)
+            .Select(s => s.TargetProfileId!.Value)
+            .Concat(_activeClientViewsByDrawObj.Values.Where(id => id != Guid.Empty))
+            .Distinct()
+            .ToArray();
+
+        if (exitedEditor || editorChanged)
+            _cplusIpc.InvalidateProfilesCache();
+
+        if (_cplusIpc.SyncLiveUpdatesIfDue(watchedIds, force: exitedEditor || editorChanged))
+        {
+            _localAssignRev++;
+            _forceResync = true;
+            resyncRequested = true;
+            ConfigSyncRevision++;
+        }
+
+        if (exitedEditor)
+        {
+            _evalCacheByIndex.Clear();
+            _localAssignRev++;
+            resyncRequested = true;
         }
 
         if (!resyncRequested && now - _lastIpcSyncTick < 350)
@@ -1194,10 +1247,29 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
                                               cplusCheckIdx);
             if (isEditedInCustomizePlus)
             {
+                _editorYieldedDrawObjs.Add(drawObjPtr);
+                var drawObj = (DrawObject*)drawObjPtr;
+                if (drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase)
+                    _skeletonService.RecordBaseScaleForEditorYield((CharacterBase*)drawObj);
+
                 hooksChanged |= MarkObjectYielded(cand, objIndex, drawObjPtr, appSig, aliasKey, resolved.Mode, "C+ Template Editor");
                 if (!string.IsNullOrEmpty(aliasKey))
                     yieldedAliases.Add(aliasKey);
                 continue;
+            }
+
+            if (_editorYieldedDrawObjs.Remove(drawObjPtr))
+            {
+                var drawObj = (DrawObject*)drawObjPtr;
+                if (drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase)
+                    _skeletonService.RestoreBaseScaleAfterEditorExit((CharacterBase*)drawObj);
+
+                if (!cand.IsClientObject &&
+                    _activeByObjectIndex.TryGetValue(objIndex, out var prevYield) &&
+                    prevYield.YieldedToNative)
+                {
+                    _activeByObjectIndex.Remove(objIndex);
+                }
             }
 
             // 2. Check Customize+ IPC / ArmatureManager / saved character targets / cutscene sibling alias
@@ -1827,12 +1899,12 @@ public sealed unsafe class CustomizePlusAssignmentRuntime : IDisposable
             return;
 
         var obj = objIndex < _objectTable.Length ? _objectTable[objIndex] : null;
-        if (obj is null || obj.Address == nint.Zero || obj.EntityId != entityId)
-            return;
-
-        var csObj = (CSGameObject*)obj.Address;
-        if (csObj == null || (nint)csObj->DrawObject != drawObjPtr)
-            return;
+        if (obj is not null && obj.Address != nint.Zero && obj.EntityId == entityId)
+        {
+            var csObj = (CSGameObject*)obj.Address;
+            if (csObj == null || (nint)csObj->DrawObject != drawObjPtr)
+                return;
+        }
 
         var drawObj = (DrawObject*)drawObjPtr;
         if (drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase)

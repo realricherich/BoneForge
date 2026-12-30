@@ -841,14 +841,15 @@ export function RigViewport({
       cancelAnimationFrame(resizeRafId);
       resizeRafId = requestAnimationFrame(() => {
         if (disposed) return;
-        const w = Math.max(Math.round(container.clientWidth), 200);
-        const h = Math.max(Math.round(container.clientHeight), 260);
-        if (w === lastResizeW && h === lastResizeH) return;
-        lastResizeW = w;
-        lastResizeH = h;
-        camera.aspect = w / h;
+        const cw = Math.round(container.clientWidth);
+        const ch = Math.round(container.clientHeight);
+        if (cw <= 0 || ch <= 0) return;
+        if (cw === lastResizeW && ch === lastResizeH) return;
+        lastResizeW = cw;
+        lastResizeH = ch;
+        camera.aspect = cw / ch;
         camera.updateProjectionMatrix();
-        renderer.setSize(w, h, false);
+        renderer.setSize(cw, ch, false);
         requestRender();
       });
     });
@@ -1680,7 +1681,7 @@ export function RigViewport({
             compact ? 'min-h-[340px]' : 'min-h-[440px]'
           }`}
         >
-          <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+          <div ref={mountRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
 
           {contextLost && (
             <div className="absolute inset-0 bg-[#131926] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-300">

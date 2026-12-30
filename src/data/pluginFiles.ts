@@ -39,6 +39,7 @@ import skinnedMeshRaw from '../../BoneForge/Runtime/SkinnedPreviewMesh.cs?raw';
 import penumbraDiagRaw from '../../BoneForge/Runtime/PenumbraAnimationDiagnostics.cs?raw';
 import penumbraAnimRuntimeRaw from '../../BoneForge/Runtime/PenumbraAnimationRuntime.cs?raw';
 import cplusRuntimeRaw from '../../BoneForge/Runtime/CustomizePlusAssignmentRuntime.cs?raw';
+import cutsceneCamRuntimeRaw from '../../BoneForge/Runtime/CutsceneCameraFaceFocusRuntime.cs?raw';
 
 import windowsCsprojRaw from '../../BoneForge/Windows/BoneForge.Windows.csproj?raw';
 import modelViewerRaw from '../../BoneForge/Windows/ModelViewerWidget.cs?raw';
@@ -322,6 +323,13 @@ export const PLUGIN_SOURCE_FILES: PluginSourceFile[] = [
     language: 'csharp',
     description: 'Live Customize+ temporary profile injector and direct Havok fallback for non-ICharacter objects.',
     content: cplusRuntimeRaw,
+  },
+  {
+    path: 'BoneForge/Runtime/CutsceneCameraFaceFocusRuntime.cs',
+    name: 'CutsceneCameraFaceFocusRuntime.cs',
+    language: 'csharp',
+    description: 'Stationary cutscene camera speaker face-focus and smooth Point A -> Point B pan runtime.',
+    content: cutsceneCamRuntimeRaw,
   },
 
   // Windows/

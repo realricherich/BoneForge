@@ -121,6 +121,48 @@ public sealed partial class MainWindow
                 ImGui.Spacing();
                 ImGui.Separator();
                 ImGui.Spacing();
+
+                ImGui.TextColored(new Vector4(0.92f, 0.78f, 0.52f, 1f), "Miscellaneous Fixes");
+                ImGui.Separator();
+
+                var enableCutsceneFaceFocus = _config.EnableCutsceneSpeakerFaceFocus;
+                if (ImGui.Checkbox("Dynamic Camera for Cutscenes##set_misc_cs_face_focus", ref enableCutsceneFaceFocus))
+                {
+                    _config.EnableCutsceneSpeakerFaceFocus = enableCutsceneFaceFocus;
+                    changed = true;
+                }
+                DrawHelpTooltip(
+                    "Dynamic Camera for Cutscenes",
+                    "Automatically reframes stationary cutscene shots around the speaking character's actual scaled model (accounting for Penumbra height mods, Customize+, and BoneForge).\n\nFits as much of the character's scaled body within the frame as possible, using the head as the top stopping point when the full body cannot fit.\n\nSkips off-screen speakers, preserves slow cutscene zoom-ins, and smoothly returns to vanilla framing whenever the camera moves.");
+
+                ImGui.BeginDisabled(!_config.EnableCutsceneSpeakerFaceFocus);
+                var enableDynamicPan = _config.EnableCutsceneDynamicPanTime;
+                if (ImGui.Checkbox("Dynamic Pan Time##set_misc_cs_dyn_pan", ref enableDynamicPan))
+                {
+                    _config.EnableCutsceneDynamicPanTime = enableDynamicPan;
+                    changed = true;
+                }
+                DrawHelpTooltip(
+                    "Dynamic Pan Time",
+                    "Automatically adjusts the camera pan duration based on the length of the current dialogue line (longer dialogue = slower pan, up to 5.00 s). Disables the manual Pan Smooth Time slider while enabled.");
+                ImGui.EndDisabled();
+
+                ImGui.BeginDisabled(!_config.EnableCutsceneSpeakerFaceFocus || _config.EnableCutsceneDynamicPanTime);
+                var facePanSeconds = Math.Clamp(_config.CutsceneSpeakerFaceFocusPanSeconds, 0f, 5f);
+                ImGui.SetNextItemWidth(MathF.Max(140f, ImGui.GetContentRegionAvail().X - 135f));
+                if (ImGui.SliderFloat("Pan Smooth Time##set_misc_cs_face_pan", ref facePanSeconds, 0f, 5f, "%.2f s"))
+                {
+                    _config.CutsceneSpeakerFaceFocusPanSeconds = Math.Clamp(facePanSeconds, 0f, 5f);
+                    changed = true;
+                }
+                DrawHelpTooltip(
+                    "Pan Smooth Time",
+                    "Smooths the camera panning from Point A (initial or previous gaze) to Point B (the speaking character's target framing), from 0.00 s (instant) up to 5.00 s.");
+                ImGui.EndDisabled();
+
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
                 if (ImGui.SmallButton("Reset Settings to Default##set_reset"))
                     ImGui.OpenPopup("Confirm Reset Settings##set_reset_defaults_modal");
 
@@ -519,6 +561,10 @@ public sealed partial class MainWindow
                 _config.CustomizePlusInjectUntargetableFallback = true;
                 _config.CustomizePlusIncognitoMode = false;
                 _config.CustomizePlusPreserveOriginalGender = true;
+
+                _config.EnableCutsceneSpeakerFaceFocus = false;
+                _config.EnableCutsceneDynamicPanTime = false;
+                _config.CutsceneSpeakerFaceFocusPanSeconds = 0.75f;
 
                 _autoFollowGameTarget = _config.AutoFollowGameTarget;
                 _overwriteOnImport = _config.OverwriteOnImport;

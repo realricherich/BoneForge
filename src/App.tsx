@@ -455,11 +455,27 @@ export default function App() {
 
   const handleImportGlamourerProfiles = (incoming: GlamourerNpcProfile[]) => {
     setGlamourerProfiles((prev) => {
-      const byPattern = new Map(prev.map((p) => [p.actorNamePattern.toLowerCase(), p]));
+      const byKey = new Map(
+        prev.map((p) => [
+          (p.actorNamePattern || (p.modelId > 0 ? `model:${p.modelId}` : p.id)).toLowerCase(),
+          p,
+        ]),
+      );
       for (const p of incoming) {
-        byPattern.set((p.actorNamePattern || p.id).toLowerCase(), p);
+        const key = (p.actorNamePattern || (p.modelId > 0 ? `model:${p.modelId}` : p.id)).toLowerCase();
+        const existing = byKey.get(key);
+        byKey.set(key, existing ? {...p, id: existing.id} : p);
       }
-      return Array.from(byPattern.values());
+      const seenIds = new Set<string>();
+      return Array.from(byKey.values()).map((p, idx) => {
+        if (!seenIds.has(p.id)) {
+          seenIds.add(p.id);
+          return p;
+        }
+        const uniqueId = `${p.id}_${idx}`;
+        seenIds.add(uniqueId);
+        return {...p, id: uniqueId};
+      });
     });
   };
 
