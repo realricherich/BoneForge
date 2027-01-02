@@ -109,33 +109,58 @@ public sealed partial class MainWindow
                     new Vector4(0.95f, 0.78f, 0.34f, 1f),
                     $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  Unloaded  [Temporarily Reverted]");
             }
-            else if (!string.IsNullOrWhiteSpace(yieldedNativeName))
+            else if (string.Equals(yieldedNativeName, "Customize+ Template Editor", StringComparison.Ordinal))
             {
-                var activeNativeId = incognito ? _cplusIpc.GetActiveProfileId((ushort)liveObj.ObjectIndex) : null;
-                var nativeDisplay = incognito
-                    ? (activeNativeId is { } anid && anid != Guid.Empty ? anid.ToString("N")[..8] : "Customize+ Native")
-                    : yieldedNativeName;
                 ImGui.TextColored(
                     new Vector4(0.55f, 0.85f, 1f, 1f),
-                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {nativeDisplay}  [Customize+ Priority]");
+                    $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  Customize+ Template Editor  [Editing]");
             }
             else
             {
-                var resolved = _customizePlusRuntime.ResolveAssignmentForActor(classified);
-                var col = resolved.Mode switch
+                var appliedLayers = _customizePlusRuntime.GetActorAppliedLayersForUi(liveObj, classified);
+                if (appliedLayers.Count > 0)
                 {
-                    CustomizePlusAssignmentMode.Profile => new Vector4(0.45f, 0.92f, 0.58f, 1f),
-                    CustomizePlusAssignmentMode.Disable => new Vector4(0.95f, 0.45f, 0.45f, 1f),
-                    _ => new Vector4(0.68f, 0.72f, 0.80f, 1f),
-                };
-                var resolvedDisplay = resolved.ProfileName;
-                if (incognito && resolved.Mode == CustomizePlusAssignmentMode.Profile)
-                {
-                    resolvedDisplay = resolved.ProfileId is { } rpid && rpid != Guid.Empty
-                        ? (profileDisplayLookup.TryGetValue(rpid, out var maskedResolved) ? maskedResolved : rpid.ToString("N")[..8])
-                        : resolved.ResolutionLabel;
+                    var hasNative = appliedLayers.Any(l => l.IsNativeCustomizePlus);
+                    var col = hasNative
+                        ? new Vector4(0.55f, 0.85f, 1f, 1f)
+                        : new Vector4(0.45f, 0.92f, 0.58f, 1f);
+
+                    string FormatLayer(BoneForge.Runtime.AppliedProfileLayer layer)
+                    {
+                        var name = incognito
+                            ? (profileDisplayLookup.TryGetValue(layer.ProfileId, out var masked)
+                                ? masked
+                                : layer.ProfileId.ToString("N")[..8])
+                            : layer.ProfileName;
+                        return $"{name} ({layer.SourceLabel})";
+                    }
+
+                    if (appliedLayers.Count == 1)
+                    {
+                        var single = appliedLayers[0];
+                        var singleName = incognito
+                            ? (profileDisplayLookup.TryGetValue(single.ProfileId, out var masked)
+                                ? masked
+                                : single.ProfileId.ToString("N")[..8])
+                            : single.ProfileName;
+                        ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {singleName}  [{single.SourceLabel}]");
+                    }
+                    else
+                    {
+                        var chain = string.Join("  ->  ", appliedLayers.Select(FormatLayer));
+                        ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {chain}");
+                    }
                 }
-                ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {resolvedDisplay}  [{resolved.ResolutionLabel}]");
+                else
+                {
+                    var resolved = _customizePlusRuntime.ResolveAssignmentForActor(classified);
+                    var col = resolved.Mode switch
+                    {
+                        CustomizePlusAssignmentMode.Disable => new Vector4(0.95f, 0.45f, 0.45f, 1f),
+                        _ => new Vector4(0.68f, 0.72f, 0.80f, 1f),
+                    };
+                    ImGui.TextColored(col, $"Target [{targetLabel}] ({classified.SummaryLabel})  ->  {resolved.ProfileName}  [{resolved.ResolutionLabel}]");
+                }
             }
         }
 

@@ -143,7 +143,12 @@ export function RigViewport({
   const [connectedSubmeshIds, setConnectedSubmeshIds] = useState<Set<string>>(() => new Set());
   const [hoveredPartLabel, setHoveredPartLabel] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [webglRetryNonce, setWebglRetryNonce] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
 
   const [customMdls, setCustomMdls] = useState<ParsedFfxivMdl[]>([]);
   const [customTextures, setCustomTextures] = useState<Map<string, THREE.Texture>>(() => new Map());
@@ -547,23 +552,66 @@ export function RigViewport({
     const container = mountRef.current;
     if (!container) return;
 
-    const isSoftwareGl = (() => {
-      const probe = document.createElement('canvas').getContext('webgl2');
-      if (!probe) return true;
-      const ext = probe.getExtension('WEBGL_debug_renderer_info');
-      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-      const gpu = String(probe.getParameter(param));
-      probe.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    const glProbe = (() => {
+      try {
+        const probeCanvas = document.createElement('canvas');
+        const probe =
+          (probeCanvas.getContext('webgl2', {
+            failIfMajorPerformanceCaveat: false,
+          }) as WebGL2RenderingContext | null) ??
+          (probeCanvas.getContext('webgl', {
+            failIfMajorPerformanceCaveat: false,
+          }) as WebGLRenderingContext | null);
+        if (!probe) {
+          return {supported: false, isSoftwareGl: true};
+        }
+        const ext = probe.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+        const gpu = String(probe.getParameter(param) ?? '');
+        probe.getExtension('WEBGL_lose_context')?.loseContext();
+        return {
+          supported: true,
+          isSoftwareGl: /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu),
+        };
+      } catch {
+        return {supported: false, isSoftwareGl: true};
+      }
     })();
 
-    const width = Math.max(container.clientWidth, 260);
-    const height = Math.max(container.clientHeight, compact ? 360 : 480);
+    if (!glProbe.supported) {
+      setWebglError('WebGL context could not be initialized in this browser environment.');
+      return;
+    }
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    const isSoftwareGl = glProbe.isSoftwareGl;
+    const width = Math.max(container.clientWidth, 260);
+    const height = Math.max(container.clientHeight, compactRef.current ? 360 : 480);
+
+    let renderer: THREE.WebGLRenderer | null = null;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: isSoftwareGl ? 'default' : 'high-performance',
+        failIfMajorPerformanceCaveat: false,
+      });
+    } catch {
+      try {
+        renderer = new THREE.WebGLRenderer({
+          antialias: false,
+          powerPreference: 'default',
+          failIfMajorPerformanceCaveat: false,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'WebGL context could not be initialized.';
+        setWebglError(message);
+        return;
+      }
+    }
+
+    setWebglError(null);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -591,9 +639,13 @@ export function RigViewport({
     scene.background = new THREE.Color('#131926');
     scene.fog = new THREE.Fog('#131926', 6.5, 16.0);
 
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmremGenerator.dispose();
+    try {
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmremGenerator.dispose();
+    } catch {
+      // Continue with direct 3-point studio lighting if PMREM setup is unsupported
+    }
 
     const defaultCenter = new THREE.Vector3(0, 0.94, 0);
     const camera = new THREE.PerspectiveCamera(36, width / height, 0.05, 60);
@@ -653,9 +705,9 @@ export function RigViewport({
     const clock = new THREE.Clock();
 
     const afterDraw = (cb: () => void) => {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
-      const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
-      if (!sync) {
+      const gl = renderer.getContext() as WebGL2RenderingContext | null;
+      const sync = gl?.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+      if (!gl || !sync) {
         frameId = window.setTimeout(cb, 80);
         return;
       }
@@ -888,6 +940,10 @@ export function RigViewport({
       controls.dispose();
       floorGeom.dispose();
       floorMat.dispose();
+      if (scene.environment) {
+        scene.environment.dispose();
+        scene.environment = null;
+      }
       if (sceneStateRef.current) {
         clearSkeletonOverlay(sceneStateRef.current);
         if (sceneStateRef.current.rig) {
@@ -897,7 +953,7 @@ export function RigViewport({
       renderer.dispose();
       sceneStateRef.current = null;
     };
-  }, [compact]);
+  }, [webglRetryNonce]);
 
   // 2. Rebuild Rig & Auto-Pieced Meshes when Model, Body Mod, Glamourer Profile, or Imported Assets Change
   const rigRebuildKey = useMemo(
@@ -1683,7 +1739,23 @@ export function RigViewport({
         >
           <div ref={mountRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
 
-          {contextLost && (
+          {webglError && (
+            <div className="absolute inset-0 bg-[#131926] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-300">
+              <p className="font-medium text-slate-100 mb-1">3D Viewport Unavailable</p>
+              <p className="text-slate-400 max-w-sm mb-3">
+                WebGL graphics acceleration could not be started in this browser session. Parts inspection and bone controls remain active.
+              </p>
+              <button
+                type="button"
+                onClick={() => setWebglRetryNonce((n) => n + 1)}
+                className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors"
+              >
+                Retry 3D Viewport
+              </button>
+            </div>
+          )}
+
+          {!webglError && contextLost && (
             <div className="absolute inset-0 bg-[#131926] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-300">
               <p className="font-medium text-slate-100 mb-1">3D Viewport Paused</p>
               <p className="text-slate-400">WebGL graphics context is restoring...</p>

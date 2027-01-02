@@ -3,19 +3,14 @@
 Quick summary of changes across BoneForge releases.
 
 ## v1.1.9.7
-- **Cutscenes & Miscellaneous Fixes**
-  - Added **Miscellaneous Fixes** in Settings with **Dynamic Camera for Cutscenes**: frames as much of the speaking character's scaled body as possible, stopping at the head when the full model exceeds the frame.
-  - Ignores off-screen speakers, allows slow cutscene zoom-ins, smoothly returns when cameras move, and includes **Dynamic Pan Time** alongside **Pan Smooth Time** (`0.00–5.00 s`). Currently in beta state, disable if causing any form of discomfort.
-- **Customize+ & Scaling**
-  - Layered Customize+ / BoneForge `n_root` scaling on top of active Penumbra height mods and scaling overrides instead of overwriting base scale.
-  - Applied saved Customize+ template bone transforms and per-bone propagation flags (`PropagateTranslation`, `PropagateRotation`, `PropagateScale`, `ChildScalingIndependent`) directly without guessing rig-fix overrides or squishing facial skeletons, and auto-reapplied prior profiles after exiting Customize+'s Template Editor.
-  - Cleared stale draw-object caches on `CharacterBase` recreation and hardened bone scale and quaternion checks.
-- **UI & Stability**
-  - Fixed 3D Model Viewer resize loops and duplicate list keys in Glamourer imports.
+- Added **Dynamic Camera for Cutscenes** (with **Cinematic Camera**, **Dynamic Pan Time**, and **Pan Smooth Time**) in Settings.
+- Added multi-profile Customize+ priority stacking.
+- Fixed Customize+ disabled template handling, rig-fix scaling, and re-application after closing the Template Editor.
+- Fixed NPC skeleton skewing when exiting cutscenes or sharing Penumbra collections.
+- Fixed 3D Model Viewer errors, duplicate Glamourer import entries, and false invalid-skeleton diagnostics.
 
 ## v1.1.9.6
-- Fixed Customize+ live template propagation and child-scaling fields (`PropagateTranslation`, `PropagateRotation`, `PropagateScale`, `ChildScalingIndependent`).
-- Fixed `DrawObject` root scale resetting between frames so full-body scaling matches Customize+ directly.
+- Fixed Customize+ live template propagation and full-body root scaling.
 - Removed template/profile file count limits on disk fallback.
 
 ## v1.1.9.5

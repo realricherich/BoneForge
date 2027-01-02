@@ -11,6 +11,15 @@ namespace BoneForge.Api;
 
 public sealed partial class PenumbraGlamourerIpc
 {
+    private static bool IsSharedGlobalHumanOrEquipPath(string? gamePath)
+    {
+        if (string.IsNullOrWhiteSpace(gamePath))
+            return false;
+        var norm = gamePath.Trim().Replace('\\', '/');
+        return norm.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase) ||
+               norm.StartsWith("chara/equipment/e0000/", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal (bool Success, string CollectionName, string Message, bool SwapsChanged) ApplyPenumbraHumanSkeletonSwapInternal(
         int objectIndex,
         string characterName,
@@ -22,7 +31,8 @@ public sealed partial class PenumbraGlamourerIpc
         string? customSkinTexPath = null,
         bool triggerRedraw = true,
         Guid overrideCollectionId = default,
-        IReadOnlyCollection<string>? extraSourceHumanCodes = null)
+        IReadOnlyCollection<string>? extraSourceHumanCodes = null,
+        bool customizationOverridesRace = false)
     {
         if (!_config.EnablePenumbraTempMods)
             return (false, "Disabled", "Penumbra temporary mod redirects are disabled in Settings.", false);
@@ -32,6 +42,11 @@ public sealed partial class PenumbraGlamourerIpc
 
         try
         {
+            var (collId, resolvedCollName, isIndividualCollection) = ResolveEffectiveCollectionWithIndividuality(
+                objectIndex,
+                overrideCollectionId: overrideCollectionId);
+            var collName = string.IsNullOrWhiteSpace(resolvedCollName) ? "Default" : resolvedCollName;
+
             var skelCode = ResolveSkeletonBaseCode(humanBaseCode);
             var targetHumanSklb = $"chara/human/{skelCode}/skeleton/base/b0001/skl_{skelCode}b0001.sklb";
             var targetHumanSkp = $"chara/human/{skelCode}/skeleton/base/b0001/skp_{skelCode}b0001.skp";
@@ -39,11 +54,11 @@ public sealed partial class PenumbraGlamourerIpc
             var resolvedHumanSklb = ResolvePenumbraPath(targetHumanSklb, objectIndex);
             var resolvedHumanSkp = ResolvePenumbraPath(targetHumanSkp, objectIndex);
             var swaps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var skippedSharedGlobalHumanPaths = false;
 
+            // Only include the specific human race code(s) this actor's CharacterBase actually constructs with,
+            // never piling together stale live races + unused defaults onto unrelated races.
             var sourceHumanCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrWhiteSpace(skelCode) && skelCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
-                sourceHumanCodes.Add(skelCode);
-
             if (extraSourceHumanCodes is not null)
             {
                 foreach (var c in extraSourceHumanCodes)
@@ -53,16 +68,33 @@ public sealed partial class PenumbraGlamourerIpc
                 }
             }
 
-            var liveHumanCode = ResolveLiveHumanSkeletonCode(objectIndex);
-            if (!string.IsNullOrWhiteSpace(liveHumanCode))
-                sourceHumanCodes.Add(liveHumanCode);
+            if (customizationOverridesRace)
+            {
+                if (sourceHumanCodes.Count == 0 && !string.IsNullOrWhiteSpace(skelCode) && skelCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
+                    sourceHumanCodes.Add(skelCode);
+            }
+            else
+            {
+                var liveHumanCode = ResolveLiveHumanSkeletonCode(objectIndex);
+                if (!string.IsNullOrWhiteSpace(liveHumanCode))
+                    sourceHumanCodes.Add(liveHumanCode);
+                else if (sourceHumanCodes.Count == 0 && !string.IsNullOrWhiteSpace(skelCode) && skelCode.StartsWith("c", StringComparison.OrdinalIgnoreCase))
+                    sourceHumanCodes.Add(skelCode);
+            }
 
             if (!string.IsNullOrWhiteSpace(skeletonPath))
             {
-                swaps[skeletonPath] = !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
-                var skpPath = skeletonPath.Replace("skl_", "skp_", StringComparison.OrdinalIgnoreCase)
-                                          .Replace(".sklb", ".skp", StringComparison.OrdinalIgnoreCase);
-                swaps[skpPath] = !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
+                if (isIndividualCollection || !IsSharedGlobalHumanOrEquipPath(skeletonPath))
+                {
+                    swaps[skeletonPath] = !string.IsNullOrWhiteSpace(resolvedHumanSklb) ? resolvedHumanSklb : targetHumanSklb;
+                    var skpPath = skeletonPath.Replace("skl_", "skp_", StringComparison.OrdinalIgnoreCase)
+                                              .Replace(".sklb", ".skp", StringComparison.OrdinalIgnoreCase);
+                    swaps[skpPath] = !string.IsNullOrWhiteSpace(resolvedHumanSkp) ? resolvedHumanSkp : targetHumanSkp;
+                }
+                else
+                {
+                    skippedSharedGlobalHumanPaths = true;
+                }
             }
 
             var dMatch = System.Text.RegularExpressions.Regex.Match(demiCodeOrAsset ?? string.Empty, @"d\d{4}", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -80,32 +112,49 @@ public sealed partial class PenumbraGlamourerIpc
                 foreach (var kv in extraModFiles)
                 {
                     if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value) && File.Exists(kv.Value))
+                    {
+                        if (!isIndividualCollection && IsSharedGlobalHumanOrEquipPath(kv.Key))
+                        {
+                            skippedSharedGlobalHumanPaths = true;
+                            continue;
+                        }
                         swaps[kv.Key] = kv.Value;
+                    }
                 }
             }
 
             if (!string.IsNullOrWhiteSpace(customSkinTexPath) && File.Exists(customSkinTexPath))
             {
-                var skinTexGamePath = $"chara/human/{skelCode}/obj/body/b0001/texture/{skelCode}b0001_d.tex";
-                swaps[skinTexGamePath] = customSkinTexPath;
+                if (isIndividualCollection)
+                {
+                    var skinTexGamePath = $"chara/human/{skelCode}/obj/body/b0001/texture/{skelCode}b0001_d.tex";
+                    swaps[skinTexGamePath] = customSkinTexPath;
+                }
+                else
+                {
+                    skippedSharedGlobalHumanPaths = true;
+                }
             }
 
-            foreach (var suffix in new[] { "top", "glv", "dwn", "sho" })
+            if (isIndividualCollection)
             {
-                var bodyGamePath = $"chara/human/{skelCode}/obj/body/b0001/model/{skelCode}b0001_{suffix}.mdl";
-                if (!swaps.ContainsKey(bodyGamePath))
+                foreach (var suffix in new[] { "top", "glv", "dwn", "sho" })
                 {
-                    var resolvedBody = ResolvePenumbraPath(bodyGamePath, objectIndex);
-                    if (!string.IsNullOrWhiteSpace(resolvedBody) && !string.Equals(resolvedBody, bodyGamePath, StringComparison.OrdinalIgnoreCase))
-                        swaps[bodyGamePath] = resolvedBody;
-                }
+                    var bodyGamePath = $"chara/human/{skelCode}/obj/body/b0001/model/{skelCode}b0001_{suffix}.mdl";
+                    if (!swaps.ContainsKey(bodyGamePath))
+                    {
+                        var resolvedBody = ResolvePenumbraPath(bodyGamePath, objectIndex);
+                        if (!string.IsNullOrWhiteSpace(resolvedBody) && !string.Equals(resolvedBody, bodyGamePath, StringComparison.OrdinalIgnoreCase))
+                            swaps[bodyGamePath] = resolvedBody;
+                    }
 
-                var smallGamePath = $"chara/equipment/e0000/model/{skelCode}e0000_{suffix}.mdl";
-                if (!swaps.ContainsKey(smallGamePath))
-                {
-                    var resolvedSmall = ResolvePenumbraPath(smallGamePath, objectIndex);
-                    if (!string.IsNullOrWhiteSpace(resolvedSmall) && !string.Equals(resolvedSmall, smallGamePath, StringComparison.OrdinalIgnoreCase))
-                        swaps[smallGamePath] = resolvedSmall;
+                    var smallGamePath = $"chara/equipment/e0000/model/{skelCode}e0000_{suffix}.mdl";
+                    if (!swaps.ContainsKey(smallGamePath))
+                    {
+                        var resolvedSmall = ResolvePenumbraPath(smallGamePath, objectIndex);
+                        if (!string.IsNullOrWhiteSpace(resolvedSmall) && !string.Equals(resolvedSmall, smallGamePath, StringComparison.OrdinalIgnoreCase))
+                            swaps[smallGamePath] = resolvedSmall;
+                    }
                 }
             }
 
@@ -145,23 +194,33 @@ public sealed partial class PenumbraGlamourerIpc
                         finalRaceHairSklb = !string.IsNullOrWhiteSpace(resHairSklb) ? resHairSklb : raceHairSklb;
                     }
 
-                    foreach (var srcCode in sourceHumanCodes)
+                    // Never write chara/human/* skeleton overrides into a shared Penumbra collection (e.g. Default),
+                    // as that redirects skeletons for every NPC/player of that race in the game (such as Wuk Lamat).
+                    if (isIndividualCollection)
                     {
-                        if (string.Equals(srcCode, raceSkelCode, StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        swaps[$"chara/human/{srcCode}/skeleton/base/b0001/skl_{srcCode}b0001.sklb"] = finalRaceSklb;
-                        swaps[$"chara/human/{srcCode}/skeleton/base/b0001/skp_{srcCode}b0001.skp"] = finalRaceSkp;
-
-                        if (swapHeadSlots && finalRaceFaceSklb is not null && finalRaceFaceSkp is not null && finalRaceHairSklb is not null)
+                        foreach (var srcCode in sourceHumanCodes)
                         {
-                            swaps[$"chara/human/{srcCode}/skeleton/face/f0001/skl_{srcCode}f0001.sklb"] = finalRaceFaceSklb;
-                            swaps[$"chara/human/{srcCode}/skeleton/face/f0001/skp_{srcCode}f0001.skp"] = finalRaceFaceSkp;
-                            swaps[$"chara/human/{srcCode}/skeleton/hair/h0001/skl_{srcCode}h0001.sklb"] = finalRaceHairSklb;
+                            if (string.Equals(srcCode, raceSkelCode, StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            swaps[$"chara/human/{srcCode}/skeleton/base/b0001/skl_{srcCode}b0001.sklb"] = finalRaceSklb;
+                            swaps[$"chara/human/{srcCode}/skeleton/base/b0001/skp_{srcCode}b0001.skp"] = finalRaceSkp;
+
+                            if (swapHeadSlots && finalRaceFaceSklb is not null && finalRaceFaceSkp is not null && finalRaceHairSklb is not null)
+                            {
+                                swaps[$"chara/human/{srcCode}/skeleton/face/f0001/skl_{srcCode}f0001.sklb"] = finalRaceFaceSklb;
+                                swaps[$"chara/human/{srcCode}/skeleton/face/f0001/skp_{srcCode}f0001.skp"] = finalRaceFaceSkp;
+                                swaps[$"chara/human/{srcCode}/skeleton/hair/h0001/skl_{srcCode}h0001.sklb"] = finalRaceHairSklb;
+                            }
                         }
                     }
+                    else if (sourceHumanCodes.Any(c => !string.Equals(c, raceSkelCode, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        skippedSharedGlobalHumanPaths = true;
+                    }
 
-                    if (!string.IsNullOrWhiteSpace(skeletonPath))
+                    if (!string.IsNullOrWhiteSpace(skeletonPath) &&
+                        (isIndividualCollection || !IsSharedGlobalHumanOrEquipPath(skeletonPath)))
                     {
                         swaps[skeletonPath] = finalRaceSklb;
                         var skpPath = skeletonPath.Replace("skl_", "skp_", StringComparison.OrdinalIgnoreCase)
@@ -190,6 +249,12 @@ public sealed partial class PenumbraGlamourerIpc
                         continue;
                     }
 
+                    if (!isIndividualCollection && IsSharedGlobalHumanOrEquipPath(origPath))
+                    {
+                        skippedSharedGlobalHumanPaths = true;
+                        continue;
+                    }
+
                     if (File.Exists(swap.ReplacementDataPath))
                     {
                         swaps[origPath] = swap.ReplacementDataPath.Trim();
@@ -202,24 +267,55 @@ public sealed partial class PenumbraGlamourerIpc
                 }
             }
 
-            var (collId, resolvedCollName) = ResolveEffectiveCollection(objectIndex, overrideCollectionId: overrideCollectionId);
-            var collName = string.IsNullOrWhiteSpace(resolvedCollName) ? "Default" : resolvedCollName;
-
             const int priority = 50;
             var safeTagName = string.IsNullOrWhiteSpace(characterName) ? $"Obj_{objectIndex}" : characterName;
             var modTag = $"BoneForge::HumanMode_{safeTagName}";
+
+            var state = InspectLiveActorState(objectIndex);
+            ActorSlotIdentity ownerIdentity = default;
+            if (state.ActorAddress != nint.Zero)
+            {
+                unsafe
+                {
+                    ownerIdentity = ExtractSlotIdentity((Character*)state.ActorAddress);
+                }
+            }
+            var fromCutscene = objectIndex >= 200;
+            var now = Environment.TickCount64;
+
+            if (swaps.Count == 0)
+            {
+                var prevRemoved = ClearPenumbraTempModForActor(objectIndex, characterName);
+                if (prevRemoved && triggerRedraw)
+                    TriggerSafeObjectRedraw(objectIndex, state.ActorAddress);
+
+                if (skippedSharedGlobalHumanPaths)
+                {
+                    _log.Debug($"BoneForge skipped global Human Penumbra swap for '{safeTagName}' on shared collection '{collName}' (assign an Individual collection in Penumbra to isolate per-actor).");
+                    return (true, collName, $"Skipped global Human skeleton swap in shared collection '{collName}' (assign an Individual collection in Penumbra for '{safeTagName}').", prevRemoved);
+                }
+
+                return (true, collName, $"No Penumbra file swaps required for '{safeTagName}'.", prevRemoved);
+            }
 
             if (_appliedTempMods.TryGetValue(safeTagName, out var prevMod) &&
                 prevMod.CollectionId == collId &&
                 prevMod.Priority == priority &&
                 SwapsDictionaryEquals(prevMod.Swaps, swaps))
             {
+                _appliedTempMods[safeTagName] = prevMod with
+                {
+                    OwnerActorAddress = state.ActorAddress != nint.Zero ? state.ActorAddress : prevMod.OwnerActorAddress,
+                    OwnerIdentity = state.ActorAddress != nint.Zero ? ownerIdentity : prevMod.OwnerIdentity,
+                    FromCutscene = prevMod.FromCutscene || fromCutscene,
+                    LastSeenActiveTick = now,
+                };
                 if (triggerRedraw)
-                    TriggerSafeObjectRedraw(objectIndex);
+                    TriggerSafeObjectRedraw(objectIndex, state.ActorAddress);
                 return (true, collName, $"Penumbra swap already active for '{safeTagName}' in '{collName}' ({swaps.Count} file swaps).", false);
             }
 
-            if (prevMod.Tag is not null)
+            if (prevMod is not null)
             {
                 try
                 {
@@ -238,21 +334,21 @@ public sealed partial class PenumbraGlamourerIpc
                 if (rc != 0)
                 {
                     rc = _penumbraAddTempModAll.InvokeFunc(modTag, swaps, string.Empty, priority);
-                    _appliedTempMods[safeTagName] = (modTag, Guid.Empty, priority, swaps);
+                    _appliedTempMods[safeTagName] = new AppliedTempModEntry(modTag, Guid.Empty, priority, swaps, state.ActorAddress, ownerIdentity, fromCutscene, now);
                 }
                 else
                 {
-                    _appliedTempMods[safeTagName] = (modTag, collId, priority, swaps);
+                    _appliedTempMods[safeTagName] = new AppliedTempModEntry(modTag, collId, priority, swaps, state.ActorAddress, ownerIdentity, fromCutscene, now);
                 }
             }
             else
             {
                 rc = _penumbraAddTempModAll.InvokeFunc(modTag, swaps, string.Empty, priority);
-                _appliedTempMods[safeTagName] = (modTag, Guid.Empty, priority, swaps);
+                _appliedTempMods[safeTagName] = new AppliedTempModEntry(modTag, Guid.Empty, priority, swaps, state.ActorAddress, ownerIdentity, fromCutscene, now);
             }
 
             if (triggerRedraw)
-                TriggerSafeObjectRedraw(objectIndex);
+                TriggerSafeObjectRedraw(objectIndex, state.ActorAddress);
 
             return rc == 0
                 ? (true, collName, $"Penumbra now recognizes '{safeTagName}' as Human ({humanBaseCode}) in '{collName}' ({swaps.Count} file swaps).", true)
@@ -570,7 +666,12 @@ public sealed partial class PenumbraGlamourerIpc
         return (defaultKit, isMale ? "Default (Male -> TBSE)" : "Default (Female -> Bibo+)");
     }
 
-    internal bool ApplyDesignModsToCollection(Guid collectionId, CompiledGlamourerOverride compiled)
+    internal bool ApplyDesignModsToCollection(
+        Guid collectionId,
+        CompiledGlamourerOverride compiled,
+        nint ownerActorAddress = 0,
+        ActorSlotIdentity ownerIdentity = default,
+        bool fromCutscene = false)
     {
         if (!IsPenumbraAvailable || collectionId == Guid.Empty)
             return false;
@@ -579,6 +680,7 @@ public sealed partial class PenumbraGlamourerIpc
         {
             if (_appliedTempModSettingsSigByCollection.Remove(collectionId))
             {
+                _appliedTempModSettingsMetaByCollection.Remove(collectionId);
                 try { _penumbraRemoveAllTempModSettings.InvokeFunc(collectionId, BoneForgeTempModSettingKey); }
                 catch { /* ignore */ }
                 return true;
@@ -586,9 +688,12 @@ public sealed partial class PenumbraGlamourerIpc
             return false;
         }
 
+        var now = Environment.TickCount64;
         if (_appliedTempModSettingsSigByCollection.TryGetValue(collectionId, out var prevSig) &&
             string.Equals(prevSig, compiled.ModsSignature, StringComparison.Ordinal))
         {
+            if (ownerActorAddress != nint.Zero)
+                _appliedTempModSettingsMetaByCollection[collectionId] = new AppliedTempModSettingsMeta(ownerActorAddress, ownerIdentity, fromCutscene, now);
             return false;
         }
 
@@ -606,6 +711,7 @@ public sealed partial class PenumbraGlamourerIpc
                     BoneForgeTempModSettingKey);
             }
             _appliedTempModSettingsSigByCollection[collectionId] = compiled.ModsSignature;
+            _appliedTempModSettingsMetaByCollection[collectionId] = new AppliedTempModSettingsMeta(ownerActorAddress, ownerIdentity, fromCutscene, now);
             return true;
         }
         catch (Exception ex)

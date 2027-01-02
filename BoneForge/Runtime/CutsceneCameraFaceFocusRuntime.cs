@@ -58,6 +58,8 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
 
     private readonly record struct ActorScaledBounds(
         Vector3 BottomWorld,
+        Vector3 WaistWorld,
+        Vector3 ChestWorld,
         Vector3 FaceWorld,
         Vector3 TopWorld,
         float ScaleX);
@@ -67,6 +69,10 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         public nint ActorAddress;
         public Vector3 BaseWorldBottom;
         public Vector3 RenderedWorldBottom;
+        public Vector3 BaseWorldWaist;
+        public Vector3 RenderedWorldWaist;
+        public Vector3 BaseWorldChest;
+        public Vector3 RenderedWorldChest;
         public Vector3 BaseWorldFace;
         public Vector3 RenderedWorldFace;
         public Vector3 BaseWorldTop;
@@ -107,39 +113,47 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
     private Vector3 _anchorRawPos;
     private Vector3 _anchorRawForward;
     private float _anchorRawFoV;
+    private bool _isCameraMoving;
+    private int _consecutiveMovingFrames;
     private float _staticStableSeconds;
-    private float _postMoveCooldownSeconds;
 
-    // Cached unmodified camera frame & frustum for post-BoneForge re-sync and in-frame subject checks
-    private nint _lastActiveSceneCamPtr;
-    private Vector3 _lastRawCamPos;
-    private Vector3 _lastRawUp = Vector3.UnitY;
-    private Vector3 _lastRawForward = Vector3.UnitZ;
-    private Vector3 _lastRawRight = Vector3.UnitX;
-    private Vector3 _lastRawTrueUp = Vector3.UnitY;
-    private float _lastRawTanHalfV = 0.414f;
-    private float _lastRawTanHalfH = 0.736f;
     private float _lastFrameDefaultFocusDist = 3.0f;
 
-    // Speaker & Point A -> Point B smooth panning state
+    // Speaker & continuous critically-damped angular spring state
     private string _activeSpeakerKey = string.Empty;
     private nint _activeSpeakerActorAddress;
     private nint _activeSpeakerDrawPtr;
-    private float _silenceGraceSeconds;
+    private float _lingerMissingSeconds;
     private int _lastDialogueCharCount;
+    private bool _hasSettledOnActiveSpeaker;
 
     private bool _hasCurrentAim;
     private bool _returningToVanilla;
     private Vector3 _currentSmoothedDir = Vector3.UnitZ;
-    private bool _panActive;
-    private Vector3 _panStartDir = Vector3.UnitZ;
-    private float _panElapsedSeconds;
-    private float _panDurationSeconds;
-    private bool _lastFrameModifiedCamera;
+    private Vector3 _angularVelocity;
+    private bool _hasLockedTarget;
+    private Vector3 _lockedTargetDir = Vector3.UnitZ;
+    private float _lockedDesiredDist = 3.0f;
+    private Vector3 _lockedCamPos;
+    private float _lockedTanHalfV;
+    private bool _lockedHasCalib;
+    private bool _hasLastWrittenView;
+    private Matrix4x4 _lastWrittenViewMatrix;
+    private Matrix4x4 _lastVanillaViewMatrix;
 
-    // Ground-truth post-render calibration & short-lived Customize+ bone map cache
+    // Ground-truth post-render calibration, Step 1 Penumbra base snapshot, & short-lived Customize+ bone map cache
     private readonly Dictionary<nint, RenderedFaceCalibration> _renderedCalibByDrawPtr = [];
+    private readonly Dictionary<nint, (Vector3 DrawPos, Vector3 DrawScale)> _penumbraBaseTransformByDrawPtr = [];
     private readonly Dictionary<nint, ActorBoneMapCacheEntry> _actorBoneCacheByDrawPtr = [];
+
+    // Cinematic camera scene tracking & hysteresis (main render thread only)
+    private readonly HashSet<string> _cinematicIncludedKeys = new(StringComparer.Ordinal);
+    private readonly List<SpeakerCandidate> _cinematicSceneSubjects = [];
+    private readonly List<(ushort ObjIdx, SpeakerCandidate Candidate)> _cinematicRawSubjects = [];
+    private readonly HashSet<ushort> _cinematicHiddenParents = [];
+    private readonly List<CinematicSubjectBox> _cinematicCandidateBoxes = [];
+    private readonly List<float> _cinematicYawSamples = [];
+    private readonly List<float> _cinematicPitchSamples = [];
 
     // Reusable simulation buffers (zero per-frame heap allocation on main render thread)
     private SimTransform[] _simBase0 = [];
@@ -163,6 +177,8 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
     private static readonly string[] NoseBoneCandidates = ["j_f_hana", "j_f_dm_hana"];
     private static readonly string[] HeadBoneCandidates = ["j_kao"];
     private static readonly string[] NeckBoneCandidates = ["j_kubi"];
+    private static readonly string[] ChestBoneCandidates = ["j_sebo_b", "j_sebo_a", "j_sebo_c", "j_kosi"];
+    private static readonly string[] WaistBoneCandidates = ["j_kosi", "n_hara", "j_sebo_a"];
     private static readonly string[] FootBoneCandidates =
         ["j_asi_e_l", "j_asi_e_r", "j_asi_d_l", "j_asi_d_r", "j_asi_c_l", "j_asi_c_r", "j_asi_b_l", "j_asi_b_r"];
     private static readonly string[] EarCrownBoneCandidates =
@@ -245,6 +261,16 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             }
 
             var rawView = (Matrix4x4)gsc->ViewMatrix;
+            if (_hasLastWrittenView && MatricesNearlyEqual(rawView, _lastWrittenViewMatrix))
+            {
+                rawView = _lastVanillaViewMatrix;
+            }
+            else
+            {
+                _lastVanillaViewMatrix = rawView;
+                _hasLastWrittenView = false;
+            }
+
             rawView.M44 = 1f;
             if (!TryExtractCameraBasis(gsc, rawView, out var rawPos, out var rawForward, out var rawUp, out var defaultFocusDist))
             {
@@ -258,21 +284,10 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             var dt = ComputeDeltaSeconds();
 
             var shotState = UpdateStaticFrameDetector(rawPos, rawForward, rawFoV, dt);
-            _lastActiveSceneCamPtr = (nint)gsc;
-            _lastRawCamPos = rawPos;
-            _lastRawForward = rawForward;
-            _lastRawUp = rawUp;
-            _lastRawRight = rawRight;
-            _lastRawTrueUp = rawTrueUp;
-            _lastRawTanHalfV = tanHalfV;
-            _lastRawTanHalfH = tanHalfH;
             _lastFrameDefaultFocusDist = defaultFocusDist;
 
             if (shotState == CameraShotState.HardCut)
-            {
-                _lastFrameModifiedCamera = false;
                 return ret;
-            }
 
             // When the camera starts moving/panning on the same shot without a hard cut, smoothly pan
             // back to vanilla instead of snapping/cutting back to default position.
@@ -280,39 +295,30 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             {
                 ClearActiveSpeakerOnly();
                 if (!_hasCurrentAim)
-                {
-                    _lastFrameModifiedCamera = false;
                     return ret;
-                }
 
-                if (!_returningToVanilla)
-                {
-                    _returningToVanilla = true;
-                    StartPanToNewTarget(_currentSmoothedDir, forceSmoothReturn: true);
-                }
+                _returningToVanilla = true;
 
                 var returnDir = AdvanceSmoothPan(rawForward, rawForward, dt, forceSmoothReturn: true);
-                if (IsNearlyAligned(returnDir, rawForward, 0.0012f))
+                if (IsNearlyAligned(returnDir, rawForward, 0.0009f) && _angularVelocity.LengthSquared() < 0.002f)
                 {
                     _hasCurrentAim = false;
-                    _panActive = false;
+                    _angularVelocity = Vector3.Zero;
                     _returningToVanilla = false;
-                    _lastFrameModifiedCamera = false;
+                    RestoreVanillaViewMatrixIfLeftDirty(gsc);
                     return ret;
                 }
 
                 ApplyLookDirectionToSceneCamera(gsc, rawPos, returnDir, rawUp, defaultFocusDist);
-                _lastFrameModifiedCamera = true;
                 return ret;
             }
 
-            // Static or slow-zoom frame: wait briefly before acquiring a speaker, while continuing
-            // any in-progress return pan seamlessly so there is never a snap.
+            // Static or slow-zoom frame: resolve speaking humanoid or linger smoothly once they stop speaking.
             var resolved = false;
             var desiredDir = rawForward;
             var desiredDist = defaultFocusDist;
 
-            if (_staticStableSeconds >= 0.04f && _postMoveCooldownSeconds <= 0f)
+            if (_staticStableSeconds >= 0.04f)
             {
                 resolved = TryResolveSpeakingFrameDirection(
                     rawPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH, dt,
@@ -320,19 +326,11 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             }
 
             if (!resolved && !_hasCurrentAim)
-            {
-                _lastFrameModifiedCamera = false;
                 return ret;
-            }
 
             if (!resolved)
             {
-                if (!_returningToVanilla)
-                {
-                    _returningToVanilla = true;
-                    StartPanToNewTarget(_currentSmoothedDir, forceSmoothReturn: false);
-                }
-
+                _returningToVanilla = true;
                 desiredDir = rawForward;
                 desiredDist = defaultFocusDist;
             }
@@ -341,19 +339,22 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 _returningToVanilla = false;
             }
 
-            var smoothedDir = AdvanceSmoothPan(desiredDir, rawForward, dt, forceSmoothReturn: _returningToVanilla && _postMoveCooldownSeconds > 0f);
+            var smoothedDir = AdvanceSmoothPan(
+                desiredDir,
+                rawForward,
+                dt,
+                forceSmoothReturn: _returningToVanilla);
 
-            if (!resolved && IsNearlyAligned(smoothedDir, rawForward, 0.0008f))
+            if (!resolved && IsNearlyAligned(smoothedDir, rawForward, 0.0008f) && _angularVelocity.LengthSquared() < 0.002f)
             {
                 _hasCurrentAim = false;
-                _panActive = false;
+                _angularVelocity = Vector3.Zero;
                 _returningToVanilla = false;
-                _lastFrameModifiedCamera = false;
+                RestoreVanillaViewMatrixIfLeftDirty(gsc);
                 return ret;
             }
 
             ApplyLookDirectionToSceneCamera(gsc, rawPos, smoothedDir, rawUp, desiredDist);
-            _lastFrameModifiedCamera = true;
         }
         catch
         {
@@ -361,70 +362,6 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         }
 
         return ret;
-    }
-
-    /// <summary>
-    /// Re-applies the active view matrix after BeforeRender has updated Customize+ / BoneForge
-    /// draw scales and Havok poses without advancing the pan timer or motion state machine.
-    /// </summary>
-    public void RefreshAfterBoneUpdates()
-    {
-        if (_disposed || !_config.EnableCutsceneSpeakerFaceFocus || !_lastFrameModifiedCamera)
-            return;
-
-        try
-        {
-            var sceneCamMgr = SceneCameraManager.Instance();
-            if (sceneCamMgr == null)
-                return;
-
-            var gsc = sceneCamMgr->CurrentCamera;
-            if (gsc == null || (nint)gsc != _lastActiveSceneCamPtr || gsc->RenderCamera == null)
-                return;
-
-            if (!_hasCurrentAim)
-                return;
-
-            Vector3 dirToApply;
-            var distToApply = _lastFrameDefaultFocusDist;
-
-            if (!_returningToVanilla &&
-                !string.IsNullOrEmpty(_activeSpeakerKey) &&
-                TryGetFreshSpeakerBounds(_lastRawCamPos, _lastRawForward, out var freshBounds))
-            {
-                ComputeOptimalFramingDirection(
-                    _lastRawCamPos,
-                    _lastRawForward,
-                    _lastRawUp,
-                    _lastRawTanHalfV,
-                    freshBounds,
-                    out var freshDesiredDir,
-                    out distToApply);
-
-                if (_panActive && _panDurationSeconds > 0.001f)
-                {
-                    var u = Math.Clamp(_panElapsedSeconds / _panDurationSeconds, 0f, 1f);
-                    var ease = u * u * (3f - 2f * u);
-                    dirToApply = SlerpDirection(_panStartDir, freshDesiredDir, ease);
-                    _currentSmoothedDir = dirToApply;
-                }
-                else
-                {
-                    dirToApply = freshDesiredDir;
-                    _currentSmoothedDir = dirToApply;
-                }
-            }
-            else
-            {
-                dirToApply = _currentSmoothedDir;
-            }
-
-            ApplyLookDirectionToSceneCamera(gsc, _lastRawCamPos, dirToApply, _lastRawUp, distToApply);
-        }
-        catch
-        {
-            // Ignore transient refresh failures.
-        }
     }
 
     /// <summary>
@@ -464,11 +401,19 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 return;
 
             var charaBase = (CharacterBase*)drawObj;
+            if (!IsActorHumanForCameraFocus(matchedObj, charaBase))
+                return;
+
             var cbPtr = (nint)charaBase;
             if (!TryReadLiveRenderedBounds(matchedObj, charaBase, out var renderedBounds))
                 return;
 
-            if (!TryComputeBaseBoundsFromLocalPoseOnly(matchedObj, charaBase, out var baseBounds))
+            var penumbraBaseOverride = _penumbraBaseTransformByDrawPtr.TryGetValue(cbPtr, out var preRec)
+                ? preRec
+                : ((Vector3 DrawPos, Vector3 DrawScale)?)null;
+            var activeBones = ResolveActiveBoneMapForActor(matchedObj, charaBase);
+
+            if (!TryComputeBaseBoundsFromLocalPoseOnly(matchedObj, charaBase, activeBones, out var baseBounds, penumbraBaseOverride))
                 return;
 
             var now = Environment.TickCount64;
@@ -480,6 +425,10 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 ActorAddress = (nint)matchedObj,
                 BaseWorldBottom = baseBounds.BottomWorld,
                 RenderedWorldBottom = renderedBounds.BottomWorld,
+                BaseWorldWaist = baseBounds.WaistWorld,
+                RenderedWorldWaist = renderedBounds.WaistWorld,
+                BaseWorldChest = baseBounds.ChestWorld,
+                RenderedWorldChest = renderedBounds.ChestWorld,
                 BaseWorldFace = baseBounds.FaceWorld,
                 RenderedWorldFace = renderedBounds.FaceWorld,
                 BaseWorldTop = baseBounds.TopWorld,
@@ -535,8 +484,9 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             _anchorRawPos = rawPos;
             _anchorRawForward = rawForward;
             _anchorRawFoV = rawFoV;
+            _isCameraMoving = false;
+            _consecutiveMovingFrames = 0;
             _staticStableSeconds = 0f;
-            _postMoveCooldownSeconds = 0f;
             return CameraShotState.StaticOrSlowZoom;
         }
 
@@ -550,54 +500,95 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         _prevRawFoV = rawFoV;
 
         // Hard camera cut: discard previous shot state so the new shot starts cleanly from vanilla framing.
-        if (posDelta > 0.14f || angleDelta > 0.10f || fovDelta > 0.04f)
+        if (posDelta > 0.16f || angleDelta > 0.12f || fovDelta > 0.05f)
         {
             _anchorRawPos = rawPos;
             _anchorRawForward = rawForward;
             _anchorRawFoV = rawFoV;
+            _isCameraMoving = false;
+            _consecutiveMovingFrames = 0;
             _staticStableSeconds = 0f;
-            _postMoveCooldownSeconds = 0f;
             _lastDialogueCharCount = 0;
             ClearPanAndSpeakerState();
             return CameraShotState.HardCut;
         }
 
-        // Decompose position movement into dolly (zoom push-in/pull-out along look axis) vs lateral motion.
+        var invDt = 1f / MathF.Max(dt, 1e-3f);
         var dollyDelta = MathF.Abs(Vector3.Dot(stepDelta, rawForward));
         var lateralDelta = (stepDelta - rawForward * Vector3.Dot(stepDelta, rawForward)).Length();
+        var angSpeed = angleDelta * invDt;
+        var latSpeed = lateralDelta * invDt;
+        var dollySpeed = dollyDelta * invDt;
+        var fovSpeed = fovDelta * invDt;
+
+        // Once a moving/panning camera is confirmed, keep yielding cleanly until the camera settles for 0.15s.
+        if (_isCameraMoving)
+        {
+            _anchorRawPos = rawPos;
+            _anchorRawForward = rawForward;
+            _anchorRawFoV = rawFoV;
+
+            var stillMoving =
+                angSpeed > 0.045f ||
+                latSpeed > 0.06f ||
+                dollySpeed > 0.25f ||
+                fovSpeed > 0.03f;
+
+            if (stillMoving)
+            {
+                _staticStableSeconds = 0f;
+                return CameraShotState.Moving;
+            }
+
+            _staticStableSeconds = MathF.Min(10f, _staticStableSeconds + dt);
+            if (_staticStableSeconds < 0.15f)
+                return CameraShotState.Moving;
+
+            _isCameraMoving = false;
+            _consecutiveMovingFrames = 0;
+            return CameraShotState.StaticOrSlowZoom;
+        }
 
         var anchorDelta = rawPos - _anchorRawPos;
         var anchorLateralDrift = (anchorDelta - _anchorRawForward * Vector3.Dot(anchorDelta, _anchorRawForward)).Length();
         var anchorAngleDrift = AngleBetweenDirections(rawForward, _anchorRawForward);
 
-        // Moving camera detection (pans, orbits, cranes, shakes, or fast zooms):
-        // Note: slow zooms along rawForward (small dollyDelta / slow FoV zoom without angle or lateral shift)
-        // are allowed to remain locked so we never fight or constantly reset on slow cutscene zoom-ins!
-        if (angleDelta > 0.0012f ||
-            lateralDelta > 0.0015f ||
-            dollyDelta > 0.012f ||
-            fovDelta > 0.0018f ||
-            anchorAngleDrift > 0.008f ||
-            anchorLateralDrift > 0.012f)
-        {
-            _anchorRawPos = rawPos;
-            _anchorRawForward = rawForward;
-            _anchorRawFoV = rawFoV;
-            _staticStableSeconds = 0f;
-            _postMoveCooldownSeconds = 0.20f;
-            return CameraShotState.Moving;
-        }
+        // Decaying sliding-window thresholds allow slow cutscene dolly/FoV zoom-ins (even with slight
+        // tracking curvature) to stay smooth without tripping Moving or snapping mid-zoom.
+        var exceedsMoveThreshold =
+            angSpeed > 0.22f ||
+            latSpeed > 0.55f ||
+            dollySpeed > 3.5f ||
+            fovSpeed > 0.35f ||
+            anchorAngleDrift > 0.18f ||
+            anchorLateralDrift > 0.35f;
 
-        // Allow continuous slow zoom-in/out along the gaze axis or slow FoV zoom to glide without tripping anchor drift.
-        if (dollyDelta > 0.0001f || fovDelta > 0.00005f)
+        if (exceedsMoveThreshold)
         {
-            var dollyProj = Vector3.Dot(rawPos - _anchorRawPos, _anchorRawForward);
-            _anchorRawPos += _anchorRawForward * dollyProj;
-            _anchorRawFoV = rawFoV;
+            _consecutiveMovingFrames++;
+            if (_consecutiveMovingFrames >= 6)
+            {
+                _isCameraMoving = true;
+                _anchorRawPos = rawPos;
+                _anchorRawForward = rawForward;
+                _anchorRawFoV = rawFoV;
+                _staticStableSeconds = 0f;
+                return CameraShotState.Moving;
+            }
+        }
+        else
+        {
+            _consecutiveMovingFrames = 0;
+
+            var decayAlpha = 1f - MathF.Exp(-dt * 2.5f);
+            _anchorRawPos = Vector3.Lerp(_anchorRawPos, rawPos, decayAlpha);
+            var lerpedFwd = Vector3.Lerp(_anchorRawForward, rawForward, decayAlpha);
+            if (lerpedFwd.LengthSquared() > 1e-6f)
+                _anchorRawForward = Vector3.Normalize(lerpedFwd);
+            _anchorRawFoV += (rawFoV - _anchorRawFoV) * decayAlpha;
         }
 
         _staticStableSeconds = MathF.Min(10f, _staticStableSeconds + dt);
-        _postMoveCooldownSeconds = MathF.Max(0f, _postMoveCooldownSeconds - dt);
         return CameraShotState.StaticOrSlowZoom;
     }
 
@@ -621,18 +612,29 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             _lastDialogueCharCount = dialogueCharCount;
 
         var candidate = FindSpeakingActor(
-            camPos, rawForward, rawRight, rawTrueUp, tanHalfV, tanHalfH,
-            hasTalkBox, speakerName, hasSubtitle);
+            camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH,
+            hasTalkBox, speakerName, hasSubtitle, out var nonHumanSpeakerDetected);
+
+        if (nonHumanSpeakerDetected)
+        {
+            _lingerMissingSeconds = 0f;
+            ClearActiveSpeakerOnly();
+            return false;
+        }
+
         if (candidate is not null)
         {
-            _silenceGraceSeconds = 0f;
+            _lingerMissingSeconds = 0f;
             var matched = candidate.Value;
             if (!string.Equals(_activeSpeakerKey, matched.SpeakerKey, StringComparison.Ordinal))
             {
                 _activeSpeakerKey = matched.SpeakerKey;
                 _activeSpeakerActorAddress = matched.ActorAddress;
                 _activeSpeakerDrawPtr = matched.DrawPtr;
-                StartPanToNewTarget(_hasCurrentAim ? _currentSmoothedDir : rawForward, forceSmoothReturn: false);
+                _hasLockedTarget = false;
+                _lockedHasCalib = false;
+                _hasSettledOnActiveSpeaker = false;
+                EnsureSpringInitialized(rawForward);
             }
             else
             {
@@ -640,41 +642,104 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 _activeSpeakerDrawPtr = matched.DrawPtr;
             }
 
-            if (ComputeOptimalFramingDirection(camPos, rawForward, rawUp, tanHalfV, matched.Bounds, out desiredDir, out desiredDist))
+            var framed = _config.EnableCutsceneCinematicCamera
+                ? ComputeCinematicFramingDirection(
+                    camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH,
+                    in matched, _cinematicSceneSubjects, out desiredDir, out desiredDist)
+                : ComputeOptimalFramingDirection(
+                    camPos, rawForward, rawUp, tanHalfV, matched.Bounds, out desiredDir, out desiredDist);
+
+            if (framed)
+            {
+                if (IsNearlyAligned(_currentSmoothedDir, desiredDir, 0.045f) && _angularVelocity.LengthSquared() < 0.05f)
+                    _hasSettledOnActiveSpeaker = true;
+
+                var hasCalib = _renderedCalibByDrawPtr.ContainsKey(matched.DrawPtr);
+                StabilizeTargetDirection(camPos, tanHalfV, hasCalib, ref desiredDir, ref desiredDist);
                 return true;
+            }
         }
 
-        // Keep focus steady while Talk / TalkSubtitle stays open for our previously matched speaker,
-        // provided they remain inside the vanilla frame.
-        if ((hasTalkBox || hasSubtitle) &&
-            !string.IsNullOrEmpty(_activeSpeakerKey) &&
-            (string.IsNullOrEmpty(speakerName) || IsUnknownSpeakerName(speakerName)) &&
-            TryGetFreshSpeakerBounds(camPos, rawForward, out var heldBounds) &&
-            IsActorBoundsInVanillaFrame(camPos, rawForward, rawRight, rawTrueUp, tanHalfV, tanHalfH, in heldBounds) &&
-            ComputeOptimalFramingDirection(camPos, rawForward, rawUp, tanHalfV, heldBounds, out desiredDir, out desiredDist))
-        {
-            _silenceGraceSeconds = 0f;
-            return true;
-        }
-
-        // Brief grace window between consecutive voiced lines so the camera doesn't bob needlessly.
+        // Linger smoothly on the last focused humanoid subject when they stop speaking (do not snap back to default).
         if (!string.IsNullOrEmpty(_activeSpeakerKey))
         {
-            _silenceGraceSeconds += dt;
-            if (_silenceGraceSeconds < 0.45f &&
-                TryGetFreshSpeakerBounds(camPos, rawForward, out var graceBounds) &&
-                IsActorBoundsInVanillaFrame(camPos, rawForward, rawRight, rawTrueUp, tanHalfV, tanHalfH, in graceBounds) &&
-                ComputeOptimalFramingDirection(camPos, rawForward, rawUp, tanHalfV, graceBounds, out desiredDir, out desiredDist))
+            if (TryGetFreshSpeakerBounds(camPos, rawForward, rawUp, out var lingerBounds))
             {
+                var lingerCandidate = new SpeakerCandidate(_activeSpeakerKey, _activeSpeakerActorAddress, _activeSpeakerDrawPtr, lingerBounds);
+                if (_config.EnableCutsceneCinematicCamera)
+                    CollectCinematicSceneSubjects(camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH, _activeSpeakerKey, in lingerCandidate);
+
+                var lingerFramed = _config.EnableCutsceneCinematicCamera
+                    ? ComputeCinematicFramingDirection(
+                        camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH,
+                        in lingerCandidate, _cinematicSceneSubjects, out desiredDir, out desiredDist)
+                    : ComputeOptimalFramingDirection(
+                        camPos, rawForward, rawUp, tanHalfV, lingerBounds, out desiredDir, out desiredDist);
+
+                if (lingerFramed)
+                {
+                    _lingerMissingSeconds = 0f;
+                    if (IsNearlyAligned(_currentSmoothedDir, desiredDir, 0.045f) && _angularVelocity.LengthSquared() < 0.05f)
+                        _hasSettledOnActiveSpeaker = true;
+
+                    var hasCalib = _activeSpeakerDrawPtr != nint.Zero && _renderedCalibByDrawPtr.ContainsKey(_activeSpeakerDrawPtr);
+                    StabilizeTargetDirection(camPos, tanHalfV, hasCalib, ref desiredDir, ref desiredDist);
+                    return true;
+                }
+            }
+
+            if (_hasLockedTarget && _lingerMissingSeconds < 1.5f)
+            {
+                _lingerMissingSeconds += dt;
+                desiredDir = _lockedTargetDir;
+                desiredDist = _lockedDesiredDist;
                 return true;
             }
 
             ClearActiveSpeakerOnly();
-            if (_hasCurrentAim)
-                StartPanToNewTarget(_currentSmoothedDir, forceSmoothReturn: false);
         }
 
         return false;
+    }
+
+    private void StabilizeTargetDirection(
+        Vector3 camPos,
+        float tanHalfV,
+        bool hasCalib,
+        ref Vector3 desiredDir,
+        ref float desiredDist)
+    {
+        if (_config.EnableCutsceneCinematicCamera)
+        {
+            _hasLockedTarget = true;
+            _lockedTargetDir = desiredDir;
+            _lockedDesiredDist = desiredDist;
+            _lockedCamPos = camPos;
+            _lockedTanHalfV = tanHalfV;
+            _lockedHasCalib = hasCalib;
+            return;
+        }
+
+        var isActivelyZooming = Vector3.DistanceSquared(camPos, _lockedCamPos) > 0.00008f ||
+                                MathF.Abs(tanHalfV - _lockedTanHalfV) > 0.001f;
+        var newlyCalibrated = hasCalib && !_lockedHasCalib;
+
+        if (!_hasLockedTarget ||
+            isActivelyZooming ||
+            newlyCalibrated ||
+            AngleBetweenDirections(_lockedTargetDir, desiredDir) > 0.045f)
+        {
+            _hasLockedTarget = true;
+            _lockedTargetDir = desiredDir;
+            _lockedDesiredDist = desiredDist;
+            _lockedCamPos = camPos;
+            _lockedTanHalfV = tanHalfV;
+            _lockedHasCalib = hasCalib;
+            return;
+        }
+
+        desiredDir = _lockedTargetDir;
+        desiredDist = _lockedDesiredDist;
     }
 
     private float GetEffectivePanSeconds(bool forceSmoothReturn)
@@ -683,25 +748,27 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         if (_config.EnableCutsceneDynamicPanTime)
         {
             var t = Math.Clamp((_lastDialogueCharCount - 8) / 210f, 0f, 1f);
-            sec = Math.Clamp(0.45f + t * (5.00f - 0.45f), 0.45f, 5.00f);
+            sec = Math.Clamp(0.65f + t * (10.00f - 0.65f), 0.65f, 10.00f);
         }
         else
         {
-            sec = Math.Clamp(_config.CutsceneSpeakerFaceFocusPanSeconds, 0f, 5f);
+            sec = Math.Clamp(_config.CutsceneSpeakerFaceFocusPanSeconds, 0f, 10f);
         }
 
-        return forceSmoothReturn ? MathF.Max(sec, 0.45f) : sec;
+        if (_config.EnableCutsceneCinematicCamera && _hasSettledOnActiveSpeaker && !forceSmoothReturn)
+            sec = MathF.Min(sec, 1.35f);
+
+        return forceSmoothReturn ? MathF.Max(sec, 0.75f) : sec;
     }
 
-    private void StartPanToNewTarget(Vector3 fromDirection, bool forceSmoothReturn)
+    private void EnsureSpringInitialized(Vector3 fromDirection)
     {
-        var duration = GetEffectivePanSeconds(forceSmoothReturn);
-        _panStartDir = Vector3.Normalize(fromDirection);
-        _currentSmoothedDir = _panStartDir;
+        if (_hasCurrentAim)
+            return;
+
+        _currentSmoothedDir = Vector3.Normalize(fromDirection);
+        _angularVelocity = Vector3.Zero;
         _hasCurrentAim = true;
-        _panElapsedSeconds = 0f;
-        _panDurationSeconds = duration;
-        _panActive = duration > 0.001f;
     }
 
     private Vector3 AdvanceSmoothPan(Vector3 desiredDir, Vector3 rawForward, float dt, bool forceSmoothReturn)
@@ -709,49 +776,380 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         desiredDir = Vector3.Normalize(desiredDir);
 
         if (!_hasCurrentAim)
-            StartPanToNewTarget(rawForward, forceSmoothReturn);
+            EnsureSpringInitialized(rawForward);
 
-        // When Dynamic Pan Time is off, reflect slider adjustments immediately; when Dynamic Pan Time is on
-        // (or when returning smoothly on camera movement), keep the duration selected when the pan began.
-        var activeDuration = _config.EnableCutsceneDynamicPanTime || forceSmoothReturn
-            ? Math.Clamp(_panDurationSeconds, 0f, 5f)
-            : GetEffectivePanSeconds(false);
-
+        var activeDuration = GetEffectivePanSeconds(forceSmoothReturn);
         if (activeDuration <= 0.001f)
         {
-            _panActive = false;
             _currentSmoothedDir = desiredDir;
+            _angularVelocity = Vector3.Zero;
             return desiredDir;
         }
 
-        _panDurationSeconds = activeDuration;
+        // Critically-damped 2nd-order spherical spring (C1 continuous across target switches, zero overshoot).
+        var smoothDuration = Math.Clamp(activeDuration, 0.08f, 10.0f);
+        var omega = 6.5f / smoothDuration;
 
-        if (_panActive)
+        var current = Vector3.Normalize(_currentSmoothedDir);
+        var angle = AngleBetweenDirections(current, desiredDir);
+        if (angle < 0.0005f && (_angularVelocity.LengthSquared() < 0.001f || angle < 0.00015f))
         {
-            _panElapsedSeconds += dt;
-            var u = Math.Clamp(_panElapsedSeconds / _panDurationSeconds, 0f, 1f);
-            var ease = u * u * (3f - 2f * u);
-            var dir = SlerpDirection(_panStartDir, desiredDir, ease);
-            _currentSmoothedDir = dir;
-
-            if (u >= 1f)
-                _panActive = false;
-
-            return dir;
+            _currentSmoothedDir = desiredDir;
+            _angularVelocity = Vector3.Zero;
+            return desiredDir;
         }
 
-        var deltaAngle = AngleBetweenDirections(_currentSmoothedDir, desiredDir);
-        if (deltaAngle > 0.0002f)
+        _angularVelocity -= current * Vector3.Dot(_angularVelocity, current);
+
+        Vector3 errVec;
+        if (angle > 1e-6f)
         {
-            var followRate = Math.Clamp(dt * 12f, 0.05f, 1f);
-            _currentSmoothedDir = SlerpDirection(_currentSmoothedDir, desiredDir, followRate);
+            var cross = Vector3.Cross(current, desiredDir);
+            var crossLenSq = cross.LengthSquared();
+            Vector3 tangentToTarget;
+            if (crossLenSq > 1e-10f)
+            {
+                var rotAxis = cross / MathF.Sqrt(crossLenSq);
+                tangentToTarget = Vector3.Normalize(Vector3.Cross(rotAxis, current));
+            }
+            else
+            {
+                tangentToTarget = MathF.Abs(current.Y) < 0.9f
+                    ? Vector3.Normalize(Vector3.Cross(current, Vector3.UnitY))
+                    : Vector3.Normalize(Vector3.Cross(current, Vector3.UnitX));
+            }
+            errVec = -angle * tangentToTarget;
         }
         else
         {
-            _currentSmoothedDir = desiredDir;
+            errVec = Vector3.Zero;
         }
 
-        return _currentSmoothedDir;
+        var exp = MathF.Exp(-omega * dt);
+        var temp = (_angularVelocity + omega * errVec) * dt;
+        var nextVel = (_angularVelocity - omega * temp) * exp;
+        var nextErr = (errVec + temp) * exp;
+        var deltaTangent = nextErr - errVec;
+
+        var stepAngle = deltaTangent.Length();
+        var nextDir = current;
+        if (stepAngle > 1e-6f)
+        {
+            var stepAxis = Vector3.Cross(current, deltaTangent / stepAngle);
+            var stepAxisLenSq = stepAxis.LengthSquared();
+            if (stepAxisLenSq > 1e-10f)
+            {
+                var q = Quaternion.CreateFromAxisAngle(stepAxis / MathF.Sqrt(stepAxisLenSq), stepAngle);
+                nextDir = Vector3.Normalize(Vector3.Transform(current, q));
+                nextVel = Vector3.Transform(nextVel, q);
+            }
+        }
+
+        nextVel -= nextDir * Vector3.Dot(nextVel, nextDir);
+        _currentSmoothedDir = nextDir;
+        _angularVelocity = nextVel;
+        return nextDir;
+    }
+
+    private readonly record struct CinematicSubjectBox(
+        string SpeakerKey,
+        float RelYaw,
+        float PitchMidBody,
+        float YawMin,
+        float YawMax,
+        float PitchMin,
+        float PitchMax,
+        float ScoreWeight);
+
+    private bool ComputeCinematicFramingDirection(
+        Vector3 camPos,
+        Vector3 rawForward,
+        Vector3 rawUp,
+        Vector3 rawRight,
+        Vector3 rawTrueUp,
+        float tanHalfV,
+        float tanHalfH,
+        in SpeakerCandidate primary,
+        IReadOnlyList<SpeakerCandidate> allSubjects,
+        out Vector3 desiredDir,
+        out float desiredDist)
+    {
+        _ = rawTrueUp;
+        if (!ComputeOptimalFramingDirection(camPos, rawForward, rawUp, tanHalfV, primary.Bounds, out var soloDir, out desiredDist))
+        {
+            desiredDir = rawForward;
+            return false;
+        }
+
+        if (allSubjects.Count <= 1)
+        {
+            _cinematicIncludedKeys.Clear();
+            _cinematicIncludedKeys.Add(primary.SpeakerKey);
+            desiredDir = soloDir;
+            return true;
+        }
+
+        var horizonUp = rawUp.LengthSquared() > 1e-6f ? Vector3.Normalize(rawUp) : Vector3.UnitY;
+        var baseRightCandidate = rawRight.LengthSquared() > 1e-6f
+            ? rawRight - horizonUp * Vector3.Dot(rawRight, horizonUp)
+            : Vector3.Cross(rawForward, horizonUp);
+        if (baseRightCandidate.LengthSquared() < 1e-6f)
+            baseRightCandidate = Vector3.Cross(MathF.Abs(horizonUp.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitZ, horizonUp);
+        var baseRight = Vector3.Normalize(baseRightCandidate);
+        var baseFwd = Vector3.Cross(horizonUp, baseRight);
+        if (Vector3.Dot(baseFwd, rawForward) < 0f)
+            baseFwd = -baseFwd;
+        baseFwd = Vector3.Normalize(baseFwd);
+
+        float AngleDiff(float a, float b)
+        {
+            var d = a - b;
+            while (d > MathF.PI) d -= 2f * MathF.PI;
+            while (d < -MathF.PI) d += 2f * MathF.PI;
+            return d;
+        }
+
+        void ProjectAngles(Vector3 worldPt, out float yaw, out float pitch, out float fwdDist)
+        {
+            var rel = worldPt - camPos;
+            var x = Vector3.Dot(rel, baseRight);
+            var z = Vector3.Dot(rel, baseFwd);
+            var y = Vector3.Dot(rel, horizonUp);
+            var horizLen = MathF.Sqrt(x * x + z * z);
+            yaw = MathF.Atan2(x, z);
+            pitch = MathF.Atan2(y, MathF.Max(0.05f, horizLen));
+            fwdDist = z;
+        }
+
+        var soloSx = Vector3.Dot(soloDir, baseRight);
+        var soloSz = Vector3.Dot(soloDir, baseFwd);
+        var soloYaw = MathF.Atan2(soloSx, soloSz);
+        var soloPitch = MathF.Atan2(Vector3.Dot(soloDir, horizonUp), MathF.Max(0.05f, MathF.Sqrt(soloSx * soloSx + soloSz * soloSz)));
+
+        var safeTanHalfV = Math.Clamp(tanHalfV, 0.04f, 4.0f);
+        var safeTanHalfH = Math.Clamp(tanHalfH, 0.04f, 6.0f);
+        var halfFovH = MathF.Atan(0.88f * safeTanHalfH);
+        var halfFovV = MathF.Atan(0.86f * safeTanHalfV);
+
+        ProjectAngles(primary.Bounds.FaceWorld, out var pYaw, out var pPitchFace, out _);
+        ProjectAngles(primary.Bounds.ChestWorld, out _, out var pPitchChest, out _);
+        ProjectAngles(primary.Bounds.WaistWorld, out _, out var pPitchWaist, out var pWaistFwd);
+        ProjectAngles(primary.Bounds.BottomWorld, out _, out var pPitchBottom, out var pBottomFwd);
+        ProjectAngles(primary.Bounds.TopWorld, out _, out var pPitchTop, out _);
+
+        var pFaceDist = MathF.Max(0.3f, Vector3.Distance(camPos, primary.Bounds.FaceWorld));
+        var pHeadPadYaw = MathF.Min(0.20f, MathF.Atan((0.30f * MathF.Max(0.25f, MathF.Abs(primary.Bounds.ScaleX))) / pFaceDist));
+        var maxYawShift = MathF.Max(0.04f, 0.84f * halfFovH - pHeadPadYaw);
+        var pYawMin = -maxYawShift;
+        var pYawMax = +maxYawShift;
+
+        var pEffectiveTop = MathF.Min(MathF.Max(pPitchTop, pPitchFace), pPitchFace + halfFovV * 0.96f);
+        pEffectiveTop = MathF.Max(pEffectiveTop, pPitchFace + 0.01f);
+
+        var pBottomReachable = pBottomFwd > 0.08f && pPitchBottom >= -1.48f && pPitchBottom < pEffectiveTop;
+        var pWaistReachable = pWaistFwd > 0.08f && pPitchWaist >= -1.48f && pPitchWaist < pEffectiveTop;
+
+        float pLowAnchor;
+        if (pBottomReachable && (pEffectiveTop - pPitchBottom) <= 2f * halfFovV)
+            pLowAnchor = pPitchBottom;
+        else if (pWaistReachable && (pEffectiveTop - pPitchWaist) <= 2f * halfFovV)
+            pLowAnchor = pPitchWaist;
+        else if ((pEffectiveTop - pPitchChest) <= 2f * halfFovV)
+            pLowAnchor = pPitchChest;
+        else
+            pLowAnchor = pPitchFace;
+
+        var pPitchMin = Math.Clamp(MathF.Min(pEffectiveTop - halfFovV, soloPitch), -1.45f, 1.45f);
+        var pPitchMax = Math.Clamp(MathF.Max(pLowAnchor + halfFovV, soloPitch), pPitchMin, 1.45f);
+        var pMidBodyPitch = 0.5f * (pEffectiveTop + (pWaistReachable ? pPitchWaist : pPitchChest));
+
+        _cinematicCandidateBoxes.Clear();
+        _cinematicYawSamples.Clear();
+        _cinematicPitchSamples.Clear();
+
+        _cinematicYawSamples.Add(0f);
+        _cinematicPitchSamples.Add(soloPitch);
+
+        for (var i = 0; i < allSubjects.Count; i++)
+        {
+            var s = allSubjects[i];
+            if (string.Equals(s.SpeakerKey, primary.SpeakerKey, StringComparison.Ordinal))
+                continue;
+
+            var sDist = Vector3.Distance(camPos, s.Bounds.FaceWorld);
+            if (!float.IsFinite(sDist) || sDist < 0.2f || sDist > 28f)
+                continue;
+
+            var interDist = Vector3.Distance(s.Bounds.FaceWorld, primary.Bounds.FaceWorld);
+            if (!float.IsFinite(interDist) || interDist > MathF.Max(9.0f, pFaceDist * 1.45f))
+                continue;
+
+            ProjectAngles(s.Bounds.FaceWorld, out var sYaw, out var sPitchFace, out var sFaceFwd);
+            if (sFaceFwd <= 0.08f)
+                continue;
+
+            var sRelYaw = AngleDiff(sYaw, pYaw);
+            if (MathF.Abs(sRelYaw) > 1.85f * halfFovH || MathF.Abs(sPitchFace - soloPitch) > 1.75f * halfFovV)
+                continue;
+
+            ProjectAngles(s.Bounds.TopWorld, out _, out var sPitchTop, out _);
+            ProjectAngles(s.Bounds.ChestWorld, out _, out var sPitchChest, out _);
+            ProjectAngles(s.Bounds.WaistWorld, out _, out var sPitchWaist, out var sWaistFwd);
+
+            var sPadYaw = MathF.Min(0.18f, MathF.Atan((0.26f * MathF.Max(0.25f, MathF.Abs(s.Bounds.ScaleX))) / sDist));
+            var hyst = _cinematicIncludedKeys.Contains(s.SpeakerKey) ? 0.04f : 0f;
+
+            var yawAllow = MathF.Max(0.04f, 0.85f * halfFovH - sPadYaw) + hyst;
+            var syMin = MathF.Max(pYawMin, sRelYaw - yawAllow);
+            var syMax = MathF.Min(pYawMax, sRelYaw + yawAllow);
+            if (syMin > syMax)
+                continue;
+
+            // Scale vertical allowance gently by cos(relYaw) so subjects near left/right screen edges still fit top-to-bottom.
+            var edgePerspectiveScale = Math.Clamp(MathF.Cos(MathF.Min(1.0f, MathF.Abs(sRelYaw) * 0.65f)), 0.78f, 1.0f);
+            var sHalfV = halfFovV * edgePerspectiveScale + hyst * 0.5f;
+
+            var sEffectiveTop = MathF.Min(MathF.Max(sPitchTop, sPitchFace), sPitchFace + sHalfV * 0.96f);
+            sEffectiveTop = MathF.Max(sEffectiveTop, sPitchFace + 0.01f);
+
+            var spTopBound = sEffectiveTop - sHalfV;
+            float spMin;
+            float spMax;
+            var fitsFullTopHalf = false;
+
+            var sWaistReachable = sWaistFwd > 0.08f && sPitchWaist >= -1.48f && sPitchWaist < sEffectiveTop;
+            if (sWaistReachable && (sEffectiveTop - sPitchWaist) <= 2f * sHalfV)
+            {
+                var candMin = MathF.Max(pPitchMin, spTopBound);
+                var candMax = MathF.Min(pPitchMax, sPitchWaist + sHalfV);
+                if (candMin <= candMax)
+                {
+                    spMin = candMin;
+                    spMax = candMax;
+                    fitsFullTopHalf = true;
+                }
+                else
+                {
+                    // Fallback to fitting head + chest if waist cannot simultaneously overlap primary.
+                    spMin = MathF.Max(pPitchMin, spTopBound);
+                    spMax = MathF.Min(pPitchMax, MathF.Min(sPitchChest, sPitchFace - 0.01f) + sHalfV);
+                }
+            }
+            else
+            {
+                var sChestAnchor = MathF.Min(sPitchChest, sPitchFace - 0.01f);
+                spMin = MathF.Max(pPitchMin, spTopBound);
+                spMax = MathF.Min(pPitchMax, sChestAnchor + sHalfV);
+            }
+
+            if (spMin > spMax)
+                continue;
+
+            var sMidBodyPitch = 0.5f * (sEffectiveTop + (fitsFullTopHalf ? sPitchWaist : sPitchChest));
+            var weight = 100f +
+                         (fitsFullTopHalf ? 22f : 0f) +
+                         (hyst > 0f ? 18f : 0f) -
+                         MathF.Abs(sRelYaw) * 8f -
+                         MathF.Abs(sDist - pFaceDist) * 1.5f;
+
+            _cinematicCandidateBoxes.Add(new CinematicSubjectBox(
+                s.SpeakerKey, sRelYaw, sMidBodyPitch, syMin, syMax, spMin, spMax, MathF.Max(10f, weight)));
+
+            _cinematicYawSamples.Add(syMin);
+            _cinematicYawSamples.Add(syMax);
+            _cinematicYawSamples.Add(0.5f * (syMin + syMax));
+
+            _cinematicPitchSamples.Add(spMin);
+            _cinematicPitchSamples.Add(spMax);
+            _cinematicPitchSamples.Add(0.5f * (spMin + spMax));
+        }
+
+        if (_cinematicCandidateBoxes.Count == 0)
+        {
+            _cinematicIncludedKeys.Clear();
+            _cinematicIncludedKeys.Add(primary.SpeakerKey);
+            desiredDir = soloDir;
+            return true;
+        }
+
+        var bestScore = float.NegativeInfinity;
+        var bestGridYaw = 0f;
+        var bestGridPitch = soloPitch;
+
+        for (var yi = 0; yi < _cinematicYawSamples.Count; yi++)
+        {
+            var cy = Math.Clamp(_cinematicYawSamples[yi], pYawMin, pYawMax);
+            for (var pi = 0; pi < _cinematicPitchSamples.Count; pi++)
+            {
+                var cp = Math.Clamp(_cinematicPitchSamples[pi], pPitchMin, pPitchMax);
+                var score = 0f;
+                for (var bi = 0; bi < _cinematicCandidateBoxes.Count; bi++)
+                {
+                    var box = _cinematicCandidateBoxes[bi];
+                    if (cy >= box.YawMin - 1e-4f && cy <= box.YawMax + 1e-4f &&
+                        cp >= box.PitchMin - 1e-4f && cp <= box.PitchMax + 1e-4f)
+                    {
+                        score += box.ScoreWeight;
+                    }
+                }
+
+                // Prefer centering closely on the primary speaker when subject counts tie.
+                score -= MathF.Abs(cy) * 0.8f + MathF.Abs(cp - soloPitch) * 0.8f;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestGridYaw = cy;
+                    bestGridPitch = cp;
+                }
+            }
+        }
+
+        var boxYawLo = pYawMin;
+        var boxYawHi = pYawMax;
+        var boxPitchLo = pPitchMin;
+        var boxPitchHi = pPitchMax;
+        var minIncludedYaw = 0f;
+        var maxIncludedYaw = 0f;
+        var pitchSum = pMidBodyPitch;
+        var pitchCount = 1;
+
+        _cinematicIncludedKeys.Clear();
+        _cinematicIncludedKeys.Add(primary.SpeakerKey);
+
+        for (var bi = 0; bi < _cinematicCandidateBoxes.Count; bi++)
+        {
+            var box = _cinematicCandidateBoxes[bi];
+            if (bestGridYaw < box.YawMin - 1e-4f || bestGridYaw > box.YawMax + 1e-4f ||
+                bestGridPitch < box.PitchMin - 1e-4f || bestGridPitch > box.PitchMax + 1e-4f)
+            {
+                continue;
+            }
+
+            _cinematicIncludedKeys.Add(box.SpeakerKey);
+            boxYawLo = MathF.Max(boxYawLo, box.YawMin);
+            boxYawHi = MathF.Min(boxYawHi, box.YawMax);
+            boxPitchLo = MathF.Max(boxPitchLo, box.PitchMin);
+            boxPitchHi = MathF.Min(boxPitchHi, box.PitchMax);
+
+            if (box.RelYaw < minIncludedYaw) minIncludedYaw = box.RelYaw;
+            if (box.RelYaw > maxIncludedYaw) maxIncludedYaw = box.RelYaw;
+            pitchSum += box.PitchMidBody;
+            pitchCount++;
+        }
+
+        var balancedYaw = 0.5f * (minIncludedYaw + maxIncludedYaw) * 0.78f;
+        var finalRelYaw = boxYawLo <= boxYawHi ? Math.Clamp(balancedYaw, boxYawLo, boxYawHi) : bestGridYaw;
+
+        var avgBodyPitch = pitchSum / pitchCount;
+        var intervalMidPitch = 0.5f * (boxPitchLo + boxPitchHi);
+        var blendedPitch = soloPitch * 0.55f + avgBodyPitch * 0.25f + intervalMidPitch * 0.20f;
+        var finalPitch = boxPitchLo <= boxPitchHi ? Math.Clamp(blendedPitch, boxPitchLo, boxPitchHi) : bestGridPitch;
+        finalPitch = Math.Clamp(finalPitch, -1.45f, 1.45f);
+
+        var finalAbsYaw = soloYaw + finalRelYaw;
+        var horizDir = baseFwd * MathF.Cos(finalAbsYaw) + baseRight * MathF.Sin(finalAbsYaw);
+        desiredDir = Vector3.Normalize(horizDir * MathF.Cos(finalPitch) + horizonUp * MathF.Sin(finalPitch));
+        return IsFinite(desiredDir);
     }
 
     private static bool ComputeOptimalFramingDirection(
@@ -765,61 +1163,101 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
     {
         var horizonUp = rawUp.LengthSquared() > 1e-6f ? Vector3.Normalize(rawUp) : Vector3.UnitY;
         var toFace = bounds.FaceWorld - camPos;
+        var toChest = bounds.ChestWorld - camPos;
+        var toWaist = bounds.WaistWorld - camPos;
         var toBottom = bounds.BottomWorld - camPos;
         var toTop = bounds.TopWorld - camPos;
 
         var faceDist = toFace.Length();
-        if (faceDist <= 0.05f || !IsFinite(toFace) || !IsFinite(toBottom) || !IsFinite(toTop))
+        if (faceDist <= 0.05f ||
+            !IsFinite(toFace) || !IsFinite(toChest) || !IsFinite(toWaist) || !IsFinite(toBottom) || !IsFinite(toTop))
         {
             desiredDir = rawForward;
             desiredDist = 3.0f;
             return false;
         }
 
-        var dirFace = toFace / faceDist;
-        var dirBottom = toBottom.LengthSquared() > 1e-4f ? Vector3.Normalize(toBottom) : dirFace;
-        var dirTop = toTop.LengthSquared() > 1e-4f ? Vector3.Normalize(toTop) : dirFace;
-
-        // Keep horizontal azimuth centered on the speaking actor's live scaled face.
+        // Keep horizontal azimuth centered on the subject's live scaled face.
         var toFaceHoriz = toFace - horizonUp * Vector3.Dot(toFace, horizonUp);
         if (toFaceHoriz.LengthSquared() < 1e-5f)
             toFaceHoriz = rawForward - horizonUp * Vector3.Dot(rawForward, horizonUp);
         if (toFaceHoriz.LengthSquared() < 1e-5f)
         {
-            desiredDir = dirFace;
+            desiredDir = toFace / faceDist;
             desiredDist = MathF.Max(0.5f, faceDist);
             return true;
         }
 
         var horizDir = Vector3.Normalize(toFaceHoriz);
 
-        var elevFace = MathF.Asin(Math.Clamp(Vector3.Dot(dirFace, horizonUp), -0.999f, 0.999f));
-        var elevBottom = MathF.Asin(Math.Clamp(Vector3.Dot(dirBottom, horizonUp), -0.999f, 0.999f));
-        var elevTop = MathF.Asin(Math.Clamp(Vector3.Dot(dirTop, horizonUp), -0.999f, 0.999f));
+        static float ComputeProjElev(Vector3 rel, Vector3 horiz, Vector3 up, float fallbackElev)
+        {
+            var fwd = Vector3.Dot(rel, horiz);
+            var h = Vector3.Dot(rel, up);
+            return fwd > 0.05f ? MathF.Atan2(h, fwd) : fallbackElev;
+        }
 
-        var minElev = MathF.Min(elevBottom, MathF.Min(elevFace, elevTop));
-        var maxElev = MathF.Max(elevTop, elevFace);
+        var faceFwd = MathF.Max(0.05f, Vector3.Dot(toFace, horizDir));
+        var elevFace = MathF.Atan2(Vector3.Dot(toFace, horizonUp), faceFwd);
+        var elevChest = ComputeProjElev(toChest, horizDir, horizonUp, elevFace - 0.35f);
+        var elevWaist = ComputeProjElev(toWaist, horizDir, horizonUp, elevFace - 0.65f);
+        var elevBottom = ComputeProjElev(toBottom, horizDir, horizonUp, elevFace - 1.48f);
+        var elevTop = ComputeProjElev(toTop, horizDir, horizonUp, elevFace + 0.14f);
+
+        var chestToFaceElev = MathF.Max(0.02f, elevFace - elevChest);
+        var maxReasonableCrown = elevFace + MathF.Max(0.12f, chestToFaceElev * 1.15f);
+        var elevHeadTop = Math.Clamp(MathF.Max(elevTop, elevFace), elevFace + 0.01f, maxReasonableCrown);
 
         var safeTanHalfV = Math.Clamp(tanHalfV, 0.04f, 4.0f);
-        var maxHalfSpanRad = MathF.Atan(0.86f * safeTanHalfV);
-        var modelSpan = maxElev - minElev;
+        // Reserve ~7% breathing margin top/bottom so the crown/ears and chest/waist never clip the screen border
+        // while keeping the entire top-half of the subject inside the frame (both looking up and looking down).
+        var edgeMargin = MathF.Atan(0.86f * safeTanHalfV);
+        var fitBudget = 2f * edgeMargin;
+
+        // Only clamp crown height in extreme macro close-ups where head top exceeds nearly half the frame above eyes.
+        var effectiveHeadTop = MathF.Min(elevHeadTop, elevFace + edgeMargin * 0.96f);
+        effectiveHeadTop = MathF.Max(effectiveHeadTop, elevFace + 0.01f);
+
+        var bottomReachable = Vector3.Dot(toBottom, horizDir) > 0.08f && elevBottom >= -1.48f && elevBottom < effectiveHeadTop;
+        var waistReachable = Vector3.Dot(toWaist, horizDir) > 0.08f && elevWaist >= -1.48f && elevWaist < effectiveHeadTop;
+        var chestReachable = Vector3.Dot(toChest, horizDir) > 0.08f && elevChest >= -1.48f && elevChest < effectiveHeadTop;
+
+        var bodySpan = bottomReachable ? (effectiveHeadTop - elevBottom) : float.PositiveInfinity;
+        var topHalfSpan = waistReachable ? (effectiveHeadTop - elevWaist) : float.PositiveInfinity;
+        var headChestSpan = chestReachable ? (effectiveHeadTop - elevChest) : float.PositiveInfinity;
 
         float desiredPitch;
-        if (modelSpan <= 2f * maxHalfSpanRad)
+        if (bodySpan <= fitBudget)
         {
-            // Entire scaled model fits within the frame: center the full body vertically.
-            desiredPitch = 0.5f * (minElev + maxElev);
+            // Whole scaled subject fits vertically: center feet-to-crown inside the frame.
+            desiredPitch = 0.5f * (elevBottom + effectiveHeadTop);
+        }
+        else if (topHalfSpan <= fitBudget)
+        {
+            // Full top half (crown + face + chest + waist) fits inside safe margins:
+            // keep pitch strictly inside [effectiveHeadTop - edgeMargin, elevWaist + edgeMargin] so neither clips.
+            var minSafePitch = effectiveHeadTop - edgeMargin;
+            var maxSafePitch = elevWaist + edgeMargin;
+            var topHalfMid = 0.5f * (effectiveHeadTop + elevWaist);
+            var blendedTopHalf = minSafePitch + (topHalfMid - minSafePitch) * 0.25f;
+            desiredPitch = Math.Clamp(blendedTopHalf, minSafePitch, maxSafePitch);
+        }
+        else if (headChestSpan <= fitBudget)
+        {
+            // Medium close-up: keep both crown and chest strictly inside the vertical safe margins.
+            var minSafePitch = effectiveHeadTop - edgeMargin;
+            var maxSafePitch = elevChest + edgeMargin;
+            desiredPitch = 0.5f * (minSafePitch + maxSafePitch);
         }
         else
         {
-            // Full body exceeds the frame: tilt downward to fit as much of the body as possible,
-            // using the head (crown & face) as the top stopping point inside the upper frame edge.
-            var crownStopPitch = maxElev - MathF.Atan(0.90f * safeTanHalfV);
-            var faceStopPitch = elevFace - MathF.Atan(0.76f * safeTanHalfV);
-            desiredPitch = MathF.Min(elevFace, MathF.Max(crownStopPitch, faceStopPitch));
+            // Tight macro shot where head + chest exceed full vertical FoV: center between chest and head top
+            // while keeping the eyes cleanly visible inside the frame.
+            var macroCenter = chestReachable ? 0.5f * (elevChest + effectiveHeadTop) : elevFace;
+            desiredPitch = Math.Clamp(macroCenter, elevFace - edgeMargin * 0.85f, elevFace + edgeMargin * 0.85f);
         }
 
-        desiredPitch = Math.Clamp(desiredPitch, -1.42f, 1.42f);
+        desiredPitch = Math.Clamp(desiredPitch, -1.48f, 1.48f);
         desiredDir = Vector3.Normalize(horizDir * MathF.Cos(desiredPitch) + horizonUp * MathF.Sin(desiredPitch));
         desiredDist = MathF.Max(0.5f, faceDist);
         return IsFinite(desiredDir);
@@ -828,22 +1266,39 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
     private static bool IsActorBoundsInVanillaFrame(
         Vector3 camPos,
         Vector3 rawForward,
+        Vector3 rawUp,
         Vector3 rawRight,
         Vector3 rawTrueUp,
         float tanHalfV,
         float tanHalfH,
-        in ActorScaledBounds bounds)
+        in ActorScaledBounds bounds,
+        out bool isVerticallyInVanillaFrame,
+        bool extendedHorizFollow = false)
     {
-        var anyInFront = false;
+        isVerticallyInVanillaFrame = false;
+
+        var horizonUp = rawUp.LengthSquared() > 1e-6f ? Vector3.Normalize(rawUp) : Vector3.UnitY;
+        var horizFwdRaw = Vector3.Cross(horizonUp, rawRight);
+        var flatFwdFallback = new Vector3(rawForward.X, 0f, rawForward.Z);
+        var horizFwd = horizFwdRaw.LengthSquared() > 1e-6f
+            ? Vector3.Normalize(horizFwdRaw)
+            : Vector3.Normalize(flatFwdFallback.LengthSquared() > 1e-6f ? flatFwdFallback : rawForward);
+        if (Vector3.Dot(horizFwd, rawForward) < 0f)
+            horizFwd = -horizFwd;
+
+        var anyReachable = false;
         var minNdcX = float.PositiveInfinity;
         var maxNdcX = float.NegativeInfinity;
         var minNdcY = float.PositiveInfinity;
         var maxNdcY = float.NegativeInfinity;
+        var hasVanillaDepth = false;
         var closestDepth = float.PositiveInfinity;
 
         Span<Vector3> samples =
         [
             bounds.BottomWorld,
+            bounds.WaistWorld,
+            bounds.ChestWorld,
             Vector3.Lerp(bounds.BottomWorld, bounds.TopWorld, 0.25f),
             Vector3.Lerp(bounds.BottomWorld, bounds.TopWorld, 0.50f),
             Vector3.Lerp(bounds.BottomWorld, bounds.TopWorld, 0.75f),
@@ -854,46 +1309,64 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         for (var i = 0; i < samples.Length; i++)
         {
             var rel = samples[i] - camPos;
-            var depth = Vector3.Dot(rel, rawForward);
-            if (depth <= 0.15f)
+            var horizDepth = Vector3.Dot(rel, horizFwd);
+            var depthRaw = Vector3.Dot(rel, rawForward);
+            if (horizDepth <= 0.10f)
                 continue;
 
-            anyInFront = true;
-            if (depth < closestDepth)
-                closestDepth = depth;
+            var elevHeight = Vector3.Dot(rel, horizonUp);
+            if (MathF.Abs(MathF.Atan2(elevHeight, horizDepth)) > 1.48f)
+                continue;
+
+            anyReachable = true;
+
+            var pannedDepth = MathF.Sqrt(horizDepth * horizDepth + elevHeight * elevHeight);
+            if (pannedDepth < closestDepth)
+                closestDepth = pannedDepth;
 
             var x = Vector3.Dot(rel, rawRight);
-            var y = Vector3.Dot(rel, rawTrueUp);
-            var ndcX = x / (depth * tanHalfH);
-            var ndcY = y / (depth * tanHalfV);
-
+            var ndcX = x / (pannedDepth * tanHalfH);
             if (ndcX < minNdcX) minNdcX = ndcX;
             if (ndcX > maxNdcX) maxNdcX = ndcX;
-            if (ndcY < minNdcY) minNdcY = ndcY;
-            if (ndcY > maxNdcY) maxNdcY = ndcY;
+
+            if (depthRaw > 0.10f)
+            {
+                hasVanillaDepth = true;
+                var yRaw = Vector3.Dot(rel, rawTrueUp);
+                var ndcY = yRaw / (depthRaw * tanHalfV);
+                if (ndcY < minNdcY) minNdcY = ndcY;
+                if (ndcY > maxNdcY) maxNdcY = ndcY;
+            }
         }
 
-        if (!anyInFront)
+        if (!anyReachable)
             return false;
 
-        // Allow subtle shoulder width at horizontal edges while rejecting any off-screen speaker left/right.
+        // Allow subtle shoulder width at horizontal edges while rejecting off-screen actors far left/right.
+        // In Cinematic mode, allow wider horizontal margin when tracking an already-active moving speaker.
         var bodyPadX = MathF.Min(0.16f, (0.28f * MathF.Max(0.25f, MathF.Abs(bounds.ScaleX))) / (closestDepth * tanHalfH));
-        var horizLimit = 0.98f + bodyPadX;
+        var horizLimit = (extendedHorizFollow ? 1.48f : 0.98f) + bodyPadX;
         if (maxNdcX < -horizLimit || minNdcX > horizLimit)
             return false;
 
-        // Ensure face itself isn't far off-screen horizontally when face is in front.
+        // Ensure face itself isn't far off-screen horizontally using pitch-invariant planar depth
+        // so tall/short subjects far above or below vanilla gaze still pass for vertical up/down panning.
         var faceRel = bounds.FaceWorld - camPos;
-        var faceDepth = Vector3.Dot(faceRel, rawForward);
-        if (faceDepth > 0.15f)
+        var faceHorizDepth = Vector3.Dot(faceRel, horizFwd);
+        if (faceHorizDepth > 0.10f)
         {
-            var faceNdcX = Vector3.Dot(faceRel, rawRight) / (faceDepth * tanHalfH);
+            var faceElevHeight = Vector3.Dot(faceRel, horizonUp);
+            if (MathF.Abs(MathF.Atan2(faceElevHeight, faceHorizDepth)) > 1.48f)
+                return false;
+
+            var facePannedDepth = MathF.Sqrt(faceHorizDepth * faceHorizDepth + faceElevHeight * faceElevHeight);
+            var faceNdcX = Vector3.Dot(faceRel, rawRight) / (facePannedDepth * tanHalfH);
             if (MathF.Abs(faceNdcX) > horizLimit)
                 return false;
         }
 
-        // Body vertical span must overlap the vanilla vertical viewport (tall scaled faces cropped above +1.0 still pass!).
-        return maxNdcY >= -1.04f && minNdcY <= 1.04f;
+        isVerticallyInVanillaFrame = hasVanillaDepth && maxNdcY >= -1.04f && minNdcY <= 1.04f;
+        return true;
     }
 
     private readonly record struct SpeakerCandidate(
@@ -902,17 +1375,97 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         nint DrawPtr,
         ActorScaledBounds Bounds);
 
+    private void CollectCinematicSceneSubjects(
+        Vector3 camPos,
+        Vector3 rawForward,
+        Vector3 rawUp,
+        Vector3 rawRight,
+        Vector3 rawTrueUp,
+        float tanHalfV,
+        float tanHalfH,
+        string primaryKey,
+        in SpeakerCandidate primaryCandidate)
+    {
+        _cinematicSceneSubjects.Clear();
+        _cinematicRawSubjects.Clear();
+        _cinematicHiddenParents.Clear();
+
+        var gom = CSGameObjectManager.Instance();
+        if (gom == null)
+        {
+            _cinematicSceneSubjects.Add(primaryCandidate);
+            return;
+        }
+
+        var sorted = gom->Objects.IndexSorted;
+        for (var i = 0; i < sorted.Length; i++)
+        {
+            var csObj = sorted[i].Value;
+            if (csObj == null || !csObj->IsCharacter() || csObj->RenderFlags != 0)
+                continue;
+
+            var drawObj = csObj->DrawObject;
+            if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
+                continue;
+
+            var charaBase = (CharacterBase*)drawObj;
+            if (!IsActorHumanForCameraFocus(csObj, charaBase))
+                continue;
+
+            var objIdx = csObj->ObjectIndex;
+            if (objIdx is >= 200 and < 240)
+            {
+                var pIdx = ResolveCutsceneParentIndex(objIdx);
+                if (pIdx >= 0 && pIdx < 200)
+                    _cinematicHiddenParents.Add((ushort)pIdx);
+            }
+
+            if (!TryResolveActualScaledBoundsWorld(csObj, charaBase, out var bounds))
+                continue;
+
+            var key = $"0x{(nint)csObj:X}:{objIdx}:{(nint)charaBase->Skeleton:X}";
+            var isPrimary = string.Equals(key, primaryKey, StringComparison.Ordinal);
+            if (!isPrimary && !IsActorBoundsInVanillaFrame(camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH, in bounds, out _, extendedHorizFollow: true))
+                continue;
+
+            _cinematicRawSubjects.Add((objIdx, new SpeakerCandidate(key, (nint)csObj, (nint)charaBase, bounds)));
+        }
+
+        var hasPrimary = false;
+        for (var i = 0; i < _cinematicRawSubjects.Count; i++)
+        {
+            var (objIdx, cand) = _cinematicRawSubjects[i];
+            var isPrimary = string.Equals(cand.SpeakerKey, primaryKey, StringComparison.Ordinal);
+            if (!isPrimary && objIdx < 200 && _cinematicHiddenParents.Contains(objIdx))
+                continue;
+
+            _cinematicSceneSubjects.Add(cand);
+            if (isPrimary)
+                hasPrimary = true;
+        }
+
+        if (!hasPrimary)
+            _cinematicSceneSubjects.Add(primaryCandidate);
+    }
+
     private SpeakerCandidate? FindSpeakingActor(
         Vector3 camPos,
         Vector3 rawForward,
+        Vector3 rawUp,
         Vector3 rawRight,
         Vector3 rawTrueUp,
         float tanHalfV,
         float tanHalfH,
         bool hasTalkBox,
         string speakerName,
-        bool hasSubtitle)
+        bool hasSubtitle,
+        out bool nonHumanSpeakerDetected)
     {
+        nonHumanSpeakerDetected = false;
+        _cinematicSceneSubjects.Clear();
+        _cinematicRawSubjects.Clear();
+        _cinematicHiddenParents.Clear();
+
         var gom = CSGameObjectManager.Instance();
         if (gom == null)
             return null;
@@ -925,6 +1478,12 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
 
         SpeakerCandidate? best = null;
         var bestScore = float.NegativeInfinity;
+        var matchedNonHumanSpeaker = false;
+        var anyHumanLipSync = false;
+        var anyNonHumanLipSync = false;
+
+        SpeakerCandidate? centerFallback = null;
+        var bestCenterScore = float.PositiveInfinity;
 
         var sorted = gom->Objects.IndexSorted;
         for (var i = 0; i < sorted.Length; i++)
@@ -942,19 +1501,102 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
 
             var chara = (Character*)csObj;
             var charaBase = (CharacterBase*)drawObj;
+            var isLipsPlaying = IsCharacterLipSyncActive(chara);
+
+            // Ignore camera panning when the speaking subject is a Demi-Human or Monster (non-regular NPC),
+            // and never choose non-human models as an off-screen center fallback.
+            if (!IsActorHumanForCameraFocus(csObj, charaBase))
+            {
+                if (isLipsPlaying)
+                    anyNonHumanLipSync = true;
+
+                if (hasNamedSpeaker)
+                {
+                    var nonHumanName = ReadActorNameWithParentFallbackSafe(csObj, gom);
+                    if (!string.IsNullOrEmpty(nonHumanName) &&
+                        (string.Equals(nonHumanName, speakerName, StringComparison.OrdinalIgnoreCase) ||
+                         nonHumanName.Contains(speakerName, StringComparison.OrdinalIgnoreCase) ||
+                         speakerName.Contains(nonHumanName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        matchedNonHumanSpeaker = true;
+                    }
+                }
+                continue;
+            }
+
+            if (isLipsPlaying)
+                anyHumanLipSync = true;
+
+            var objIdx = csObj->ObjectIndex;
+            if (objIdx is >= 200 and < 240)
+            {
+                var pIdx = ResolveCutsceneParentIndex(objIdx);
+                if (pIdx >= 0 && pIdx < 200)
+                    _cinematicHiddenParents.Add((ushort)pIdx);
+            }
+
             if (!TryResolveActualScaledBoundsWorld(csObj, charaBase, out var bounds))
                 continue;
 
-            if (!IsActorBoundsInVanillaFrame(camPos, rawForward, rawRight, rawTrueUp, tanHalfV, tanHalfH, in bounds))
-                continue;
+            var candidateKey = $"0x{(nint)csObj:X}:{objIdx}:{(nint)charaBase->Skeleton:X}";
+            var isActiveFollowTarget = _config.EnableCutsceneCinematicCamera &&
+                                       string.Equals(candidateKey, _activeSpeakerKey, StringComparison.Ordinal);
 
-            var isLipsPlaying = IsCharacterLipSyncActive(chara);
+            if (!IsActorBoundsInVanillaFrame(
+                    camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH,
+                    in bounds, out var isVerticallyInFrame,
+                    extendedHorizFollow: isActiveFollowTarget || _config.EnableCutsceneCinematicCamera))
+            {
+                continue;
+            }
+
+            var actorCandidate = new SpeakerCandidate(candidateKey, (nint)csObj, (nint)charaBase, bounds);
+            if (_config.EnableCutsceneCinematicCamera)
+                _cinematicRawSubjects.Add((objIdx, actorCandidate));
+
+            // Strict vanilla check for choosing fallback / non-followed candidates when Cinematic mode widens horizontal sweep.
+            var inStrictVanillaFrame = !isActiveFollowTarget && _config.EnableCutsceneCinematicCamera
+                ? IsActorBoundsInVanillaFrame(camPos, rawForward, rawUp, rawRight, rawTrueUp, tanHalfV, tanHalfH, in bounds, out _)
+                : true;
+
+            // Track closest humanoid in frame (distance + screen-center proximity) for silent stationary shots
+            // or fallback when the named speaker is off-screen.
+            if (inStrictVanillaFrame)
+            {
+                var focusCenter = Vector3.Lerp(bounds.ChestWorld, bounds.FaceWorld, 0.5f);
+                var relCenter = focusCenter - camPos;
+                var depthRawCenter = Vector3.Dot(relCenter, rawForward);
+                var upRawCenter = Vector3.Dot(relCenter, rawTrueUp);
+                var pannedDepthCenter = MathF.Sqrt(MathF.Max(0.0225f, depthRawCenter * depthRawCenter + upRawCenter * upRawCenter));
+                if (pannedDepthCenter > 0.12f)
+                {
+                    var ndcX = Vector3.Dot(relCenter, rawRight) / (pannedDepthCenter * tanHalfH);
+                    var ndcY = upRawCenter / (MathF.Max(0.15f, depthRawCenter > 0.15f ? depthRawCenter : pannedDepthCenter) * tanHalfV);
+                    var camDist = relCenter.Length();
+                    var centerScore = ndcX * ndcX + 0.14f * ndcY * ndcY + MathF.Min(camDist, 25f) * 0.06f;
+                    if (!isVerticallyInFrame)
+                        centerScore += 0.25f;
+                    if (objIdx is >= 200 and < 240)
+                        centerScore -= 0.08f;
+                    if (string.Equals(candidateKey, _activeSpeakerKey, StringComparison.Ordinal))
+                        centerScore -= 0.06f;
+
+                    if (centerScore < bestCenterScore)
+                    {
+                        bestCenterScore = centerScore;
+                        centerFallback = actorCandidate;
+                    }
+                }
+            }
+
             if (requireActiveLips && !isLipsPlaying)
                 continue;
 
             var score = 0f;
 
-            var objIdx = csObj->ObjectIndex;
+            if (isVerticallyInFrame)
+                score += 200f;
+
             if (objIdx is >= 200 and < 240)
                 score += 1500f;
 
@@ -980,6 +1622,10 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                         continue;
                 }
             }
+            else if (!inStrictVanillaFrame)
+            {
+                continue;
+            }
 
             // Favor characters horizontally near the camera's vanilla XZ gaze axis so height scaling never penalizes.
             var toFace = bounds.FaceWorld - camPos;
@@ -994,24 +1640,67 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             var dist = MathF.Max(0.25f, toFace.Length());
             score -= MathF.Min(dist, 40f) * 8f;
 
-            var candidateKey = $"0x{(nint)csObj:X}:{objIdx}:{(nint)charaBase->Skeleton:X}";
             if (string.Equals(candidateKey, _activeSpeakerKey, StringComparison.Ordinal))
                 score += 250f;
 
             if (score > bestScore)
             {
                 bestScore = score;
-                best = new SpeakerCandidate(candidateKey, (nint)csObj, (nint)charaBase, bounds);
+                best = actorCandidate;
             }
         }
 
         if (hasNamedSpeaker && bestScore < 4000f)
+            best = null;
+
+        // Ignore camera panning when the active speaker is a Demi-Human or Monster.
+        if (best is null && (matchedNonHumanSpeaker || (anyNonHumanLipSync && !anyHumanLipSync)))
+        {
+            nonHumanSpeakerDetected = true;
             return null;
+        }
+
+        // When no specific humanoid speaker matched (including stationary shots where no one is talking),
+        // focus the closest humanoid subject inside the frame.
+        if (best is null)
+            best = centerFallback;
+
+        if (_config.EnableCutsceneCinematicCamera && best is { } chosen)
+        {
+            for (var i = 0; i < _cinematicRawSubjects.Count; i++)
+            {
+                var (objIdx, cand) = _cinematicRawSubjects[i];
+                if (!string.Equals(cand.SpeakerKey, chosen.SpeakerKey, StringComparison.Ordinal) &&
+                    objIdx < 200 &&
+                    _cinematicHiddenParents.Contains(objIdx))
+                {
+                    continue;
+                }
+
+                _cinematicSceneSubjects.Add(cand);
+            }
+        }
 
         return best;
     }
 
-    private bool TryGetFreshSpeakerBounds(Vector3 camPos, Vector3 rawForward, out ActorScaledBounds bounds)
+    private static bool IsActorHumanForCameraFocus(CSGameObject* csObj, CharacterBase* charaBase)
+    {
+        if (csObj == null || charaBase == null)
+            return false;
+
+        if (charaBase->GetModelType() != CharacterBase.ModelType.Human)
+            return false;
+
+        var kind = (Dalamud.Game.ClientState.Objects.Enums.ObjectKind)(byte)csObj->ObjectKind;
+        return kind is not (
+            Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Mount or
+            Dalamud.Game.ClientState.Objects.Enums.ObjectKind.FollowMount or
+            Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Companion or
+            Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Ornament);
+    }
+
+    private bool TryGetFreshSpeakerBounds(Vector3 camPos, Vector3 rawForward, Vector3 rawUp, out ActorScaledBounds bounds)
     {
         bounds = default;
         if (_activeSpeakerActorAddress == nint.Zero)
@@ -1036,11 +1725,30 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 return false;
 
             var charaBase = (CharacterBase*)drawObj;
+            if (!IsActorHumanForCameraFocus(csObj, charaBase))
+                return false;
+
             if (!TryResolveActualScaledBoundsWorld(csObj, charaBase, out bounds))
                 return false;
 
-            return Vector3.Dot(bounds.FaceWorld - camPos, rawForward) > 0.05f ||
-                   Vector3.Dot(bounds.BottomWorld - camPos, rawForward) > 0.05f;
+            var horizonUp = rawUp.LengthSquared() > 1e-6f ? Vector3.Normalize(rawUp) : Vector3.UnitY;
+            var toFace = bounds.FaceWorld - camPos;
+            var toFaceHoriz = toFace - horizonUp * Vector3.Dot(toFace, horizonUp);
+            var rawFwdHoriz = rawForward - horizonUp * Vector3.Dot(rawForward, horizonUp);
+
+            if (_config.EnableCutsceneCinematicCamera && toFace.LengthSquared() < 900f)
+            {
+                if ((_hasCurrentAim && Vector3.Dot(toFace, _currentSmoothedDir) > 0.05f) ||
+                    Vector3.Dot(toFace, rawForward) > -0.25f)
+                {
+                    return true;
+                }
+            }
+
+            return Vector3.Dot(toFace, rawForward) > 0.05f ||
+                   Vector3.Dot(bounds.BottomWorld - camPos, rawForward) > 0.05f ||
+                   (rawFwdHoriz.LengthSquared() > 1e-5f && Vector3.Dot(toFaceHoriz, Vector3.Normalize(rawFwdHoriz)) > 0.10f) ||
+                   (_hasCurrentAim && Vector3.Dot(toFace, _currentSmoothedDir) > 0.05f);
         }
 
         return false;
@@ -1217,25 +1925,41 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         {
             var simFaceDelta = simBounds.FaceWorld - baseBounds.FaceWorld;
             var calibFaceDelta = calib.WorldScaleOffset;
+            var simTopDelta = simBounds.TopWorld - baseBounds.TopWorld;
+            var calibTopDelta = calib.RenderedWorldTop - calib.BaseWorldTop;
+            var simChestDelta = simBounds.ChestWorld - baseBounds.ChestWorld;
+            var calibChestDelta = calib.RenderedWorldChest - calib.BaseWorldChest;
+            var simWaistDelta = simBounds.WaistWorld - baseBounds.WaistWorld;
+            var calibWaistDelta = calib.RenderedWorldWaist - calib.BaseWorldWaist;
+            var simBottomDelta = simBounds.BottomWorld - baseBounds.BottomWorld;
+            var calibBottomDelta = calib.RenderedWorldBottom - calib.BaseWorldBottom;
+
+            var maxDeltaSq = MathF.Max(
+                MathF.Max(Vector3.DistanceSquared(calibFaceDelta, simFaceDelta), Vector3.DistanceSquared(calibTopDelta, simTopDelta)),
+                MathF.Max(
+                    MathF.Max(Vector3.DistanceSquared(calibChestDelta, simChestDelta), Vector3.DistanceSquared(calibWaistDelta, simWaistDelta)),
+                    Vector3.DistanceSquared(calibBottomDelta, simBottomDelta)));
 
             // If live rendering showed a meaningful extra scaling/offset not yet captured by the simulated map
             // (e.g. unsaved live edits in Customize+ editor, or an external posing tool like Brio/Ktisis),
             // apply the calibrated world deltas directly on top of the current frame's animated base bounds.
-            if (Vector3.DistanceSquared(calibFaceDelta, simFaceDelta) > 0.00025f)
+            if (maxDeltaSq > 0.00025f)
             {
-                var calBottom = baseBounds.BottomWorld + (calib.RenderedWorldBottom - calib.BaseWorldBottom);
+                var calBottom = baseBounds.BottomWorld + calibBottomDelta;
+                var calWaist = baseBounds.WaistWorld + calibWaistDelta;
+                var calChest = baseBounds.ChestWorld + calibChestDelta;
                 var calFace = baseBounds.FaceWorld + calibFaceDelta;
-                var calTop = baseBounds.TopWorld + (calib.RenderedWorldTop - calib.BaseWorldTop);
-                if (IsFinite(calBottom) && IsFinite(calFace) && IsFinite(calTop))
+                var calTop = baseBounds.TopWorld + calibTopDelta;
+                if (IsFinite(calBottom) && IsFinite(calWaist) && IsFinite(calChest) && IsFinite(calFace) && IsFinite(calTop))
                 {
-                    bounds = new ActorScaledBounds(calBottom, calFace, calTop, simBounds.ScaleX);
+                    bounds = new ActorScaledBounds(calBottom, calWaist, calChest, calFace, calTop, simBounds.ScaleX);
                     return true;
                 }
             }
         }
 
         bounds = simBounds;
-        return IsFinite(bounds.BottomWorld) && IsFinite(bounds.FaceWorld) && IsFinite(bounds.TopWorld);
+        return IsFinite(bounds.BottomWorld) && IsFinite(bounds.WaistWorld) && IsFinite(bounds.ChestWorld) && IsFinite(bounds.FaceWorld) && IsFinite(bounds.TopWorld);
     }
 
     private IReadOnlyDictionary<string, CustomizePlusBoneTransform>? ResolveActiveBoneMapForActor(
@@ -1290,15 +2014,143 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         return resolved;
     }
 
-    private bool TryComputeBaseBoundsFromLocalPoseOnly(CSGameObject* csObj, CharacterBase* charaBase, out ActorScaledBounds baseBounds)
-        => TryComputeSimulatedActorBounds(csObj, charaBase, null, out baseBounds, out _);
+    private bool TryComputeBaseBoundsFromLocalPoseOnly(
+        CSGameObject* csObj,
+        CharacterBase* charaBase,
+        IReadOnlyDictionary<string, CustomizePlusBoneTransform>? boneTransforms,
+        out ActorScaledBounds baseBounds,
+        (Vector3 DrawPos, Vector3 DrawScale)? penumbraBaseOverride = null)
+        => TryComputeSimulatedActorBounds(csObj, charaBase, boneTransforms, out baseBounds, out _, penumbraBaseOverride, recordBaseTransform: false);
+
+    private static void ResolveAppliedAndOriginalCustomize(
+        CSGameObject* csObj,
+        CharacterBase* charaBase,
+        out (byte Tribe, byte Sex, byte Height) applied,
+        out (byte Tribe, byte Sex, byte Height) orig)
+    {
+        orig = (0, 255, 50);
+        if (csObj != null && csObj->IsCharacter())
+        {
+            var ch = (Character*)csObj;
+            orig = (ch->DrawData.CustomizeData.Tribe, ch->DrawData.CustomizeData.Sex, ch->DrawData.CustomizeData.Height);
+        }
+
+        applied = orig;
+        if (charaBase != null && charaBase->GetModelType() == CharacterBase.ModelType.Human)
+        {
+            var human = (Human*)charaBase;
+            if (human->Customize.Race != 0 || human->Customize.Tribe != 0)
+                applied = (human->Customize.Tribe, human->Customize.Sex, human->Customize.Height);
+        }
+    }
+
+    private void ResolvePenumbraBaseDrawTransform(
+        CSGameObject* csObj,
+        CharacterBase* charaBase,
+        IReadOnlyDictionary<string, CustomizePlusBoneTransform>? boneTransforms,
+        Vector3 curDrawPos,
+        Vector3 curDrawScale,
+        out Vector3 penumbraDrawPos,
+        out Vector3 penumbraDrawScale)
+    {
+        var cbPtr = (nint)charaBase;
+        penumbraDrawPos = curDrawPos;
+        penumbraDrawScale = curDrawScale;
+
+        // 1. Resolve Penumbra/game base position (strip BoneForge or native Customize+ n_root translation if already baked).
+        if (_skeletonService.TryGetTrackedDrawPosition(cbPtr, out var trackedBasePos, out var trackedWrittenPos) &&
+            Vector3.DistanceSquared(curDrawPos, trackedWrittenPos) < 1e-4f)
+        {
+            penumbraDrawPos = trackedBasePos;
+        }
+        else if (boneTransforms is not null && boneTransforms.TryGetValue("n_root", out var rawRootPosTr))
+        {
+            var rootTrans = SanitizeBoneTransform(rawRootPosTr).Translation;
+            if (rootTrans != Vector3.Zero)
+            {
+                var actorPos = new Vector3(csObj->Position.X, csObj->Position.Y, csObj->Position.Z);
+                if (IsFinite(actorPos) && Vector3.DistanceSquared(curDrawPos, actorPos + rootTrans) < 1e-3f)
+                    penumbraDrawPos = curDrawPos - rootTrans;
+            }
+        }
+
+        // 2. Step 1 FIRST: Determine Penumbra RSP height scale from human.cmp + MetaManipulations.V5 using APPLIED CustomizeData (Height 0..255).
+        ResolveAppliedAndOriginalCustomize(csObj, charaBase, out var appliedCust, out var origCust);
+        var objIdx = csObj->ObjectIndex;
+        var hasAppliedRsp = _penumbraGlamourerIpc.TryGetPenumbraRacialHeightScale(
+            objIdx, appliedCust.Tribe, appliedCust.Sex, appliedCust.Height, out var appliedRspScale);
+        var hasOrigRsp = _penumbraGlamourerIpc.TryGetPenumbraRacialHeightScale(
+            objIdx, origCust.Tribe, origCust.Sex, origCust.Height, out var origRspScale);
+
+        var objModelScale = csObj->Scale > 0.05f && float.IsFinite(csObj->Scale) ? csObj->Scale : 1.0f;
+
+        var hasRootScale = false;
+        var rootScale = Vector3.One;
+        if (boneTransforms is not null && boneTransforms.TryGetValue("n_root", out var rawRoot))
+        {
+            var sanitizedRoot = SanitizeBoneTransform(rawRoot);
+            if (IsModifiedScale(sanitizedRoot.Scaling))
+            {
+                hasRootScale = true;
+                rootScale = sanitizedRoot.Scaling;
+            }
+        }
+
+        if (_skeletonService.TryGetTrackedDrawScale(cbPtr, out var trackedBaseScale, out var trackedWrittenScale) &&
+            Vector3.DistanceSquared(curDrawScale, trackedWrittenScale) < 1e-4f)
+        {
+            penumbraDrawScale = trackedBaseScale;
+        }
+        else if (hasRootScale)
+        {
+            var divScale = SafeDivideScale(curDrawScale, rootScale);
+            if (hasAppliedRsp)
+            {
+                var expectedPenumbraY = appliedRspScale * objModelScale;
+                if (MathF.Abs(divScale.Y - expectedPenumbraY) <= MathF.Abs(curDrawScale.Y - expectedPenumbraY) + 0.002f)
+                    penumbraDrawScale = divScale;
+                else
+                    penumbraDrawScale = curDrawScale;
+            }
+            else
+            {
+                if (MathF.Abs(divScale.Y - objModelScale) < MathF.Abs(curDrawScale.Y - objModelScale) - 0.002f ||
+                    Vector3.DistanceSquared(curDrawScale, rootScale) < 1e-4f)
+                {
+                    penumbraDrawScale = divScale;
+                }
+                else
+                {
+                    penumbraDrawScale = curDrawScale;
+                }
+            }
+        }
+
+        // 3. Ensure Penumbra applied height (especially extended heights like 255 instead of original 100) is always reflected in Step 1.
+        if (hasAppliedRsp)
+        {
+            var expectedPenumbraY = appliedRspScale * objModelScale;
+            if (hasOrigRsp && MathF.Abs(appliedRspScale - origRspScale) > 0.015f)
+            {
+                var expectedOrigY = origRspScale * objModelScale;
+                if (MathF.Abs(penumbraDrawScale.Y - expectedOrigY) < 0.02f * MathF.Max(1f, expectedOrigY))
+                    penumbraDrawScale = ClampVector(penumbraDrawScale * (appliedRspScale / origRspScale));
+            }
+            else if (MathF.Abs(penumbraDrawScale.Y - objModelScale) < 0.015f && MathF.Abs(appliedRspScale - 1f) > 0.02f)
+            {
+                penumbraDrawScale = ClampVector(new Vector3(expectedPenumbraY));
+            }
+        }
+    }
 
     private bool TryComputeSimulatedActorBounds(
         CSGameObject* csObj,
         CharacterBase* charaBase,
         IReadOnlyDictionary<string, CustomizePlusBoneTransform>? boneTransforms,
         out ActorScaledBounds baseBounds,
-        out ActorScaledBounds simBounds)
+        out ActorScaledBounds simBounds,
+        (Vector3 DrawPos, Vector3 DrawScale)? penumbraBaseOverride = null,
+        bool recordBaseTransform = true)
     {
         baseBounds = default;
         simBounds = default;
@@ -1307,62 +2159,54 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
             return false;
 
         var cbPtr = (nint)charaBase;
-        var baseDrawScale = _skeletonService.TryGetTrackedDrawScale(cbPtr, out var trackedBaseScale, out var trackedWrittenScale) &&
-                            Vector3.DistanceSquared(curDrawScale, trackedWrittenScale) < 1e-4f
-            ? trackedBaseScale
-            : curDrawScale;
 
-        var baseDrawPos = _skeletonService.TryGetTrackedDrawPosition(cbPtr, out var trackedBasePos, out var trackedWrittenPos) &&
-                          Vector3.DistanceSquared(curDrawPos, trackedWrittenPos) < 1e-4f
-            ? trackedBasePos
-            : curDrawPos;
+        // STEP 1: Determine Penumbra scalings (human.cmp + MetaManipulations RSP + applied CustomizeData height) FIRST.
+        Vector3 baseDrawPos;
+        Vector3 baseDrawScale;
+        if (penumbraBaseOverride is { } ov)
+        {
+            baseDrawPos = ov.DrawPos;
+            baseDrawScale = ov.DrawScale;
+        }
+        else
+        {
+            ResolvePenumbraBaseDrawTransform(csObj, charaBase, boneTransforms, curDrawPos, curDrawScale, out baseDrawPos, out baseDrawScale);
+        }
 
-        var effectiveDrawScale = curDrawScale;
-        var effectiveDrawPos = curDrawPos;
+        if (recordBaseTransform)
+        {
+            if (_penumbraBaseTransformByDrawPtr.Count > 64)
+                _penumbraBaseTransformByDrawPtr.Clear();
+            _penumbraBaseTransformByDrawPtr[cbPtr] = (baseDrawPos, baseDrawScale);
+        }
+
+        // STEP 2: Layer Customize+ n_root scale & translation ON TOP of Step 1's Penumbra base transform.
+        var effectiveDrawScale = baseDrawScale;
+        var effectiveDrawPos = baseDrawPos;
 
         if (boneTransforms is not null && boneTransforms.TryGetValue("n_root", out var rawRoot))
         {
             var rootTr = SanitizeBoneTransform(rawRoot);
             if (IsModifiedScale(rootTr.Scaling))
-            {
-                // If tracked by SkeletonService, curDrawScale already equals baseDrawScale * rootTr.Scaling.
-                // Otherwise, if Customize+ ArmatureManager wrote DrawObject.Object.Scale = rootTr.Scaling, keep curDrawScale.
-                // Only multiply on Frame 0 before OnRender() has ever initialized DrawObject.Object.Scale for this actor.
-                if (_skeletonService.TryGetTrackedDrawScale(cbPtr, out _, out _))
-                {
-                    effectiveDrawScale = curDrawScale;
-                }
-                else if (Vector3.DistanceSquared(curDrawScale, rootTr.Scaling) < 1e-4f)
-                {
-                    effectiveDrawScale = curDrawScale;
-                }
-                else if (!_renderedCalibByDrawPtr.ContainsKey(cbPtr))
-                {
-                    effectiveDrawScale = curDrawScale * rootTr.Scaling;
-                }
-            }
+                effectiveDrawScale = ClampVector(baseDrawScale * rootTr.Scaling);
 
             if (rootTr.Translation != Vector3.Zero)
-            {
-                var actorPos = new Vector3(csObj->Position.X, csObj->Position.Y, csObj->Position.Z);
-                if (IsFinite(actorPos) &&
-                    Vector3.DistanceSquared(curDrawPos, actorPos + rootTr.Translation) > 1e-4f &&
-                    Vector3.DistanceSquared(curDrawPos, actorPos) < 1e-3f)
-                {
-                    effectiveDrawPos = curDrawPos + rootTr.Translation;
-                }
-            }
+                effectiveDrawPos = baseDrawPos + rootTr.Translation;
         }
 
         var skeleton = charaBase->Skeleton;
         if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount <= 0)
         {
+            var bw = baseDrawPos + Vector3.UnitY * (0.86f * MathF.Abs(baseDrawScale.Y));
+            var sw = effectiveDrawPos + Vector3.UnitY * (0.86f * MathF.Abs(effectiveDrawScale.Y));
+            var bc = baseDrawPos + Vector3.UnitY * (1.12f * MathF.Abs(baseDrawScale.Y));
+            var sc = effectiveDrawPos + Vector3.UnitY * (1.12f * MathF.Abs(effectiveDrawScale.Y));
             var bf = baseDrawPos + Vector3.UnitY * (1.45f * MathF.Abs(baseDrawScale.Y));
             var sf = effectiveDrawPos + Vector3.UnitY * (1.45f * MathF.Abs(effectiveDrawScale.Y));
-            var bt = baseDrawPos + Vector3.UnitY * (1.58f * MathF.Abs(baseDrawScale.Y));
-            var st = effectiveDrawPos + Vector3.UnitY * (1.58f * MathF.Abs(effectiveDrawScale.Y));
-            baseBounds = new ActorScaledBounds(baseDrawPos, bf, bt, baseDrawScale.X);
-            simBounds = new ActorScaledBounds(effectiveDrawPos, sf, st, effectiveDrawScale.X);
+            var bt = baseDrawPos + Vector3.UnitY * (1.62f * MathF.Abs(baseDrawScale.Y));
+            var st = effectiveDrawPos + Vector3.UnitY * (1.62f * MathF.Abs(effectiveDrawScale.Y));
+            baseBounds = new ActorScaledBounds(baseDrawPos, bw, bc, bf, bt, baseDrawScale.X);
+            simBounds = new ActorScaledBounds(effectiveDrawPos, sw, sc, sf, st, effectiveDrawScale.X);
             return IsFinite(bf) && IsFinite(sf);
         }
 
@@ -1433,7 +2277,9 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                 TrySelectFacialBoneMidpoint(_simBase1, eyeL, eyeR, nose, out var baseFaceP) &&
                 TrySelectFacialBoneMidpoint(_simEdited1, eyeL, eyeR, nose, out var simFaceP))
             {
-                chosenBaseModelFace = baseFaceP;
+                chosenBaseModelFace = kaoIdx0 >= 0 && countP > 0
+                    ? AnchorPointToParentBone(baseFaceP, _simBase1[0], _simBase0[kaoIdx0])
+                    : baseFaceP;
                 chosenSimModelFace = kaoIdx0 >= 0 && countP > 0
                     ? AnchorPointToParentBone(simFaceP, _simBase1[0], _simEdited0[kaoIdx0])
                     : simFaceP;
@@ -1448,7 +2294,10 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                     if (bIdx < 0)
                         continue;
 
-                    var baseEarWorld = baseDrawPos + Vector3.Transform(_simBase1[bIdx].Pos * baseDrawScale, curDrawRot);
+                    var baseEarModel = kaoIdx0 >= 0 && countP > 0
+                        ? AnchorPointToParentBone(_simBase1[bIdx].Pos, _simBase1[0], _simBase0[kaoIdx0])
+                        : _simBase1[bIdx].Pos;
+                    var baseEarWorld = baseDrawPos + Vector3.Transform(baseEarModel * baseDrawScale, curDrawRot);
                     if (IsFinite(baseEarWorld) && baseEarWorld.Y > baseWorldTop.Y)
                         baseWorldTop = baseEarWorld;
 
@@ -1490,18 +2339,24 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         var baseWorldFace = baseDrawPos + Vector3.Transform(chosenBaseModelFace * baseDrawScale, curDrawRot);
         var simWorldFace = effectiveDrawPos + Vector3.Transform(chosenSimModelFace * effectiveDrawScale, curDrawRot);
 
-        var minBaseTopY = baseWorldFace.Y + 0.11f * MathF.Abs(baseDrawScale.Y);
+        var baseWorldChest = ComputeWorldChestPointFromSim(skel0, count0, _simBase0, baseDrawPos, curDrawRot, baseDrawScale, baseWorldBottom, baseWorldFace);
+        var simWorldChest = ComputeWorldChestPointFromSim(skel0, count0, _simEdited0, effectiveDrawPos, curDrawRot, effectiveDrawScale, simWorldBottom, simWorldFace);
+
+        var baseWorldWaist = ComputeWorldWaistPointFromSim(skel0, count0, _simBase0, baseDrawPos, curDrawRot, baseDrawScale, baseWorldBottom, baseWorldChest);
+        var simWorldWaist = ComputeWorldWaistPointFromSim(skel0, count0, _simEdited0, effectiveDrawPos, curDrawRot, effectiveDrawScale, simWorldBottom, simWorldChest);
+
+        var minBaseTopY = baseWorldFace.Y + MathF.Max(0.015f, MathF.Min(0.135f * MathF.Abs(baseDrawScale.Y), (baseWorldFace.Y - baseWorldChest.Y) * 0.42f));
         if (baseWorldTop.Y < minBaseTopY)
             baseWorldTop = new Vector3(baseWorldFace.X, minBaseTopY, baseWorldFace.Z);
 
-        var minSimTopY = simWorldFace.Y + 0.11f * MathF.Abs(effectiveDrawScale.Y);
+        var minSimTopY = simWorldFace.Y + MathF.Max(0.015f, MathF.Min(0.135f * MathF.Abs(effectiveDrawScale.Y), (simWorldFace.Y - simWorldChest.Y) * 0.42f));
         if (simWorldTop.Y < minSimTopY)
             simWorldTop = new Vector3(simWorldFace.X, minSimTopY, simWorldFace.Z);
 
-        baseBounds = new ActorScaledBounds(baseWorldBottom, baseWorldFace, baseWorldTop, baseDrawScale.X);
-        simBounds = new ActorScaledBounds(simWorldBottom, simWorldFace, simWorldTop, effectiveDrawScale.X);
-        return IsFinite(baseWorldBottom) && IsFinite(baseWorldFace) && IsFinite(baseWorldTop) &&
-               IsFinite(simWorldBottom) && IsFinite(simWorldFace) && IsFinite(simWorldTop);
+        baseBounds = new ActorScaledBounds(baseWorldBottom, baseWorldWaist, baseWorldChest, baseWorldFace, baseWorldTop, baseDrawScale.X);
+        simBounds = new ActorScaledBounds(simWorldBottom, simWorldWaist, simWorldChest, simWorldFace, simWorldTop, effectiveDrawScale.X);
+        return IsFinite(baseWorldBottom) && IsFinite(baseWorldWaist) && IsFinite(baseWorldChest) && IsFinite(baseWorldFace) && IsFinite(baseWorldTop) &&
+               IsFinite(simWorldBottom) && IsFinite(simWorldWaist) && IsFinite(simWorldChest) && IsFinite(simWorldFace) && IsFinite(simWorldTop);
     }
 
     private static Vector3 AnchorPointToParentBone(Vector3 pointInPartial, SimTransform baseRootP, SimTransform editedParent0)
@@ -1522,9 +2377,11 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         var skeleton = charaBase->Skeleton;
         if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount <= 0)
         {
+            var ww = drawPos + Vector3.UnitY * (0.86f * MathF.Abs(drawScale.Y));
+            var wc = drawPos + Vector3.UnitY * (1.12f * MathF.Abs(drawScale.Y));
             var wf = drawPos + Vector3.UnitY * (1.45f * MathF.Abs(drawScale.Y));
-            var wt = drawPos + Vector3.UnitY * (1.58f * MathF.Abs(drawScale.Y));
-            bounds = new ActorScaledBounds(drawPos, wf, wt, drawScale.X);
+            var wt = drawPos + Vector3.UnitY * (1.62f * MathF.Abs(drawScale.Y));
+            bounds = new ActorScaledBounds(drawPos, ww, wc, wf, wt, drawScale.X);
             return IsFinite(wf);
         }
 
@@ -1571,17 +2428,17 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         }
 
         // Initial crown estimate from PartialSkeleton[0]
-        Vector3 topWorld = drawPos + Vector3.UnitY * (1.58f * MathF.Abs(drawScale.Y));
+        Vector3 topWorld = drawPos + Vector3.UnitY * (1.62f * MathF.Abs(drawScale.Y));
         if (liveKao0 is { } k0Head)
         {
-            var crownModel = k0Head.Pos + Vector3.Transform(new Vector3(0f, 0.165f * k0Head.Scale.Y, 0.01f * k0Head.Scale.Z), k0Head.Rot);
+            var crownModel = k0Head.Pos + Vector3.Transform(new Vector3(0f, 0.195f * k0Head.Scale.Y, 0.01f * k0Head.Scale.Z), k0Head.Rot);
             var cw = drawPos + Vector3.Transform(crownModel * drawScale, drawRot);
             if (IsFinite(cw))
                 topWorld = cw;
         }
         else if (kubiIdx0 >= 0 && TryReadModelTransform(pose0->ModelPose.Data + kubiIdx0, out var nkp, out var nkr, out var nks))
         {
-            var crownModel = nkp + Vector3.Transform(new Vector3(0f, 0.26f * nks.Y, 0.01f * nks.Z), nkr);
+            var crownModel = nkp + Vector3.Transform(new Vector3(0f, 0.285f * nks.Y, 0.01f * nks.Z), nkr);
             var cw = drawPos + Vector3.Transform(crownModel * drawScale, drawRot);
             if (IsFinite(cw))
                 topWorld = cw;
@@ -1687,12 +2544,26 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         }
 
         var resolvedFace = faceWorld.Value;
-        var minTopY = resolvedFace.Y + 0.11f * MathF.Abs(drawScale.Y);
+        var chestIdx = FindBoneIndex(skel0, count0, ChestBoneCandidates);
+        var chestWorld = chestIdx >= 0 && TryReadModelPos(pose0->ModelPose.Data + chestIdx, out var chestPt) && IsFinite(chestPt)
+            ? drawPos + Vector3.Transform(chestPt * drawScale, drawRot)
+            : Vector3.Lerp(bottomWorld, resolvedFace, 0.72f);
+        if (!IsFinite(chestWorld))
+            chestWorld = Vector3.Lerp(bottomWorld, resolvedFace, 0.72f);
+
+        var waistIdx = FindBoneIndex(skel0, count0, WaistBoneCandidates);
+        var waistWorld = waistIdx >= 0 && TryReadModelPos(pose0->ModelPose.Data + waistIdx, out var waistPt) && IsFinite(waistPt)
+            ? drawPos + Vector3.Transform(waistPt * drawScale, drawRot)
+            : Vector3.Lerp(bottomWorld, chestWorld, 0.72f);
+        if (!IsFinite(waistWorld))
+            waistWorld = Vector3.Lerp(bottomWorld, chestWorld, 0.72f);
+
+        var minTopY = resolvedFace.Y + MathF.Max(0.015f, MathF.Min(0.135f * MathF.Abs(drawScale.Y), (resolvedFace.Y - chestWorld.Y) * 0.42f));
         if (topWorld.Y < minTopY)
             topWorld = new Vector3(resolvedFace.X, minTopY, resolvedFace.Z);
 
-        bounds = new ActorScaledBounds(bottomWorld, resolvedFace, topWorld, drawScale.X);
-        return IsFinite(bottomWorld) && IsFinite(resolvedFace) && IsFinite(topWorld);
+        bounds = new ActorScaledBounds(bottomWorld, waistWorld, chestWorld, resolvedFace, topWorld, drawScale.X);
+        return IsFinite(bottomWorld) && IsFinite(waistWorld) && IsFinite(chestWorld) && IsFinite(resolvedFace) && IsFinite(topWorld);
     }
 
     private static void ComputeBaseModelFromLocalPose(
@@ -1824,58 +2695,94 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
                     ? initialScale * tr.ChildScaling
                     : newScale;
 
-                var propTrans = tr.PropagateTranslation && tr.Translation != Vector3.Zero;
                 var propRot = tr.PropagateRotation && tr.RotationDeg != Vector3.Zero;
                 var propScale = tr.PropagateScale &&
                     (tr.Scaling != Vector3.One || (tr.ChildScalingIndependent && tr.ChildScaling != Vector3.One));
 
-                if (propTrans || propRot || propScale)
+                var deltaPos = newPos - initialPos;
+                var deltaRot = propRot
+                    ? newRot * Quaternion.Inverse(initialRot)
+                    : Quaternion.Identity;
+                var deltaScale = propScale
+                    ? SafeDivideScale(childScaleToUse, initialScale)
+                    : Vector3.One;
+
+                _simPropQueue.Clear();
+                var rootChildren = childLists[i];
+                for (var r = 0; r < rootChildren.Count; r++)
+                    _simPropQueue.Enqueue(rootChildren[r]);
+
+                while (_simPropQueue.Count > 0)
                 {
-                    var deltaPos = propTrans ? (newPos - initialPos) : Vector3.Zero;
-                    var deltaRot = propRot
-                        ? newRot * Quaternion.Inverse(initialRot)
-                        : Quaternion.Identity;
-                    var deltaScale = propScale
-                        ? SafeDivideScale(childScaleToUse, initialScale)
-                        : Vector3.One;
+                    var c = _simPropQueue.Dequeue();
+                    if (c < 0 || c >= boneCount)
+                        continue;
 
-                    _simPropQueue.Clear();
-                    var rootChildren = childLists[i];
-                    for (var r = 0; r < rootChildren.Count; r++)
-                        _simPropQueue.Enqueue(rootChildren[r]);
+                    var child = modelArray[c];
+                    var offset = child.Pos - newPos;
 
-                    while (_simPropQueue.Count > 0)
+                    if (propScale)
                     {
-                        var c = _simPropQueue.Dequeue();
-                        if (c < 0 || c >= boneCount)
-                            continue;
-
-                        var child = modelArray[c];
-                        var offset = child.Pos - initialPos;
-
-                        if (propScale)
-                        {
-                            child.Scale *= deltaScale;
-                            offset *= deltaScale;
-                        }
-
-                        if (propRot)
-                        {
-                            child.Rot = Quaternion.Normalize(deltaRot * child.Rot);
-                            offset = Vector3.Transform(offset, deltaRot);
-                        }
-
-                        child.Pos = initialPos + deltaPos + offset;
-
-                        modelArray[c] = child;
-
-                        var grand = childLists[c];
-                        for (var g = 0; g < grand.Count; g++)
-                            _simPropQueue.Enqueue(grand[g]);
+                        child.Scale *= deltaScale;
+                        offset *= deltaScale;
                     }
+
+                    if (propRot)
+                    {
+                        child.Rot = Quaternion.Normalize(deltaRot * child.Rot);
+                        offset = Vector3.Transform(offset, deltaRot);
+                    }
+
+                    child.Pos = deltaPos + newPos + offset;
+
+                    modelArray[c] = child;
+
+                    var grand = childLists[c];
+                    for (var g = 0; g < grand.Count; g++)
+                        _simPropQueue.Enqueue(grand[g]);
                 }
             }
         }
+    }
+
+    private static Vector3 ComputeWorldChestPointFromSim(
+        hkaSkeleton* skel,
+        int count,
+        SimTransform[] sim,
+        Vector3 drawPos,
+        Quaternion drawRot,
+        Vector3 drawScale,
+        Vector3 worldBottomFallback,
+        Vector3 worldFaceFallback)
+    {
+        var idx = FindBoneIndex(skel, count, ChestBoneCandidates);
+        if (idx >= 0 && idx < count && IsFinite(sim[idx].Pos))
+        {
+            var cw = drawPos + Vector3.Transform(sim[idx].Pos * drawScale, drawRot);
+            if (IsFinite(cw))
+                return cw;
+        }
+        return Vector3.Lerp(worldBottomFallback, worldFaceFallback, 0.72f);
+    }
+
+    private static Vector3 ComputeWorldWaistPointFromSim(
+        hkaSkeleton* skel,
+        int count,
+        SimTransform[] sim,
+        Vector3 drawPos,
+        Quaternion drawRot,
+        Vector3 drawScale,
+        Vector3 worldBottomFallback,
+        Vector3 worldChestFallback)
+    {
+        var idx = FindBoneIndex(skel, count, WaistBoneCandidates);
+        if (idx >= 0 && idx < count && IsFinite(sim[idx].Pos))
+        {
+            var ww = drawPos + Vector3.Transform(sim[idx].Pos * drawScale, drawRot);
+            if (IsFinite(ww))
+                return ww;
+        }
+        return Vector3.Lerp(worldBottomFallback, worldChestFallback, 0.72f);
     }
 
     private static Vector3 ComputeWorldFootBottomFromSim(
@@ -1920,16 +2827,16 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         int kaoIdx,
         int kubiIdx)
     {
-        var crown = new Vector3(0f, 1.58f, 0f);
+        var crown = new Vector3(0f, 1.62f, 0f);
         if (kaoIdx >= 0 && kaoIdx < count)
         {
             var h = sim[kaoIdx];
-            crown = h.Pos + Vector3.Transform(new Vector3(0f, 0.165f * h.Scale.Y, 0.01f * h.Scale.Z), h.Rot);
+            crown = h.Pos + Vector3.Transform(new Vector3(0f, 0.195f * h.Scale.Y, 0.01f * h.Scale.Z), h.Rot);
         }
         else if (kubiIdx >= 0 && kubiIdx < count)
         {
             var nk = sim[kubiIdx];
-            crown = nk.Pos + Vector3.Transform(new Vector3(0f, 0.26f * nk.Scale.Y, 0.01f * nk.Scale.Z), nk.Rot);
+            crown = nk.Pos + Vector3.Transform(new Vector3(0f, 0.285f * nk.Scale.Y, 0.01f * nk.Scale.Z), nk.Rot);
         }
 
         for (var c = 0; c < EarCrownBoneCandidates.Length; c++)
@@ -2129,7 +3036,7 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         tr.Translation != Vector3.Zero ||
         tr.RotationDeg != Vector3.Zero ||
         tr.Scaling != Vector3.One ||
-        (tr.PropagateScale && tr.ChildScalingIndependent && tr.ChildScaling != Vector3.One);
+        (tr.ChildScalingIndependent && tr.ChildScaling != Vector3.One);
 
     private static bool IsModifiedScale(Vector3 s) =>
         (s.X != 0f && s.X != 1f) ||
@@ -2270,6 +3177,9 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         var customView = Matrix4x4.CreateLookAt(camPos, target, up);
 
         gsc->ViewMatrix = customView;
+        _hasLastWrittenView = true;
+        _lastWrittenViewMatrix = customView;
+
         if (_cameraMatrixLoad is not null)
         {
             _cameraMatrixLoad(gsc->RenderCamera, (nint)(&gsc->ViewMatrix));
@@ -2281,39 +3191,36 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         }
     }
 
+    private void RestoreVanillaViewMatrixIfLeftDirty(SceneCamera* gsc)
+    {
+        if (gsc == null || gsc->RenderCamera == null || !_hasLastWrittenView)
+            return;
+
+        if (MatricesNearlyEqual((Matrix4x4)gsc->ViewMatrix, _lastWrittenViewMatrix))
+        {
+            gsc->ViewMatrix = _lastVanillaViewMatrix;
+            if (_cameraMatrixLoad is not null)
+                _cameraMatrixLoad(gsc->RenderCamera, (nint)(&gsc->ViewMatrix));
+            else
+                gsc->RenderCamera->ViewMatrix = _lastVanillaViewMatrix;
+        }
+
+        _hasLastWrittenView = false;
+    }
+
+    private static bool MatricesNearlyEqual(in Matrix4x4 a, in Matrix4x4 b)
+    {
+        const float eps = 1e-5f;
+        return MathF.Abs(a.M11 - b.M11) < eps && MathF.Abs(a.M12 - b.M12) < eps && MathF.Abs(a.M13 - b.M13) < eps && MathF.Abs(a.M14 - b.M14) < eps &&
+               MathF.Abs(a.M21 - b.M21) < eps && MathF.Abs(a.M22 - b.M22) < eps && MathF.Abs(a.M23 - b.M23) < eps && MathF.Abs(a.M24 - b.M24) < eps &&
+               MathF.Abs(a.M31 - b.M31) < eps && MathF.Abs(a.M32 - b.M32) < eps && MathF.Abs(a.M33 - b.M33) < eps && MathF.Abs(a.M34 - b.M34) < eps &&
+               MathF.Abs(a.M41 - b.M41) < eps && MathF.Abs(a.M42 - b.M42) < eps && MathF.Abs(a.M43 - b.M43) < eps && MathF.Abs(a.M44 - b.M44) < eps;
+    }
+
     private static float AngleBetweenDirections(Vector3 a, Vector3 b)
     {
         var dot = Math.Clamp(Vector3.Dot(a, b), -1f, 1f);
         return MathF.Acos(dot);
-    }
-
-    private static Vector3 SlerpDirection(Vector3 fromDir, Vector3 toDir, float t)
-    {
-        t = Math.Clamp(t, 0f, 1f);
-        var a = Vector3.Normalize(fromDir);
-        var b = Vector3.Normalize(toDir);
-        var dot = Math.Clamp(Vector3.Dot(a, b), -1f, 1f);
-
-        if (dot > 0.9999f)
-            return Vector3.Normalize(Vector3.Lerp(a, b, t));
-
-        if (dot < -0.9995f)
-        {
-            var ortho = MathF.Abs(a.Y) < 0.9f
-                ? Vector3.Normalize(Vector3.Cross(a, Vector3.UnitY))
-                : Vector3.Normalize(Vector3.Cross(a, Vector3.UnitX));
-            var rotHalf = Quaternion.CreateFromAxisAngle(ortho, MathF.PI * t);
-            return Vector3.Normalize(Vector3.Transform(a, rotHalf));
-        }
-
-        var axis = Vector3.Cross(a, b);
-        var axisLen = axis.Length();
-        if (axisLen < 1e-6f)
-            return Vector3.Normalize(Vector3.Lerp(a, b, t));
-
-        var angle = MathF.Acos(dot);
-        var rot = Quaternion.CreateFromAxisAngle(axis / axisLen, angle * t);
-        return Vector3.Normalize(Vector3.Transform(a, rot));
     }
 
     private static bool IsNearlyAligned(Vector3 a, Vector3 b, float maxAngleRad)
@@ -2327,7 +3234,11 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         _activeSpeakerKey = string.Empty;
         _activeSpeakerActorAddress = nint.Zero;
         _activeSpeakerDrawPtr = nint.Zero;
-        _silenceGraceSeconds = 0f;
+        _lingerMissingSeconds = 0f;
+        _hasSettledOnActiveSpeaker = false;
+        _hasLockedTarget = false;
+        _lockedHasCalib = false;
+        _cinematicIncludedKeys.Clear();
     }
 
     private void ClearPanAndSpeakerState()
@@ -2335,19 +3246,20 @@ public sealed unsafe class CutsceneCameraFaceFocusRuntime : IDisposable
         ClearActiveSpeakerOnly();
         _hasCurrentAim = false;
         _returningToVanilla = false;
-        _panActive = false;
-        _panElapsedSeconds = 0f;
-        _lastFrameModifiedCamera = false;
+        _angularVelocity = Vector3.Zero;
+        _cinematicSceneSubjects.Clear();
     }
 
     private void ResetState()
     {
         _hasPrevRaw = false;
+        _isCameraMoving = false;
+        _consecutiveMovingFrames = 0;
         _staticStableSeconds = 0f;
-        _postMoveCooldownSeconds = 0f;
         _lastDialogueCharCount = 0;
-        _lastActiveSceneCamPtr = nint.Zero;
+        _hasLastWrittenView = false;
         _renderedCalibByDrawPtr.Clear();
+        _penumbraBaseTransformByDrawPtr.Clear();
         _actorBoneCacheByDrawPtr.Clear();
         ClearPanAndSpeakerState();
     }

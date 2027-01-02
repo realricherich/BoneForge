@@ -10,11 +10,41 @@ public static partial class HavokBinaryReader
         if (bytes.Length < 0x50)
             return null;
 
-        var hkxOff = FindHavokMagicOffset(bytes, maxScan: Math.Min(bytes.Length - 64, 0x400));
-        if (hkxOff < 0)
-            return null;
+        PackfileContext? ctx = null;
 
-        var ctx = ParsePackfile(bytes, hkxOff);
+        // Try FFXIV 'blks' header's explicit Havok offset first (0x0021 -> uint16 @ 0x0A, 0x0031 -> uint32 @ 0x0C)
+        if (bytes[0] == (byte)'b' && bytes[1] == (byte)'l' && bytes[2] == (byte)'k' && bytes[3] == (byte)'s')
+        {
+            var sklbVersion = BitConverter.ToUInt32(bytes, 4);
+            var hdrHkxOff = sklbVersion switch
+            {
+                0x0021 => (int)BitConverter.ToUInt16(bytes, 0x0A),
+                0x0031 => (int)BitConverter.ToUInt32(bytes, 0x0C),
+                _ => -1,
+            };
+
+            if (hdrHkxOff >= 0x0C && hdrHkxOff + 0x40 <= bytes.Length && HasHavokMagicAt(bytes, hdrHkxOff))
+                ctx = ParsePackfile(bytes, hdrHkxOff);
+        }
+
+        // Fallback: scan entire buffer for any Havok packfile signature (no 0x400 byte cap)
+        if (ctx is null)
+        {
+            var searchFrom = 0;
+            while (searchFrom <= bytes.Length - 64)
+            {
+                var candOff = FindHavokMagicOffset(bytes, startOffset: searchFrom, maxScan: bytes.Length - 64);
+                if (candOff < 0)
+                    break;
+
+                ctx = ParsePackfile(bytes, candOff);
+                if (ctx is not null)
+                    break;
+
+                searchFrom = candOff + 8;
+            }
+        }
+
         if (ctx is null)
             return null;
 
@@ -120,6 +150,11 @@ public static partial class HavokBinaryReader
         return new ParsedPapData(ctx.PointerSize, skeletons, entries, parseErrors, header.ModelType, header.ModelId, header.Variant, ctx.SdkVersion);
     }
 
+    private static bool HasHavokMagicAt(byte[] bytes, int offset) =>
+        offset >= 0 && offset + 8 <= bytes.Length &&
+        bytes[offset] == 0x57 && bytes[offset + 1] == 0xE0 && bytes[offset + 2] == 0xE0 && bytes[offset + 3] == 0x57 &&
+        bytes[offset + 4] == 0x10 && bytes[offset + 5] == 0xC0 && bytes[offset + 6] == 0xC0 && bytes[offset + 7] == 0x10;
+
     private static int FindHavokMagicOffset(byte[] bytes, int startOffset = 0, int maxScan = int.MaxValue)
     {
         var limit = Math.Min(bytes.Length - 16, maxScan);
@@ -144,6 +179,9 @@ public static partial class HavokBinaryReader
         if ((ptrSize != 4 && ptrSize != 8) || littleEndian != 1)
             return null;
 
+        var fileVersion = BitConverter.ToInt32(bytes, hkxOff + 0x0C);
+        var predicatePad = fileVersion >= 9 ? BitConverter.ToUInt16(bytes, hkxOff + 0x3E) : 0;
+
         var sdkVersion = hkxOff + 0x38 <= bytes.Length
             ? ReadNullTerminatedAscii(bytes, hkxOff + 0x28, 16)
             : string.Empty;
@@ -152,18 +190,19 @@ public static partial class HavokBinaryReader
         if (numSections <= 0 || numSections > 16)
             return null;
 
-        // Locate section headers by scanning for "__classnames__\0" near +0x38..+0x90
-        var sec0Off = FindAsciiString(bytes, "__classnames__"u8, hkxOff + 0x38, Math.Min(bytes.Length, hkxOff + 0x90));
+        // Locate section headers by scanning past any predicate padding
+        var sec0ScanEnd = Math.Min(bytes.Length, hkxOff + Math.Max(0x400, 0x40 + predicatePad + 0x100));
+        var sec0Off = FindAsciiString(bytes, "__classnames__"u8, hkxOff + 0x38, sec0ScanEnd);
         if (sec0Off < 0)
             return null;
 
-        var secTypesOff = FindAsciiString(bytes, "__types__"u8, sec0Off + 20, Math.Min(bytes.Length, sec0Off + 0x100));
-        var secDataOff = FindAsciiString(bytes, "__data__"u8, sec0Off + 20, Math.Min(bytes.Length, sec0Off + 0x180));
+        var secTypesOff = FindAsciiString(bytes, "__types__"u8, sec0Off + 20, Math.Min(bytes.Length, sec0Off + 0x300));
+        var secDataOff = FindAsciiString(bytes, "__data__"u8, sec0Off + 20, Math.Min(bytes.Length, sec0Off + 0x400));
         if (secDataOff < 0)
             return null;
 
         var headerStride = secTypesOff > sec0Off ? secTypesOff - sec0Off : (secDataOff - sec0Off) / Math.Max(1, numSections - 1);
-        if (headerStride < 48 || headerStride > 96)
+        if (headerStride < 48 || headerStride > 128)
             headerStride = 64;
 
         int? classSecStart = null;

@@ -70,7 +70,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _skeletonService = new SkeletonService(pluginLog);
         _penumbraGlamourerIpc = new PenumbraGlamourerIpc(_pluginInterface, _config, dataManager, objectTable, pluginLog);
-        _penumbraAnimationRuntime = new PenumbraAnimationRuntime(_config, dataManager, objectTable, gameInterop, pluginLog, _penumbraGlamourerIpc);
+        _penumbraAnimationRuntime = new PenumbraAnimationRuntime(_config, dataManager, objectTable, condition, sigScanner, gameInterop, pluginLog, _penumbraGlamourerIpc);
         _penumbraDiagnostics = new PenumbraAnimationDiagnostics(_pluginInterface, dataManager, _penumbraGlamourerIpc, pluginLog);
         _assetLoader = new GameModelAssetLoader(dataManager, _penumbraGlamourerIpc, pluginLog);
         _modBoneImporter = new ModBoneImporter(BodyModPacks.ResolvePack);
@@ -196,7 +196,6 @@ public sealed class Plugin : IDalamudPlugin
     private void OnBeforeRenderFrame()
     {
         _customizePlusRuntime.ApplyAllDirectFallbackForRender();
-        _cutsceneCameraRuntime.RefreshAfterBoneUpdates();
     }
 
     private void OnAfterRenderFrame()

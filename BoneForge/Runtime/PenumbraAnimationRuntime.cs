@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using BoneForge.Api;
 using BoneForge.Externals;
 using BoneForge.Models;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
@@ -34,7 +35,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         uint NativeModelId,
         string NativeFolder,
         string NativeCode,
-        bool TranslateNativeMotionsToHuman = true);
+        bool TranslateNativeMotionsToHuman = true,
+        bool CheckBodySkeletonRemap = false);
 
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private unsafe delegate byte* ResolvePapPathDelegate(
@@ -70,6 +72,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private unsafe delegate void CharacterBaseDestroyDelegate(
         CharacterBase* charaBase);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint CustomizeRenderDelegate(nint a1, nint a2, nint a3, int a4);
+
+    private const string CustomizePlusRenderHookAddress =
+        "E8 ?? ?? ?? ?? 48 81 C3 ?? ?? ?? ?? BF ?? ?? ?? ?? 33 ED";
 
     private sealed class SklbSkeletonSnapshot
     {
@@ -113,6 +121,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private readonly Configuration _config;
     private readonly IDataManager _dataManager;
     private readonly IObjectTable _objectTable;
+    private readonly ICondition _condition;
+    private readonly ISigScanner _sigScanner;
     private readonly IGameInteropProvider _gameInterop;
     private readonly IPluginLog _log;
     private readonly PenumbraGlamourerIpc _ipc;
@@ -128,6 +138,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private Hook<ResolveTmbPathDelegate>? _resolveTmbHook;
     private Hook<CreateAnimationControlDelegate>? _createAnimControlHook;
     private Hook<FinishAnimationDelegate>? _finishAnimHook;
+    private Hook<CustomizeRenderDelegate>? _customizeRenderHook;
     private Hook<RenderManagerRenderDelegate>? _renderManagerRenderHook;
     private Hook<CharacterBaseDestroyDelegate>? _characterBaseDestroyHook;
     private readonly Dictionary<string, string?> _papRouteCache = new(StringComparer.OrdinalIgnoreCase);
@@ -166,6 +177,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
     private readonly List<(nint ActorAddr, long Tick)> _activeCreatingActors = [];
     private long _lastGlamourerScanTick;
     private bool _hooksSubscribed;
+    private bool _wasCutsceneActive;
 
     public System.Action? BeforeRender;
     public System.Action? AfterRender;
@@ -194,6 +206,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         Configuration config,
         IDataManager dataManager,
         IObjectTable objectTable,
+        ICondition condition,
+        ISigScanner sigScanner,
         IGameInteropProvider gameInterop,
         IPluginLog log,
         PenumbraGlamourerIpc ipc)
@@ -201,6 +215,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _config = config;
         _dataManager = dataManager;
         _objectTable = objectTable;
+        _condition = condition;
+        _sigScanner = sigScanner;
         _gameInterop = gameInterop;
         _log = log;
         _ipc = ipc;
@@ -296,13 +312,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             if (_dyingDrawObjs.Contains(drawObjPtr))
                 return false;
 
+            var wantBodyCheck = PenumbraGlamourerIpc.HasEffectiveDatapathSwaps(profile) || profile.CustomModFileOverrides.Count > 0;
             if (_convertedActorsByDrawObj.TryGetValue(drawObjPtr, out var existingMeta))
             {
-                if (existingMeta.TranslateNativeMotionsToHuman != profile.TranslateNativeMotionsToHuman)
+                if (existingMeta.TranslateNativeMotionsToHuman != profile.TranslateNativeMotionsToHuman ||
+                    existingMeta.CheckBodySkeletonRemap != (wantBodyCheck || !string.IsNullOrEmpty(existingMeta.NativeCode)))
                 {
                     _convertedActorsByDrawObj[drawObjPtr] = existingMeta with
                     {
                         TranslateNativeMotionsToHuman = profile.TranslateNativeMotionsToHuman,
+                        CheckBodySkeletonRemap = wantBodyCheck || !string.IsNullOrEmpty(existingMeta.NativeCode),
                     };
                     _papRouteCache.Clear();
                     _tmbRouteCache.Clear();
@@ -331,7 +350,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 0,
                 string.Empty,
                 string.Empty,
-                TranslateNativeMotionsToHuman: false);
+                TranslateNativeMotionsToHuman: false,
+                CheckBodySkeletonRemap: PenumbraGlamourerIpc.HasEffectiveDatapathSwaps(profile) || profile.CustomModFileOverrides.Count > 0);
 
             PrewarmActorResources(cb, faceOnlyMeta);
 
@@ -568,6 +588,10 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             TryEnsureHumanPathHooksFromObjectTable();
 
             var chara = (Character*)gameObjectPtr;
+            var objIdx = chara->GameObject.ObjectIndex;
+            if (objIdx < 200 && _ipc.HasActiveCutsceneTempMods && !IsCutsceneActive())
+                _ipc.PruneCutsceneAndStaleTempMods(isCutsceneActive: false);
+
             var incomingModelId = *(uint*)modelIdPtr;
             var (actorName, mc1, mc2) = _ipc.ExtractActorIdentity(chara);
 
@@ -598,6 +622,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 return;
             }
 
+            var slotId = _ipc.ExtractSlotIdentity(chara);
+            var customizationOverridesRace =
+                compiled.ApplyCustomization &&
+                compiled.TargetModelId == 0 &&
+                (compiled.CustomizeApplyMasks[0] != 0 ||
+                 compiled.CustomizeApplyMasks[1] != 0 ||
+                 compiled.CustomizeApplyMasks[2] != 0 ||
+                 compiled.CustomizeApplyMasks[4] != 0);
+            var fromCutscene = objIdx >= 200 || IsCutsceneActive();
+
             // Human / Penumbra datapath swaps FIRST before CharacterBase is constructed
             if (compiled.SourceProfile is { } srcProfile)
             {
@@ -608,7 +642,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     var designBaseCode = PenumbraGlamourerIpc.ResolveHumanBaseCodeFromCustomize(compiled.CustomizeBytes);
                     var activeSwaps = srcProfile.TranslateNativeMotionsToHuman ? null : srcProfile.ParentBoneDatapathSwaps;
                     _ipc.ApplyPenumbraHumanSkeletonSwapInternal(
-                        chara->GameObject.ObjectIndex,
+                        objIdx,
                         effectiveName,
                         nativeCode,
                         srcProfile.NativeSkeletonPath,
@@ -618,15 +652,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                         customSkinTexPath: srcProfile.CustomSkinTexPath,
                         triggerRedraw: false,
                         overrideCollectionId: collectionId,
-                        extraSourceHumanCodes: [designBaseCode]);
+                        extraSourceHumanCodes: [designBaseCode],
+                        customizationOverridesRace: customizationOverridesRace);
                 }
                 else
                 {
-                    _ipc.ClearPenumbraTempModForActor(chara->GameObject.ObjectIndex, effectiveName);
+                    _ipc.ClearPenumbraTempModForActor(objIdx, effectiveName);
                 }
             }
 
-            _ipc.ApplyDesignModsToCollection(collectionId, compiled);
+            _ipc.ApplyDesignModsToCollection(collectionId, compiled, gameObjectPtr, slotId, fromCutscene);
 
             if (compiled.ApplyCustomization)
             {
@@ -761,14 +796,17 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                             chara->DrawData.HideWeapons(!c.ShowWeapon);
                     }
 
-                    var effectiveMeta = pending.NativeMeta ?? new ConvertedActorMeta(
-                        pending.ActorAddress,
-                        ((CSGameObject*)gameObjectPtr)->ObjectIndex,
-                        0,
-                        0,
-                        string.Empty,
-                        string.Empty,
-                        TranslateNativeMotionsToHuman: false);
+                    var effectiveMeta = pending.NativeMeta is not null
+                        ? pending.NativeMeta with { CheckBodySkeletonRemap = true }
+                        : new ConvertedActorMeta(
+                            pending.ActorAddress,
+                            ((CSGameObject*)gameObjectPtr)->ObjectIndex,
+                            0,
+                            0,
+                            string.Empty,
+                            string.Empty,
+                            TranslateNativeMotionsToHuman: false,
+                            CheckBodySkeletonRemap: c.HasDatapathOrFileSwaps);
 
                     PrewarmActorResources(cb, effectiveMeta);
 
@@ -811,6 +849,11 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             OnCharacterBaseCreated?.Invoke(gameObjectPtr, drawObjectPtr);
     }
 
+    private bool IsCutsceneActive() =>
+        _condition[ConditionFlag.OccupiedInCutSceneEvent] ||
+        _condition[ConditionFlag.WatchingCutscene] ||
+        _condition[ConditionFlag.WatchingCutscene78];
+
     public unsafe void ProcessAutoGlamourerProfiles(IObjectTable objectTable, Configuration config)
     {
         var now = Environment.TickCount64;
@@ -834,6 +877,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (!_ipc.IsGlamourerAvailable && !_ipc.IsPenumbraAvailable)
             return;
 
+        // Immediately clear cutscene-originated temp mods the moment cutscene ends so overworld actors
+        // spawning on cutscene exit never inherit stale cutscene skeleton/mod swaps.
+        var isCutsceneNow = IsCutsceneActive();
+        if ((_wasCutsceneActive && !isCutsceneNow) || (!isCutsceneNow && _ipc.HasActiveCutsceneTempMods))
+        {
+            _ipc.PruneCutsceneAndStaleTempMods(isCutsceneActive: false);
+            _ipc.ForceGlamourerScan = true;
+        }
+        _wasCutsceneActive = isCutsceneNow;
+
         _ipc.SyncLinkedGlamourerDesigns(config, now);
 
         if (!_ipc.ForceGlamourerScan && now - _lastGlamourerScanTick < 350)
@@ -842,13 +895,13 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _lastGlamourerScanTick = now;
         _ipc.ForceGlamourerScan = false;
 
-        if (config.GlamourerProfiles.Count == 0 && _ipc.ManualOverridesByAddress.Count == 0)
+        if (config.GlamourerProfiles.Count == 0 && _ipc.ManualOverridesByAddress.Count == 0 && !_ipc.HasAnyTempModsOrSettings)
             return;
 
         var activeProfiles = config.EnableNpcProfileAutoApply
             ? config.GlamourerProfiles.Where(p => p.AutoApply && PenumbraGlamourerIpc.HasAnyProfileEffect(p)).ToList()
             : [];
-        if (activeProfiles.Count == 0 && _ipc.ManualOverridesByAddress.Count == 0)
+        if (activeProfiles.Count == 0 && _ipc.ManualOverridesByAddress.Count == 0 && !_ipc.HasAnyTempModsOrSettings)
             return;
 
         if (_ipc.AppliedGlamourerByAddress.Count > 512)
@@ -858,26 +911,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         if (_lastAutoApplyAttemptByAddress.Count > 512)
             _lastAutoApplyAttemptByAddress.Clear();
 
+        var activeTempModTagsThisScan = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var activeSettingsCollsThisScan = new HashSet<Guid>();
+
         foreach (var obj in objectTable)
         {
             if (obj is null || obj.Address == nint.Zero)
                 continue;
 
             var actorAddr = obj.Address;
-            bool isDrawPending;
-            lock (_runtimeLock)
-            {
-                isDrawPending = _pendingCreatedActors.ContainsKey(actorAddr);
-            }
-            if (isDrawPending)
-                continue;
-
             var csObj = (CSGameObject*)actorAddr;
-            var drawObj = csObj->DrawObject;
-            var drawPtr = (nint)drawObj;
-            if (drawPtr == nint.Zero)
-                continue;
-
             var chara = (Character*)actorAddr;
             var slotId = _ipc.ExtractSlotIdentity(chara);
             if (_ipc.IsActorSuppressed(actorAddr, slotId))
@@ -885,7 +928,9 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
             var (actorName, mc1, mc2) = _ipc.ExtractActorIdentity(chara);
             var effMc = mc2 > 0 ? mc2 : mc1;
-            var drawModelType = drawObj->GetObjectType() == ObjectType.CharacterBase
+            var drawObj = csObj->DrawObject;
+            var drawPtr = (nint)drawObj;
+            var drawModelType = drawObj != null && drawObj->GetObjectType() == ObjectType.CharacterBase
                 ? ((CharacterBase*)drawObj)->GetModelType()
                 : (CharacterBase.ModelType?)null;
 
@@ -906,6 +951,43 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 }
             }
 
+            if (matched is not null)
+            {
+                var hasSwapsForKeep = config.EnablePenumbraTempMods &&
+                                      (PenumbraGlamourerIpc.HasEffectiveDatapathSwaps(matched) ||
+                                       matched.CustomModFileOverrides.Count > 0 ||
+                                       !string.IsNullOrWhiteSpace(matched.CustomSkinTexPath) ||
+                                       ((effMc != 0 || (drawModelType != null && drawModelType != CharacterBase.ModelType.Human)) &&
+                                        string.IsNullOrWhiteSpace(matched.DesignData)));
+                if (hasSwapsForKeep)
+                {
+                    var keepName = string.IsNullOrWhiteSpace(actorName) ? $"Model#{effMc}" : actorName;
+                    activeTempModTagsThisScan.Add(keepName);
+                    if (!string.IsNullOrWhiteSpace(actorName))
+                        activeTempModTagsThisScan.Add(actorName);
+                    activeTempModTagsThisScan.Add($"Obj_{obj.ObjectIndex}");
+                }
+
+                if (config.EnableDesignModOverrides && _ipc.IsPenumbraAvailable)
+                {
+                    var (cId, _) = _ipc.ResolveEffectiveCollection(obj.ObjectIndex, drawPtr);
+                    if (cId != Guid.Empty)
+                    {
+                        var comp = _ipc.GetOrCompileProfile(matched);
+                        if (comp is not null && comp.Mods.Count > 0)
+                            activeSettingsCollsThisScan.Add(cId);
+                    }
+                }
+            }
+
+            bool isDrawPending;
+            lock (_runtimeLock)
+            {
+                isDrawPending = _pendingCreatedActors.ContainsKey(actorAddr);
+            }
+            if (isDrawPending || drawPtr == nint.Zero)
+                continue;
+
             if (matched is null)
             {
                 _ipc.AppliedGlamourerByAddress.Remove(actorAddr);
@@ -915,6 +997,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
             var signature = _ipc.BuildProfileSignature(matched);
             var currentModelType = drawModelType ?? 0;
             var isNativeNonHuman = effMc != 0 || (currentModelType != 0 && currentModelType != CharacterBase.ModelType.Human);
+            var hasBodyCheck = PenumbraGlamourerIpc.HasEffectiveDatapathSwaps(matched) || matched.CustomModFileOverrides.Count > 0;
 
             var hasPendingSyncRedraw = _ipc.PendingSyncRedrawProfileIds.Contains(matched.Id) && config.AutoRedrawOnDesignSync;
             if (!hasPendingSyncRedraw &&
@@ -943,7 +1026,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                             0,
                             string.Empty,
                             string.Empty,
-                            TranslateNativeMotionsToHuman: false);
+                            TranslateNativeMotionsToHuman: false,
+                            CheckBodySkeletonRemap: hasBodyCheck);
 
                         PrewarmActorResources(cb, faceOnlyMeta);
 
@@ -1005,6 +1089,9 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                     _lastAutoApplyAttemptByAddress[actorAddr] = now;
             }
         }
+
+        if (_ipc.HasAnyTempModsOrSettings)
+            _ipc.PruneCutsceneAndStaleTempMods(isCutsceneNow, activeTempModTagsThisScan, activeSettingsCollsThisScan);
     }
 
     private static bool HasNativeAssetOrModelId(GlamourerNpcProfile profile, uint effectiveModelCharaId)
@@ -1286,6 +1373,22 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private unsafe void TryEnsureRenderHooks()
     {
+        if (_customizeRenderHook is null)
+        {
+            try
+            {
+                if (_sigScanner.TryScanText(CustomizePlusRenderHookAddress, out var customizeRenderAddr) && customizeRenderAddr != nint.Zero)
+                {
+                    _customizeRenderHook = _gameInterop.HookFromAddress<CustomizeRenderDelegate>(customizeRenderAddr, CustomizeRenderDetour);
+                    _customizeRenderHook.Enable();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"CustomizeRender hook setup skipped: {ex.Message}");
+            }
+        }
+
         if (_renderManagerRenderHook is null)
         {
             try
@@ -1321,7 +1424,7 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
     }
 
-    private unsafe void RenderManagerRenderDetour(FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager* manager)
+    private nint CustomizeRenderDetour(nint a1, nint a2, nint a3, int a4)
     {
         try
         {
@@ -1329,7 +1432,24 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         }
         catch
         {
-            // Never interrupt native RenderManager.Render
+            // Never interrupt native render dispatch
+        }
+
+        return _customizeRenderHook!.Original(a1, a2, a3, a4);
+    }
+
+    private unsafe void RenderManagerRenderDetour(FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager* manager)
+    {
+        if (_customizeRenderHook is not { IsEnabled: true })
+        {
+            try
+            {
+                BeforeRender?.Invoke();
+            }
+            catch
+            {
+                // Never interrupt native RenderManager.Render
+            }
         }
 
         try
@@ -2167,15 +2287,16 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _weightedFaceBonesSigByDrawObj[(nint)cb] = faceSig;
 
         var partialCount = cb->Skeleton->PartialSkeletonCount;
-        var startPartial = hasNativeCode ? 0 : 1;
+        var checkBody = hasNativeCode || meta.CheckBodySkeletonRemap;
+        var startPartial = checkBody ? 0 : 1;
         for (var p = startPartial; p < partialCount; p++)
         {
-            if (!hasNativeCode && p != 1)
+            if (!checkBody && p != 1)
                 continue;
 
             var allowPartialRemap = p == 1
                 ? _config.EnableFacialAnimationTranslation
-                : _config.EnableDemiHumanAnimationTranslation;
+                : (_config.EnableDemiHumanAnimationTranslation || meta.CheckBodySkeletonRemap);
 
             var partial = &cb->Skeleton->PartialSkeletons[p];
             var pose = partial->GetHavokPose(0);
@@ -2334,8 +2455,12 @@ public sealed class PenumbraAnimationRuntime : IDisposable
 
     private unsafe void StabilizeConvertedBodyPose(Skeleton* skel, ConvertedActorMeta meta)
     {
-        if (string.IsNullOrEmpty(meta.NativeCode) || skel->PartialSkeletons == null || skel->PartialSkeletonCount <= 0)
+        if ((!meta.CheckBodySkeletonRemap && string.IsNullOrEmpty(meta.NativeCode)) ||
+            skel->PartialSkeletons == null ||
+            skel->PartialSkeletonCount <= 0)
+        {
             return;
+        }
 
         var partial = &skel->PartialSkeletons[0];
         var pose = partial->GetHavokPose(0);
@@ -3941,6 +4066,9 @@ public sealed class PenumbraAnimationRuntime : IDisposable
                 var srcName = sourceBoneNames[origIdx];
                 if (!string.IsNullOrEmpty(srcName) && targetIndexByName.TryGetValue(srcName, out var targetIdx))
                 {
+                    if (targetIdx != origIdx)
+                        allTracksAlreadyInTarget = false;
+
                     if (!useWeightedFaceFilter || !IsFacialBoneName(srcName) || weightedFaceBones!.Contains(srcName))
                     {
                         mapped = targetIdx;
@@ -4723,6 +4851,8 @@ public sealed class PenumbraAnimationRuntime : IDisposable
         _createAnimControlHook = null;
         _finishAnimHook?.Dispose();
         _finishAnimHook = null;
+        _customizeRenderHook?.Dispose();
+        _customizeRenderHook = null;
         _renderManagerRenderHook?.Dispose();
         _renderManagerRenderHook = null;
         _characterBaseDestroyHook?.Dispose();

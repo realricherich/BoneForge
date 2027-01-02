@@ -776,6 +776,14 @@ public sealed partial class PenumbraGlamourerIpc
         }
 
         var designBaseCode = ResolveHumanBaseCodeFromCustomize(compiled.CustomizeBytes);
+        var customizationOverridesRace =
+            compiled.ApplyCustomization &&
+            compiled.TargetModelId == 0 &&
+            (compiled.CustomizeApplyMasks[0] != 0 ||
+             compiled.CustomizeApplyMasks[1] != 0 ||
+             compiled.CustomizeApplyMasks[2] != 0 ||
+             compiled.CustomizeApplyMasks[4] != 0);
+        var fromCutscene = objectIndex >= 200;
 
         if (state.IsNonHuman && _config.EnableGlamourerIntegration)
         {
@@ -793,7 +801,7 @@ public sealed partial class PenumbraGlamourerIpc
 
                 var (collId, _) = ResolveEffectiveCollection(objectIndex, state.DrawObjPtr);
                 if (collId != Guid.Empty)
-                    ApplyDesignModsToCollection(collId, compiled);
+                    ApplyDesignModsToCollection(collId, compiled, state.ActorAddress, slotIdentity, fromCutscene);
 
                 if (hasDatapathOrFileSwaps || string.IsNullOrWhiteSpace(profile.DesignData))
                 {
@@ -809,7 +817,8 @@ public sealed partial class PenumbraGlamourerIpc
                         customSkinTexPath: profile.CustomSkinTexPath,
                         triggerRedraw: false,
                         overrideCollectionId: collId,
-                        extraSourceHumanCodes: [designBaseCode]);
+                        extraSourceHumanCodes: [designBaseCode],
+                        customizationOverridesRace: customizationOverridesRace);
                 }
                 else
                 {
@@ -833,7 +842,7 @@ public sealed partial class PenumbraGlamourerIpc
         if (IsPenumbraAvailable)
         {
             if (resolvedCollId != Guid.Empty)
-                modsChanged = ApplyDesignModsToCollection(resolvedCollId, compiled);
+                modsChanged = ApplyDesignModsToCollection(resolvedCollId, compiled, state.ActorAddress, slotIdentity, fromCutscene);
 
             if (hasDatapathOrFileSwaps)
             {
@@ -848,7 +857,8 @@ public sealed partial class PenumbraGlamourerIpc
                     customSkinTexPath: profile.CustomSkinTexPath,
                     triggerRedraw: false,
                     overrideCollectionId: resolvedCollId,
-                    extraSourceHumanCodes: [designBaseCode]);
+                    extraSourceHumanCodes: [designBaseCode],
+                    customizationOverridesRace: customizationOverridesRace);
                 anyApplied |= pOk;
                 swapsChanged |= changed;
             }

@@ -46,6 +46,7 @@ public class Configuration : IPluginConfiguration
     // Miscellaneous Fixes Settings
     public bool EnableCutsceneSpeakerFaceFocus { get; set; } = false;
     public bool EnableCutsceneDynamicPanTime { get; set; } = false;
+    public bool EnableCutsceneCinematicCamera { get; set; } = false;
     public float CutsceneSpeakerFaceFocusPanSeconds { get; set; } = 0.75f;
 
     public List<ActorBoneProfile> Profiles { get; set; } = [];
